@@ -20,15 +20,14 @@ use crate::rsp_engine::{
     RSPQueryPlan, RSPWindow, ResultConsumer,
 };
 use crate::streamertail_optimizer::{
-    build_logical_plan, condition_from_filter_with_resolver, LogicalOperator, PhysicalOperator,
-    Streamertail,
+    build_logical_plan, build_logical_plan_from_group, condition_from_filter_with_resolver,
+    LogicalOperator, PhysicalOperator, Streamertail,
 };
 use shared::query::{
-    FilterExpression, RSPQLSelectQuery, StreamType, SyncPolicy, ValuesClause, WindowBlock,
-    WindowClause,
+    FilterExpression, GroupGraphPattern, RSPQLSelectQuery, StreamType, SyncPolicy, ValuesClause,
+    WindowBlock, WindowClause,
 };
 use shared::rule::Rule;
-use shared::terms::Term;
 use shared::triple::Triple;
 use std::any::TypeId;
 use std::fmt::Debug;
@@ -336,41 +335,26 @@ where
         let block = window_blocks
             .iter()
             .find(|block| block.window_name == window_clause.window_iri);
-        let window_query = match (block, modifiers) {
-            // Lone window, no static data: the outer modifiers belong in this plan
-            (Some(block), Some(m)) => build_logical_plan(
-                m.projection.clone(),
-                block.patterns.clone(),
-                m.filters.to_vec(),
-                &database.prefixes.clone(),
-                database,
-                m.binds,
-                m.values,
-            ),
-            (Some(block), None) => build_logical_plan(
-                Vec::new(),
-                block.patterns.clone(),
-                Vec::new(),
-                &database.prefixes.clone(),
-                database,
-                &[],
-                None,
-            ),
-            (None, Some(m)) => build_logical_plan(
-                m.projection.clone(),
-                vec![("?s", "?p", "?o")],
-                m.filters.to_vec(),
-                &database.prefixes.clone(),
-                database,
-                m.binds,
-                m.values,
-            ),
-            (None, None) => LogicalOperator::scan((
-                Term::Variable("s".to_string()),
-                Term::Variable("p".to_string()),
-                Term::Variable("o".to_string()),
-            )),
-        };
+        let mut group = block.map_or_else(
+            || GroupGraphPattern::Bgp(vec![("?s", "?p", "?o")]),
+            |block| block.pattern.clone(),
+        );
+        // Lone window, no static data: the outer modifiers belong in this plan
+        if let Some(m) = modifiers {
+            let mut members = vec![group];
+            members.extend(m.values.cloned().map(GroupGraphPattern::Values));
+            members.extend(m.filters.iter().cloned().map(GroupGraphPattern::Filter));
+            members.extend(m.binds.iter().cloned().map(GroupGraphPattern::Bind));
+            group = GroupGraphPattern::Join(members);
+        }
+        let prefixes = database.prefixes.clone();
+        let mut window_query = build_logical_plan_from_group(&group, &prefixes, database)?;
+        if let Some(m) = modifiers.filter(|m| !m.projection.is_empty()) {
+            window_query = LogicalOperator::projection(
+                window_query,
+                m.projection.iter().map(|(_, v)| v.to_string()).collect(),
+            );
+        }
 
         let slide = window_clause
             .window_spec

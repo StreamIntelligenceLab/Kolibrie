@@ -91,14 +91,11 @@ WHERE {
                 );
                 for (i, window_block) in register.query.window_blocks.iter().enumerate() {
                     println!(
-                        "    Window Block {} ({}): {} triples",
+                        "    Window Block {} ({}): {:?}",
                         i + 1,
                         window_block.window_name,
-                        window_block.patterns.len()
+                        window_block.pattern
                     );
-                    for (j, (s, p, o)) in window_block.patterns.iter().enumerate() {
-                        println!("      {}: {} {} {}", j + 1, s, p, o);
-                    }
                     println!();
                 }
             }

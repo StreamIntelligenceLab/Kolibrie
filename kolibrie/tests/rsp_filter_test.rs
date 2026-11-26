@@ -7,7 +7,7 @@
  * you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The outer FILTER, BIND and projection of an RSP-QL query reach its output
+//! FILTER, BIND, UNION and projection in an RSP-QL query, inside and outside its WINDOW blocks
 
 use kolibrie::rsp_engine::{
     OperationMode, QueryExecutionMode, RSPBuilder, RSPEngine, ResultConsumer, SimpleR2R,
@@ -180,4 +180,87 @@ fn bind_after_a_join_is_rejected_not_dropped() {
     .err()
     .expect("BIND across a join must not be silently dropped");
     assert!(error.contains("BIND and VALUES"), "{error}");
+}
+
+#[test]
+fn filter_inside_a_window_block() {
+    let (mut engine, results) = engine(
+        r#"PREFIX ex: <http://ex.org/>
+        REGISTER RSTREAM <http://out/stream> AS
+        SELECT *
+        FROM NAMED WINDOW :w ON :stream1 [RANGE 1 STEP 1]
+        WHERE { WINDOW :w { ?m ex:value ?v . FILTER(?v > 300) } }"#,
+    )
+    .expect("builds");
+    push(&mut engine, READINGS, 0);
+    engine.stop();
+    assert_eq!(
+        values_of(&results.lock().unwrap(), "m"),
+        ["http://ex.org/m2"]
+    );
+}
+
+#[test]
+fn filter_inside_a_window_joined_with_static_data() {
+    let (mut engine, results) = engine(
+        r#"PREFIX ex: <http://ex.org/>
+        REGISTER RSTREAM <http://out/stream> AS
+        SELECT ?m ?l
+        FROM NAMED WINDOW :w ON :stream1 [RANGE 1 STEP 1]
+        WHERE {
+            WINDOW :w { ?m ex:value ?v . FILTER(?v < 300) }
+            ?m ex:limit ?l .
+        }"#,
+    )
+    .expect("builds");
+    engine.add_static_ntriples(
+        r#"<http://ex.org/m1> <http://ex.org/limit> "300" .
+        <http://ex.org/m2> <http://ex.org/limit> "300" ."#,
+    );
+    push(&mut engine, READINGS, 0);
+    push(
+        &mut engine,
+        "<http://ex.org/x> <http://ex.org/other> <http://ex.org/y> .",
+        1,
+    );
+    engine.stop();
+    assert_eq!(
+        values_of(&results.lock().unwrap(), "m"),
+        ["http://ex.org/m1"]
+    );
+}
+
+#[test]
+fn union_inside_a_window_block_evaluates_each_branch() {
+    let (mut engine, results) = engine(
+        r#"PREFIX ex: <http://ex.org/>
+        REGISTER RSTREAM <http://out/stream> AS
+        SELECT ?j ?e
+        FROM NAMED WINDOW :w ON :stream1 [RANGE 1 STEP 1]
+        WHERE {
+            WINDOW :w {
+                { ?j ex:uses ?s . ?s ex:status ex:Cancelled . }
+                UNION
+                { ?e ex:kind ex:PlatformChanged . ?e ex:stop ?s . ?j ex:uses ?s . }
+            }
+        }"#,
+    )
+    .expect("builds");
+    push(
+        &mut engine,
+        r#"<http://ex.org/j1> <http://ex.org/uses> <http://ex.org/s1> .
+        <http://ex.org/s1> <http://ex.org/status> <http://ex.org/Cancelled> .
+        <http://ex.org/j2> <http://ex.org/uses> <http://ex.org/s2> .
+        <http://ex.org/e1> <http://ex.org/kind> <http://ex.org/PlatformChanged> .
+        <http://ex.org/e1> <http://ex.org/stop> <http://ex.org/s2> .
+        <http://ex.org/j3> <http://ex.org/uses> <http://ex.org/s3> ."#,
+        0,
+    );
+    engine.stop();
+    let rows = results.lock().unwrap();
+    assert_eq!(
+        values_of(&rows, "j"),
+        ["http://ex.org/j1", "http://ex.org/j2"]
+    );
+    assert_eq!(values_of(&rows, "e"), ["http://ex.org/e1"]);
 }

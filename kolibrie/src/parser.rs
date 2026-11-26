@@ -205,26 +205,13 @@ pub(crate) fn parse_window_block(input: &str) -> IResult<&str, WindowBlock<'_>> 
     let (input, window_name) =
         alt((recognize((char(':'), identifier)), identifier)).parse(input)?;
 
-    let (input, _) = multispace0.parse(input)?;
-    let (input, _) = char('{').parse(input)?;
-    let (input, _) = multispace0.parse(input)?;
-
-    let (input, pattern_blocks) = many0(terminated(
-        parse_triple_block_nom,
-        (multispace0, opt(char('.')), multispace0),
-    ))
-    .parse(input)?;
-
-    let (input, _) = multispace0.parse(input)?;
-    let (input, _) = char('}').parse(input)?;
-
-    let patterns = pattern_blocks.into_iter().flatten().collect();
+    let (input, pattern) = parse_group_graph_pattern(input)?;
 
     Ok((
         input,
         WindowBlock {
             window_name,
-            patterns,
+            pattern,
         },
     ))
 }

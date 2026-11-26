@@ -425,13 +425,13 @@ pub struct RSPQLSelectQuery<'a> {
     pub window_blocks: Vec<WindowBlock<'a>>,
 }
 
-/// Patterns evaluated against one named window
+/// A graph pattern evaluated against one named window
 #[derive(Debug, Clone)]
 pub struct WindowBlock<'a> {
-    /// The window these patterns read, matching a [`WindowClause::window_iri`]
+    /// The window the pattern reads, matching a [`WindowClause::window_iri`]
     pub window_name: &'a str,
-    /// Triple patterns to match within that window
-    pub patterns: Vec<(&'a str, &'a str, &'a str)>,
+    /// The group graph pattern matched within that window, with its FILTERs, BINDs and UNIONs
+    pub pattern: GroupGraphPattern<'a>,
 }
 
 /// Probability annotation for a RULE
