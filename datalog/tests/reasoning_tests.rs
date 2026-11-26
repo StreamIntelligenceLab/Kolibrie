@@ -1,7 +1,7 @@
 use datalog::reasoning::Reasoner;
 use shared::provenance::{AddMultProbability, BooleanProvenance, MinMaxProbability, Provenance};
 use shared::provenance::{TopKProofs, WmcProvenance};
-use shared::rule::{FilterCondition, Rule};
+use shared::rule::{Condition, Rule};
 use shared::terms::Term;
 use std::collections::HashMap;
 
@@ -193,11 +193,7 @@ fn fc_join_sibling() {
             Term::Constant(sibling),
             Term::Variable("Y".into()),
         )],
-        filters: vec![FilterCondition {
-            variable: "X".into(),
-            operator: "!=".into(),
-            value: "Y".into(),
-        }],
+        filters: vec![Condition::new("?X".into(), "!=".into(), "?Y".into())],
     });
 
     r.infer_new_facts_semi_naive();
@@ -347,11 +343,7 @@ fn fc_sibling_three_children() {
             Term::Constant(sibling),
             Term::Variable("Y".into()),
         )],
-        filters: vec![FilterCondition {
-            variable: "X".into(),
-            operator: "!=".into(),
-            value: "Y".into(),
-        }],
+        filters: vec![Condition::new("?X".into(), "!=".into(), "?Y".into())],
     });
 
     r.infer_new_facts_semi_naive();
@@ -604,11 +596,7 @@ fn fc_uncle_derived() {
             Term::Constant(sibling),
             Term::Variable("Y".into()),
         )],
-        filters: vec![FilterCondition {
-            variable: "X".into(),
-            operator: "!=".into(),
-            value: "Y".into(),
-        }],
+        filters: vec![Condition::new("?X".into(), "!=".into(), "?Y".into())],
     });
 
     r.add_rule(rule(

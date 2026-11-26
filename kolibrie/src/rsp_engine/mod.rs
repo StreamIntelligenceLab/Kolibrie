@@ -31,7 +31,9 @@ use std::{println as debug, println as error};
 
 use crate::database::KolibrieDB;
 use crate::rule_execution::process_rule_definition;
-use crate::streamertail_optimizer::{ExecutionEngine, LogicalOperator, PhysicalOperator};
+use crate::streamertail_optimizer::{
+    Condition, ExecutionEngine, LogicalOperator, PhysicalOperator,
+};
 use datalog::cross_window_sds::{
     all_component_iris, sds_with_expiry_to_external, Sds, WindowData, WindowedTriple,
 };
@@ -95,6 +97,54 @@ pub struct RSPQueryPlan {
     pub window_plans: Vec<PhysicalOperator>,
     /// Plan for patterns outside any window, if the query has them
     pub static_data_plan: Option<PhysicalOperator>,
+    /// The outer FILTERs and SELECT projection, applied once windows and static data are joined;
+    /// empty when they were compiled into the single window plan instead
+    pub output: OutputStage,
+}
+
+/// What the outer WHERE and the SELECT still ask of a solution after windows and static data
+/// are joined
+#[derive(Debug, Clone, Default)]
+pub struct OutputStage {
+    /// FILTERs over the joined solution, with SPARQL FILTER semantics
+    pub filters: Vec<Condition>,
+    /// The projected variables, without their `?`; `None` keeps every variable (`SELECT *`)
+    pub projection: Option<Vec<String>>,
+}
+
+impl OutputStage {
+    /// The row as the query projects it, or `None` where a FILTER rejects it
+    fn apply(&self, row: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
+        if !self.filters.is_empty() {
+            let solution: HashMap<String, String> = row.iter().cloned().collect();
+            if !self.filters.iter().all(|filter| filter.evaluate(&solution)) {
+                return None;
+            }
+        }
+        Some(match &self.projection {
+            Some(variables) => row
+                .into_iter()
+                .filter(|(name, _)| variables.iter().any(|v| v == name))
+                .collect(),
+            None => row,
+        })
+    }
+}
+
+/// The static plan and output stage the join path applies, cloned once per coordinator
+#[derive(Debug, Clone)]
+struct JoinStage {
+    static_data_plan: Option<PhysicalOperator>,
+    output: OutputStage,
+}
+
+impl JoinStage {
+    fn of(plan: &RSPQueryPlan) -> Self {
+        Self {
+            static_data_plan: plan.static_data_plan.clone(),
+            output: plan.output.clone(),
+        }
+    }
 }
 
 /// Result from a single window execution
@@ -403,9 +453,15 @@ where
             cross_window_context = Some(context);
         }
 
-        match store.load_triples(triples, syntax) {
-            Err(parsing_error) => error!("Unable to load ABox: {:?}", parsing_error.to_string()),
-            _ => (),
+        if !triples.trim().is_empty() {
+            let mut db = static_db.lock().unwrap();
+            match syntax.as_str() {
+                "ntriples" => db.parse_ntriples_and_add(triples),
+                "turtle" => db.parse_turtle(triples),
+                "n3" => db.parse_n3(triples),
+                "rdfxml" => db.parse_rdf(triples),
+                other => return Err(format!("unsupported background data syntax '{other}'")),
+            }
         }
 
         match store.load_rules(rules) {
@@ -598,7 +654,7 @@ where
         let receiver = self.window_result_receiver.clone();
         let consumer = self.r2s_consumer.function.clone();
         let num_windows = self.windows.len();
-        let static_data_plan = self.rsp_query_plan.static_data_plan.clone();
+        let join_stage = JoinStage::of(&self.rsp_query_plan);
         let static_db = self.static_db.clone();
         let sync_policy = self.sync_policy.clone();
         let r2s_operator = Arc::clone(&self.r2s_operator);
@@ -643,7 +699,7 @@ where
                                                     emit_cross_window_results(
                                                         &window_configs,
                                                         &window_plans,
-                                                        &static_data_plan,
+                                                        &join_stage,
                                                         &static_db,
                                                         &r2s_operator,
                                                         max_ts,
@@ -659,7 +715,7 @@ where
                                             } else {
                                                 emit_results(
                                                     &last_materialized,
-                                                    &static_data_plan,
+                                                    &join_stage,
                                                     &static_db,
                                                     &r2s_operator,
                                                     max_ts,
@@ -730,7 +786,7 @@ where
                                 emit_cross_window_results(
                                     &window_configs,
                                     &window_plans,
-                                    &static_data_plan,
+                                    &join_stage,
                                     &static_db,
                                     &r2s_operator,
                                     max_ts,
@@ -746,7 +802,7 @@ where
                         } else {
                             emit_results(
                                 &last_materialized,
-                                &static_data_plan,
+                                &join_stage,
                                 &static_db,
                                 &r2s_operator,
                                 max_ts,
@@ -765,7 +821,7 @@ where
                                             emit_cross_window_results(
                                                 &window_configs,
                                                 &window_plans,
-                                                &static_data_plan,
+                                                &join_stage,
                                                 &static_db,
                                                 &r2s_operator,
                                                 max_ts,
@@ -781,7 +837,7 @@ where
                                     } else {
                                         emit_results(
                                             &last_materialized,
-                                            &static_data_plan,
+                                            &join_stage,
                                             &static_db,
                                             &r2s_operator,
                                             max_ts,
@@ -812,7 +868,7 @@ where
                         emit_cross_window_results(
                             &window_configs,
                             &window_plans,
-                            &static_data_plan,
+                            &join_stage,
                             &static_db,
                             &r2s_operator,
                             max_ts,
@@ -828,7 +884,7 @@ where
                 } else {
                     emit_results(
                         &last_materialized,
-                        &static_data_plan,
+                        &join_stage,
                         &static_db,
                         &r2s_operator,
                         max_ts,
@@ -913,13 +969,13 @@ where
                 "SingleThread: all {} windows materialized, emitting",
                 num_windows
             );
-            let static_data_plan = self.rsp_query_plan.static_data_plan.clone();
+            let join_stage = JoinStage::of(&self.rsp_query_plan);
             if self.cross_window_enabled {
                 if let Some(dict) = &self.cross_window_dictionary {
                     emit_cross_window_results(
                         &self.window_configs,
                         &self.rsp_query_plan.window_plans,
-                        &static_data_plan,
+                        &join_stage,
                         &self.static_db,
                         &self.r2s_operator,
                         max_ts,
@@ -935,7 +991,7 @@ where
             } else {
                 emit_results(
                     &*last_mat,
-                    &static_data_plan,
+                    &join_stage,
                     &self.static_db,
                     &self.r2s_operator,
                     max_ts,
@@ -1091,7 +1147,7 @@ where
 /// `consumer` for each output binding
 fn emit_results<O>(
     last_materialized: &HashMap<String, TextBindings>,
-    static_data_plan: &Option<PhysicalOperator>,
+    join_stage: &JoinStage,
     static_db: &Arc<Mutex<KolibrieDB>>,
     r2s: &Arc<Mutex<Relation2StreamOperator<O>>>,
     ts: usize,
@@ -1101,7 +1157,7 @@ fn emit_results<O>(
 {
     let joined = join_window_results(last_materialized);
 
-    let final_results = if let Some(ref plan) = static_data_plan {
+    let final_results = if let Some(ref plan) = join_stage.static_data_plan {
         let static_bindings = execute_plan_as_bindings(static_db, plan);
         debug!("emit_results: static bindings = {}", static_bindings.len());
         joined.join(&static_bindings)
@@ -1114,13 +1170,13 @@ fn emit_results<O>(
         final_results.len()
     );
     let outputs: Vec<O> = (0..final_results.len())
-        .map(|row| {
+        .filter_map(|row| {
             let mut kv: Vec<(String, String)> = final_results
                 .pairs(row)
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect();
             kv.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            kv.into()
+            join_stage.output.apply(kv).map(Into::into)
         })
         .collect();
     let filtered = r2s.lock().unwrap().eval(outputs, ts);
@@ -1246,7 +1302,7 @@ fn execute_window_plans_on_external_buckets(
 fn emit_cross_window_results<O>(
     window_configs: &[RSPWindow],
     window_plans: &[PhysicalOperator],
-    static_data_plan: &Option<PhysicalOperator>,
+    join_stage: &JoinStage,
     static_db: &Arc<Mutex<KolibrieDB>>,
     r2s: &Arc<Mutex<Relation2StreamOperator<O>>>,
     ts: usize,
@@ -1288,12 +1344,5 @@ fn emit_cross_window_results<O>(
         dict,
     );
 
-    emit_results(
-        &materialized,
-        static_data_plan,
-        static_db,
-        r2s,
-        ts,
-        consumer,
-    );
+    emit_results(&materialized, join_stage, static_db, r2s, ts, consumer);
 }

@@ -21,6 +21,7 @@ use nom::{
     IResult, Parser,
 };
 use rayon::str;
+use shared::condition::{Condition, ConditionArithmetic};
 use shared::dictionary::Dictionary;
 use shared::hybrid::{HybridConfig, ThresholdPolicyKind};
 
@@ -28,7 +29,6 @@ use shared::hybrid::{HybridConfig, ThresholdPolicyKind};
 #[path = "parser_tests.rs"]
 mod parser_tests;
 use shared::query::*;
-use shared::rule::FilterCondition;
 use shared::rule::Rule;
 use shared::terms::*;
 use std::collections::HashMap;
@@ -165,6 +165,15 @@ pub(crate) fn parse_select(input: &str) -> IResult<&str, Vec<(&str, &str, Option
 /// An arithmetic expression over variables and numeric literals
 pub(crate) fn parse_arithmetic_expression(input: &str) -> IResult<&str, ArithmeticExpression<'_>> {
     sparql_filter_arithmetic(input)
+}
+
+/// An operand such as `?a + ?b`, owned for evaluation, or `None` unless the whole text parses
+pub(crate) fn parse_arithmetic_operand(expression: &str) -> Option<ConditionArithmetic> {
+    let (remaining, expression) = parse_arithmetic_expression(expression).ok()?;
+    if !remaining.trim().is_empty() {
+        return None;
+    }
+    Some(ConditionArithmetic::from_parsed(&expression))
 }
 
 /// A single comparison, such as `?x > 5`
@@ -3262,76 +3271,19 @@ pub fn convert_combined_rule<'a>(
     let filter_conditions = cr
         .body
         .1
-        .into_iter()
-        .flat_map(|filter_expr| match filter_expr {
-            FilterExpression::Comparison(var, op, value) => {
-                vec![FilterCondition {
-                    variable: var.trim_start_matches(['?', '$']).to_string(),
-                    operator: op.to_string(),
-                    value: value.to_string(),
-                }]
-            }
-            FilterExpression::Or(left, right) => {
-                let mut conditions = Vec::new();
-
-                if let FilterExpression::Comparison(var, op, value) = *left {
-                    conditions.push(FilterCondition {
-                        variable: var.trim_start_matches(['?', '$']).to_string(),
-                        operator: format!("OR:{}", op.to_string()),
-                        value: value.to_string(),
-                    });
-                }
-
-                if let FilterExpression::Comparison(var, op, value) = *right {
-                    conditions.push(FilterCondition {
-                        variable: var.trim_start_matches(['?', '$']).to_string(),
-                        operator: format!("OR:{}", op.to_string()),
-                        value: value.to_string(),
-                    });
-                } else if let FilterExpression::Or(nested_left, nested_right) = *right {
-                    if let FilterExpression::Comparison(var, op, value) = *nested_left {
-                        conditions.push(FilterCondition {
-                            variable: var.trim_start_matches(['?', '$']).to_string(),
-                            operator: format!("OR:{}", op.to_string()),
-                            value: value.to_string(),
-                        });
+        .iter()
+        .map(|filter_expr| {
+            Condition::from_filter_with(
+                filter_expr,
+                &|value| {
+                    if value.starts_with(['"', '\'', '<']) {
+                        value.to_string()
+                    } else {
+                        resolve_term_with_prefix(value, prefixes)
                     }
-
-                    if let FilterExpression::Comparison(var, op, value) = *nested_right {
-                        conditions.push(FilterCondition {
-                            variable: var.trim_start_matches(['?', '$']).to_string(),
-                            operator: format!("OR:{}", op.to_string()),
-                            value: value.to_string(),
-                        });
-                    }
-                }
-
-                conditions
-            }
-            FilterExpression::And(left, right) => {
-                let mut conditions = Vec::new();
-
-                if let FilterExpression::Comparison(var, op, value) = *left {
-                    conditions.push(FilterCondition {
-                        variable: var.trim_start_matches(['?', '$']).to_string(),
-                        operator: op.to_string(),
-                        value: value.to_string(),
-                    });
-                }
-
-                if let FilterExpression::Comparison(var, op, value) = *right {
-                    conditions.push(FilterCondition {
-                        variable: var.trim_start_matches(['?', '$']).to_string(),
-                        operator: op.to_string(),
-                        value: value.to_string(),
-                    });
-                }
-
-                conditions
-            }
-            _ => {
-                vec![]
-            }
+                },
+                &parse_arithmetic_operand,
+            )
         })
         .collect();
 

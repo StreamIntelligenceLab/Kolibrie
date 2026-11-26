@@ -1,3 +1,15 @@
+0.3.2
+Changed
+- `Rule::filters` holds `shared::condition::Condition`, the type SPARQL FILTERs use, instead of `shared::rule::FilterCondition`, which is removed; `Condition::from_filter` is now `streamertail_optimizer::condition_from_filter`
+- Adding to an RSP window no longer copies the content of every open window, so filling large windows is much faster
+Fixed
+- Rule FILTERs comparing two variables, using `||`, `!` or nested conditions, or reading typed numeric literals, are evaluated as SPARQL FILTERs are; a FILTER variable the rule body does not bind is an error
+- RSP-QL queries apply the FILTER, BIND and VALUES outside their WINDOW blocks and the SELECT projection instead of ignoring them; BIND and VALUES in a query that joins windows or static data are an error
+- RSP-QL ISTREAM and DSTREAM compare the projected variables, not every bound variable
+- RSP windows report every window an arriving item closes, oldest first, instead of one; `ON_CONTENT_CHANGE` reports when the content changes rather than when it stays the same; `PERIODIC` reports every STEP
+- Triples given to `RSPBuilder::add_triples` are used as background data instead of being dropped
+- A triple held by two windows of one RSP query stays visible to the one that still holds it
+
 0.3.1
 Added
 - N3 reasoning (`n3` crate): a full N3 parser and forward `=>` rules over lists, quoted formulas and blank nodes, with existentials introduced only where none is known; the remaining built-ins are reported as unsupported

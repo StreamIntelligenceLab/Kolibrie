@@ -119,6 +119,7 @@ pub fn process_rule_definition(
             dynamic_rule = Some(convert_combined_rule(rule.clone(), dict, &rule_prefixes));
         });
         let dynamic_rule = dynamic_rule.expect("the visitor always runs");
+        shared::rule::check_rule_safety(&dynamic_rule).map_err(QueryError::Parse)?;
 
         if !rule.window_clause.is_empty() {
             let mut all_stream_results: Vec<Triple> = Vec::new();

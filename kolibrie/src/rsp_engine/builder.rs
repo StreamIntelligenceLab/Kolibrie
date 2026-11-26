@@ -16,13 +16,17 @@ use crate::rsp::r2s::StreamOperator;
 use crate::rsp::s2r::{ReportStrategy, Tick};
 use crate::rsp::simple_r2r::SimpleR2R;
 use crate::rsp_engine::{
-    CrossWindowReasoningMode, OperationMode, QueryExecutionMode, RSPEngine, RSPQueryPlan,
-    RSPWindow, ResultConsumer,
+    CrossWindowReasoningMode, OperationMode, OutputStage, QueryExecutionMode, RSPEngine,
+    RSPQueryPlan, RSPWindow, ResultConsumer,
 };
 use crate::streamertail_optimizer::{
-    build_logical_plan, LogicalOperator, PhysicalOperator, Streamertail,
+    build_logical_plan, condition_from_filter_with_resolver, LogicalOperator, PhysicalOperator,
+    Streamertail,
 };
-use shared::query::{StreamType, SyncPolicy, WindowBlock, WindowClause};
+use shared::query::{
+    FilterExpression, RSPQLSelectQuery, StreamType, SyncPolicy, ValuesClause, WindowBlock,
+    WindowClause,
+};
 use shared::rule::Rule;
 use shared::terms::Term;
 use shared::triple::Triple;
@@ -46,6 +50,74 @@ pub struct RSPQueryConfig<'a> {
     pub database: KolibrieDB,
     /// Effective synchronization policy for multi-window coordination
     pub sync_policy: SyncPolicy,
+    /// What the outer WHERE and SELECT ask of a joined solution; empty when the query has a
+    /// single window and no static data, where they are compiled into the window plan
+    pub output: OutputStage,
+}
+
+/// The parts of the outer WHERE and SELECT that act on a solution rather than match triples
+struct OuterModifiers<'q, 'a> {
+    projection: Vec<(&'a str, &'a str)>,
+    filters: &'q [FilterExpression<'a>],
+    values: Option<&'q ValuesClause<'a>>,
+    binds: &'q [(&'a str, Vec<&'a str>, &'a str)],
+}
+
+impl<'q, 'a> OuterModifiers<'q, 'a> {
+    fn of(query: &'q RSPQLSelectQuery<'a>) -> Result<Self, String> {
+        let mut projection = Vec::new();
+        for (kind, variable, _alias) in &query.variables {
+            match *kind {
+                "*" => {}
+                "VAR" => projection.push(("VAR", *variable)),
+                other => {
+                    return Err(format!(
+                        "{other} in an RSP-QL SELECT is not supported; project plain variables"
+                    ))
+                }
+            }
+        }
+        Ok(Self {
+            projection,
+            filters: &query.where_clause.1,
+            values: query.where_clause.2.as_ref(),
+            binds: &query.where_clause.3,
+        })
+    }
+
+    /// The output stage applied after the join: FILTERs and projection, which need every
+    /// variable bound; BIND and VALUES are rejected rather than dropped
+    fn after_join(&self, database: &KolibrieDB) -> Result<OutputStage, String> {
+        if !self.binds.is_empty() || self.values.is_some() {
+            return Err(
+                "BIND and VALUES outside a WINDOW block are only supported for a query over a \
+                 single window without static patterns"
+                    .to_string(),
+            );
+        }
+        let prefixes = database.prefixes.clone();
+        let filters = self
+            .filters
+            .iter()
+            .map(|filter| {
+                condition_from_filter_with_resolver(filter, |value| {
+                    crate::streamertail_optimizer::utils::resolve_sparql_lexical_value(
+                        value, &prefixes, database,
+                    )
+                })
+            })
+            .collect();
+        let projection = (!self.projection.is_empty()).then(|| {
+            self.projection
+                .iter()
+                .map(|(_, v)| v.trim_start_matches(['?', '$']).to_string())
+                .collect()
+        });
+        Ok(OutputStage {
+            filters,
+            projection,
+        })
+    }
 }
 
 /// Assembles an [`RSPEngine`] step by step
@@ -190,21 +262,35 @@ where
     }
 
     /// Parse the RSP-QL query and extract window configurations
-    fn parse_rsp_ql_query<'b>(&self, query: &'b str) -> Result<RSPQueryConfig<'b>, String> {
+    fn parse_rsp_ql_query<'b>(
+        &self,
+        query: &'b str,
+        cross_window_enabled: bool,
+    ) -> Result<RSPQueryConfig<'b>, String> {
         match parse_combined_query(query) {
             Ok((_, parsed_query)) => {
                 if let Some(register_clause) = &parsed_query.register_clause {
                     let mut windows = Vec::new();
                     let mut database = KolibrieDB::new();
                     database.set_prefixes(parsed_query.prefixes.clone());
+                    let modifiers = OuterModifiers::of(&register_clause.query)?;
+                    let has_joins = cross_window_enabled
+                        || register_clause.query.window_clause.len() > 1
+                        || !register_clause.query.where_clause.0.is_empty();
                     for window_clause in &register_clause.query.window_clause {
                         let window = self.create_rsp_window(
                             window_clause,
                             &register_clause.query.window_blocks,
+                            (!has_joins).then_some(&modifiers),
                             &mut database,
                         )?;
                         windows.push(window);
                     }
+                    let output = if has_joins {
+                        modifiers.after_join(&database)?
+                    } else {
+                        OutputStage::default()
+                    };
 
                     let stream_type = match &register_clause.stream_type {
                         StreamType::RStream => StreamOperator::RSTREAM,
@@ -229,6 +315,7 @@ where
                         static_patterns,
                         database,
                         sync_policy,
+                        output,
                     })
                 } else {
                     Err("No REGISTER clause found in RSP-QL query".to_string())
@@ -243,29 +330,47 @@ where
         &self,
         window_clause: &WindowClause,
         window_blocks: &[WindowBlock],
+        modifiers: Option<&OuterModifiers>,
         database: &mut KolibrieDB,
     ) -> Result<RSPWindow, String> {
-        let spo_query = LogicalOperator::scan((
-            Term::Variable("s".to_string()),
-            Term::Variable("p".to_string()),
-            Term::Variable("o".to_string()),
-        ));
-        let window_query = window_blocks
+        let block = window_blocks
             .iter()
-            .find(|block| block.window_name == window_clause.window_iri)
-            .map(|block| {
-                let op = build_logical_plan(
-                    Vec::new(),
-                    block.patterns.clone(),
-                    Vec::new(),
-                    &database.prefixes.clone(),
-                    database,
-                    &[],
-                    None,
-                );
-                op
-            })
-            .unwrap_or_else(|| spo_query);
+            .find(|block| block.window_name == window_clause.window_iri);
+        let window_query = match (block, modifiers) {
+            // Lone window, no static data: the outer modifiers belong in this plan
+            (Some(block), Some(m)) => build_logical_plan(
+                m.projection.clone(),
+                block.patterns.clone(),
+                m.filters.to_vec(),
+                &database.prefixes.clone(),
+                database,
+                m.binds,
+                m.values,
+            ),
+            (Some(block), None) => build_logical_plan(
+                Vec::new(),
+                block.patterns.clone(),
+                Vec::new(),
+                &database.prefixes.clone(),
+                database,
+                &[],
+                None,
+            ),
+            (None, Some(m)) => build_logical_plan(
+                m.projection.clone(),
+                vec![("?s", "?p", "?o")],
+                m.filters.to_vec(),
+                &database.prefixes.clone(),
+                database,
+                m.binds,
+                m.values,
+            ),
+            (None, None) => LogicalOperator::scan((
+                Term::Variable("s".to_string()),
+                Term::Variable("p".to_string()),
+                Term::Variable("o".to_string()),
+            )),
+        };
 
         let slide = window_clause
             .window_spec
@@ -283,7 +388,7 @@ where
             Some("ON_WINDOW_CLOSE") => ReportStrategy::OnWindowClose,
             Some("ON_CONTENT_CHANGE") => ReportStrategy::OnContentChange,
             Some("NON_EMPTY_CONTENT") => ReportStrategy::NonEmptyContent,
-            Some("PERIODIC") => ReportStrategy::Periodic(1000),
+            Some("PERIODIC") => ReportStrategy::Periodic(slide),
             _ => ReportStrategy::OnWindowClose,
         };
 
@@ -337,6 +442,7 @@ where
         Ok(RSPQueryPlan {
             window_plans,
             static_data_plan,
+            output: query_config.output.clone(),
         })
     }
 
@@ -370,7 +476,7 @@ where
             }
         }
 
-        let query_config = self.parse_rsp_ql_query(rsp_ql_query)?;
+        let query_config = self.parse_rsp_ql_query(rsp_ql_query, cross_window_rules.is_some())?;
 
         let sync_policy = query_config.sync_policy.clone();
 

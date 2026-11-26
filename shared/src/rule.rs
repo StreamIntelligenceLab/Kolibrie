@@ -9,18 +9,9 @@
  */
 
 use crate::terms::{Term, TriplePattern};
-use std::collections::HashSet;
 
-/// A comparison a candidate binding must satisfy for a rule to fire
-#[derive(Debug, Clone)]
-pub struct FilterCondition {
-    /// Name of the variable being constrained, without the leading `?`
-    pub variable: String,
-    /// Comparison operator, as written: `=`, `!=`, `<`, `>`, `<=`, `>=`
-    pub operator: String,
-    /// Right-hand side: a literal, or the name of another bound variable
-    pub value: String,
-}
+pub use crate::condition::Condition;
+use std::collections::HashSet;
 
 /// A Datalog rule: if every premise matches and the filters hold, derive the conclusion
 #[derive(Debug, Clone)]
@@ -29,8 +20,9 @@ pub struct Rule {
     pub premise: Vec<TriplePattern>,
     /// Negated body atoms (NOT X) for single-stratum negation-as-failure
     pub negative_premise: Vec<TriplePattern>,
-    /// Comparisons that must hold for a binding produced by the premises
-    pub filters: Vec<FilterCondition>,
+    /// FILTERs that must hold for a binding produced by the premises, evaluated exactly as a
+    /// SPARQL FILTER is: an unbound variable or a type error rejects the binding
+    pub filters: Vec<Condition>,
     /// Atoms derived when the body matches
     pub conclusion: Vec<TriplePattern>,
 }
@@ -47,9 +39,20 @@ pub fn pattern_variables(pat: &TriplePattern) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Check that every variable in `negative_premise` is bound by at least one positive premise
+/// Check that every variable in `negative_premise` or in a FILTER is bound by at least one
+/// positive premise
 pub fn check_rule_safety(rule: &Rule) -> Result<(), String> {
     let bound: HashSet<&str> = rule.premise.iter().flat_map(pattern_variables).collect();
+    for filter in &rule.filters {
+        for var in filter.variables() {
+            if !bound.contains(var.as_str()) {
+                return Err(format!(
+                    "unsafe FILTER: variable '{}' is not bound by any positive premise",
+                    var
+                ));
+            }
+        }
+    }
     for pat in &rule.negative_premise {
         for var in pattern_variables(pat) {
             if !bound.contains(var) {

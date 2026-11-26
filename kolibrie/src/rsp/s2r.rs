@@ -37,7 +37,7 @@ pub enum ReportStrategy {
     OnContentChange,
     /// Only once the window's close time has passed
     OnWindowClose,
-    /// Every `n` time units, regardless of content
+    /// Every `n` time units, regardless of content; RSP-QL's `PERIODIC` takes the window's STEP
     Periodic(usize),
 }
 impl Default for ReportStrategy {
@@ -88,17 +88,29 @@ where
         self.strategies.push(strategy);
     }
     /// Whether every condition holds for this window and content
-    pub fn report(&mut self, window: &Window, content: &ContentContainer<I>, ts: usize) -> bool {
+    pub fn report(&self, window: &Window, content: &ContentContainer<I>, ts: usize) -> bool {
         self.strategies.iter().all(|strategy| match strategy {
             ReportStrategy::NonEmptyContent => content.len() > 0,
-            ReportStrategy::OnContentChange => {
-                let comp = content.eq(&self.last_change);
-                self.last_change = content.clone();
-                comp
-            }
+            ReportStrategy::OnContentChange => !content.same_items(&self.last_change),
             ReportStrategy::OnWindowClose => window.close <= ts,
-            ReportStrategy::Periodic(period) => ts % period == 0,
+            ReportStrategy::Periodic(period) => *period > 0 && ts % period == 0,
         })
+    }
+    /// Records that `content` was reported, for the next `OnContentChange` comparison
+    fn reported(&mut self, content: &ContentContainer<I>) {
+        if self
+            .strategies
+            .iter()
+            .any(|strategy| matches!(strategy, ReportStrategy::OnContentChange))
+        {
+            self.last_change = content.clone();
+        }
+    }
+    /// Whether every window closing at once reports, oldest first, rather than only the latest
+    fn reports_every_closed_window(&self) -> bool {
+        self.strategies
+            .iter()
+            .any(|strategy| matches!(strategy, ReportStrategy::OnWindowClose))
     }
 }
 
@@ -154,6 +166,15 @@ where
             last_timestamp_changed: 0,
             origin: origin.to_string(),
         }
+    }
+    /// Whether both hold the same items, whatever the timestamps they were last seen at
+    fn same_items(&self, other: &ContentContainer<I>) -> bool {
+        self.elements.len() == other.elements.len()
+            && self
+                .elements
+                .keys()
+                .all(|item| other.elements.contains_key(item))
+            && self.probabilistic_occurrences == other.probabilistic_occurrences
     }
     /// Number of distinct items, counting an item re-added at several timestamps once
     pub fn len(&self) -> usize {
@@ -271,98 +292,70 @@ where
     }
     /// Adds a certain item at `ts`, to every active window whose extent contains it
     pub fn add_to_window(&mut self, event_item: I, ts: usize) {
-        let event_time = ts;
-        self.scope(&event_time);
-
-        let test = self
-            .active_windows
-            .clone()
-            .into_iter()
-            .filter_map(|(window, mut content)| {
-                debug!(
-                    "Processing Window [{:?}, {:?}) for element ({:?},{:?})",
-                    window.open, window.close, event_item, ts
-                );
-                if window.open <= event_time && event_time < window.close {
-                    debug!(
-                        "Adding element [{:?}] to Window [{:?},{:?})",
-                        event_item, window.open, window.close
-                    );
-                    content.add(event_item.clone(), ts);
-                    Some((window, content))
-                } else {
-                    debug!(
-                        "Scheduling for Eviction [{:?},{:?})",
-                        window.open, window.close
-                    );
-                    None
-                }
-            })
-            .collect::<HashMap<Window, ContentContainer<I>>>();
-
-        let max = self
-            .active_windows
-            .iter()
-            .filter(|(window, content)| self.report.report(window, content, ts))
-            .max_by(|(w1, _), (w2, _)| w1.close.cmp(&w2.close));
-        if let Some(max_window) = max {
-            match self.tick {
-                Tick::TimeDriven => {
-                    if ts > self.app_time {
-                        self.app_time = ts;
-                        debug!("Window triggers! {:?}", max_window);
-                        if let Some(sender) = &self.consumer {
-                            if let Err(e) = sender.send(max_window.1.clone()) {
-                                warn!("Failed to send window content to consumer: {:?}", e);
-                            }
-                        }
-                        if let Some(call_back) = &mut self.call_back {
-                            (call_back)(max_window.1.clone());
-                        }
-                    }
-                }
-                _ => (),
-            };
-        }
-
-        self.active_windows = test;
+        // Fire first: a window opened at `ts` that already closes by `ts` can only report empty
+        self.fire_due(ts);
+        self.scope(&ts);
+        self.evict_and_insert(ts, |content| content.add(event_item.clone(), ts));
     }
     /// Adds an uncertain arrival, preserving its seed identity across every overlapping window it
     /// lands in
     pub fn add_probabilistic_to_window(&mut self, occurrence: ProbabilisticOccurrence<I>) {
         let event_time = occurrence.event.event_time;
+        self.fire_due(event_time);
         self.scope(&event_time);
-        let updated = self
-            .active_windows
-            .clone()
-            .into_iter()
-            .filter_map(|(window, mut content)| {
-                if window.open <= event_time && event_time < window.close {
-                    content.add_probabilistic(occurrence.clone());
-                    Some((window, content))
-                } else {
-                    None
-                }
-            })
-            .collect::<HashMap<Window, ContentContainer<I>>>();
-
-        let max = self
+        self.evict_and_insert(event_time, |content| {
+            content.add_probabilistic(occurrence.clone())
+        });
+    }
+    /// Declares that no item older than `ts` will arrive: every window that closes by `ts` reports
+    /// now, without waiting for the next item, and is evicted
+    pub fn advance_time(&mut self, ts: usize) {
+        self.fire_due(ts);
+        self.active_windows.retain(|window, _| ts < window.close);
+    }
+    /// Reports the windows whose strategies hold at `ts`, judged on their content before any item
+    /// at `ts` is added
+    fn fire_due(&mut self, ts: usize) {
+        if !matches!(self.tick, Tick::TimeDriven) || ts <= self.app_time {
+            return;
+        }
+        let mut due: Vec<Window> = self
             .active_windows
             .iter()
-            .filter(|(window, content)| self.report.report(window, content, event_time))
-            .max_by(|(left, _), (right, _)| left.close.cmp(&right.close));
-        if let Some(max_window) = max {
-            if matches!(self.tick, Tick::TimeDriven) && event_time > self.app_time {
-                self.app_time = event_time;
-                if let Some(sender) = &self.consumer {
-                    let _ = sender.send(max_window.1.clone());
-                }
-                if let Some(callback) = &mut self.call_back {
-                    callback(max_window.1.clone());
+            .filter(|(window, content)| self.report.report(window, content, ts))
+            .map(|(window, _)| window.clone())
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        due.sort_by_key(|window| (window.close, window.open));
+        if !self.report.reports_every_closed_window() {
+            due.drain(..due.len() - 1);
+        }
+        self.app_time = ts;
+        for window in due {
+            let Some(content) = self.active_windows.get(&window).cloned() else {
+                continue;
+            };
+            debug!("Window triggers! {:?}", window);
+            self.report.reported(&content);
+            if let Some(sender) = &self.consumer {
+                if let Err(e) = sender.send(content.clone()) {
+                    warn!("Failed to send window content to consumer: {:?}", e);
                 }
             }
+            if let Some(call_back) = &mut self.call_back {
+                (call_back)(content);
+            }
         }
-        self.active_windows = updated;
+    }
+    /// Drops every window whose extent excludes `ts` and adds to the rest in place
+    fn evict_and_insert(&mut self, ts: usize, mut add: impl FnMut(&mut ContentContainer<I>)) {
+        self.active_windows
+            .retain(|window, _| window.open <= ts && ts < window.close);
+        for content in self.active_windows.values_mut() {
+            add(content);
+        }
     }
     fn scope(&mut self, event_time: &usize) {
         let _temp = (*event_time as f64 - self.t_0 as f64).abs();
@@ -561,5 +554,68 @@ mod tests {
 
         window.stop();
         assert_eq!(4, data_clone.lock().unwrap().len());
+    }
+
+    fn triple(subject: &str) -> WindowTriple {
+        WindowTriple {
+            subject: subject.to_string(),
+            predicate: "p".to_string(),
+            object: "o".to_string(),
+        }
+    }
+
+    /// A window over `strategy` that records each report as its sorted subjects
+    fn recording_window(
+        width: usize,
+        slide: usize,
+        strategy: ReportStrategy,
+    ) -> (CSPARQLWindow<WindowTriple>, Arc<Mutex<Vec<Vec<String>>>>) {
+        let mut report = Report::new();
+        report.add(strategy);
+        let mut window =
+            CSPARQLWindow::new(width, slide, report, Tick::TimeDriven, "w".to_string());
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&reports);
+        window.register_callback(Box::new(move |content: ContentContainer<WindowTriple>| {
+            let mut subjects: Vec<String> = content.iter().map(|t| t.subject.clone()).collect();
+            subjects.sort();
+            sink.lock().unwrap().push(subjects);
+        }));
+        (window, reports)
+    }
+
+    #[test]
+    fn every_window_closed_by_a_jump_reports_oldest_first() {
+        let (mut window, reports) = recording_window(4, 2, ReportStrategy::OnWindowClose);
+        window.add_to_window(triple("a"), 3);
+        window.add_to_window(triple("b"), 5);
+        window.add_to_window(triple("c"), 20);
+        assert_eq!(
+            *reports.lock().unwrap(),
+            vec![vec!["a"], vec!["a", "b"], vec!["b"]]
+        );
+    }
+
+    #[test]
+    fn advance_time_closes_windows_without_a_later_item() {
+        let (mut window, reports) = recording_window(2, 2, ReportStrategy::OnWindowClose);
+        window.add_to_window(triple("a"), 0);
+        window.add_to_window(triple("b"), 1);
+        assert!(reports.lock().unwrap().is_empty());
+        window.advance_time(2);
+        assert_eq!(*reports.lock().unwrap(), vec![vec!["a", "b"]]);
+        window.add_to_window(triple("c"), 3);
+        assert_eq!(reports.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn on_content_change_reports_only_a_change() {
+        let (mut window, reports) = recording_window(10, 10, ReportStrategy::OnContentChange);
+        window.add_to_window(triple("a"), 1);
+        window.add_to_window(triple("a"), 2); // reports {a}: new to the reporter
+        window.add_to_window(triple("a"), 3); // still {a}: no report
+        window.add_to_window(triple("b"), 4); // still {a} before b lands: no report
+        window.add_to_window(triple("b"), 5); // {a, b}: a change
+        assert_eq!(*reports.lock().unwrap(), vec![vec!["a"], vec!["a", "b"]]);
     }
 }

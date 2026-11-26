@@ -161,26 +161,37 @@ impl PyKnowledgeGraph {
     }
 
     fn add_rule(&mut self, rule: PyRule) {
+        let premise: Vec<_> = rule
+            .premise
+            .into_iter()
+            .map(|p| {
+                (
+                    convert_term(p.subject),
+                    convert_term(p.predicate),
+                    convert_term(p.object),
+                )
+            })
+            .collect();
+        let bound: std::collections::HashSet<String> = premise
+            .iter()
+            .flat_map(shared::rule::pattern_variables)
+            .map(str::to_string)
+            .collect();
         let converted_rule = shared::rule::Rule {
-            premise: rule
-                .premise
-                .into_iter()
-                .map(|p| {
-                    (
-                        convert_term(p.subject),
-                        convert_term(p.predicate),
-                        convert_term(p.object),
-                    )
-                })
-                .collect(),
+            premise,
             negative_premise: vec![],
+            // A bare `value` naming a premise variable is that variable, as before
             filters: rule
                 .filters
                 .into_iter()
-                .map(|f| shared::rule::FilterCondition {
-                    variable: f.variable,
-                    operator: f.operator,
-                    value: f.value,
+                .map(|f| {
+                    let variable = format!("?{}", f.variable.trim_start_matches(['?', '$']));
+                    let value = if !f.value.starts_with(['?', '$']) && bound.contains(&f.value) {
+                        format!("?{}", f.value)
+                    } else {
+                        f.value
+                    };
+                    shared::rule::Condition::new(variable, f.operator, value)
                 })
                 .collect(),
 

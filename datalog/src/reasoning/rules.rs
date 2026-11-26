@@ -4,7 +4,7 @@ use crate::reasoning::Reasoner;
 use shared::dictionary::Dictionary;
 use shared::join_algorithm::perform_hash_join_for_rules;
 pub use shared::pattern::{construct_triple, matches_rule_pattern};
-use shared::rule::{FilterCondition, Rule};
+use shared::rule::{Condition, Rule};
 use shared::terms::{Bindings, TriplePattern};
 use shared::triple::Triple;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -57,37 +57,15 @@ pub fn join_remaining(
     results
 }
 
-/// Tests a candidate binding against a rule's filters
+/// Tests a candidate binding against a rule's filters, with SPARQL FILTER semantics
 pub fn evaluate_filters(
     bindings: &HashMap<String, u32>,
-    filters: &Vec<FilterCondition>,
+    filters: &[Condition],
     dict: &Dictionary,
 ) -> bool {
-    for filter in filters {
-        if let Some(&lhs_code) = bindings.get(&filter.variable) {
-            if let Some(&rhs_code) = bindings.get(&filter.value) {
-                match filter.operator.as_str() {
-                    "!=" if lhs_code == rhs_code => return false,
-                    "=" if lhs_code != rhs_code => return false,
-                    _ => {}
-                }
-            } else {
-                let value_str = dict.decode(lhs_code).unwrap_or("");
-                let bound_num: f64 = value_str.parse().unwrap_or(0.0);
-                let filter_num: f64 = filter.value.parse().unwrap_or(0.0);
-                match filter.operator.as_str() {
-                    ">" if bound_num <= filter_num => return false,
-                    "<" if bound_num >= filter_num => return false,
-                    ">=" if bound_num < filter_num => return false,
-                    "<=" if bound_num > filter_num => return false,
-                    "=" if (bound_num - filter_num).abs() > f64::EPSILON => return false,
-                    "!=" if (bound_num - filter_num).abs() <= f64::EPSILON => return false,
-                    _ => {}
-                }
-            }
-        }
-    }
-    true
+    filters
+        .iter()
+        .all(|filter| filter.evaluate_with_bound_ids(bindings, dict))
 }
 
 /// Extends each binding with the ways one premise can match the facts

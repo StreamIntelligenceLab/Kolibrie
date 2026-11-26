@@ -1518,3 +1518,42 @@ fn rsp_overlapping_windows_share_one_occurrence_identity() {
         .unwrap();
     assert_ne!(seed, later_seed);
 }
+
+/// Triples given to the builder are background data, joined like `add_static_ntriples` data
+#[test]
+fn builder_triples_join_as_static_data() {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let consumer = ResultConsumer {
+        function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+    };
+    let query = r#"
+        REGISTER RSTREAM <http://out/stream> AS
+        SELECT *
+        FROM NAMED WINDOW :w ON :stream1 [RANGE 1 STEP 1]
+        WHERE {
+            WINDOW :w { ?sensor a <http://test/Sensor> . }
+            ?sensor <http://test/locatedIn> ?room .
+        }
+    "#;
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+        .add_rsp_ql_query(query)
+        .add_triples("<http://test/s0> <http://test/locatedIn> <http://test/room1> .")
+        .add_consumer(consumer)
+        .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+            QueryExecutionMode::Volcano,
+        )))
+        .set_operation_mode(OperationMode::SingleThread)
+        .build()
+        .expect("builds");
+    for triple in engine.parse_data("<http://test/s0> a <http://test/Sensor> .") {
+        engine.add_to_stream("stream1", triple, 0);
+    }
+    engine.stop();
+    let rows = results.lock().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.iter().any(|(k, v)| k == "room" && v.contains("room1"))),
+        "{rows:?}"
+    );
+}
