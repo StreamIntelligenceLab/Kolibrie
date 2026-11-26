@@ -108,6 +108,11 @@ where
         self.inner.add_to_window(item, ts);
     }
 
+    /// Moves the window's clock to `ts`, reporting the windows that close by then
+    pub fn advance_time(&mut self, ts: usize) {
+        self.inner.advance_time(ts);
+    }
+
     /// Adds an uncertain arrival, preserving its seed identity
     pub fn add_probabilistic_to_window(&mut self, occurrence: ProbabilisticOccurrence<I>) {
         self.inner.add_probabilistic_to_window(occurrence);

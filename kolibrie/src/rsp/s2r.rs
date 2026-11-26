@@ -311,6 +311,7 @@ where
     /// now, without waiting for the next item, and is evicted
     pub fn advance_time(&mut self, ts: usize) {
         self.fire_due(ts);
+        self.app_time = self.app_time.max(ts);
         self.active_windows.retain(|window, _| ts < window.close);
     }
     /// Reports the windows whose strategies hold at `ts`, judged on their content before any item

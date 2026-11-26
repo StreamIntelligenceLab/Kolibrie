@@ -953,6 +953,21 @@ where
         }
     }
 
+    /// Moves every window's clock to `ts` without adding an item, so windows that close by `ts`
+    /// report now instead of when a later item arrives; arriving items still move the clock too
+    pub fn advance_time(&mut self, ts: usize) {
+        for window in &mut self.windows {
+            window.advance_time(ts);
+        }
+        if matches!(self.operation_mode, OperationMode::SingleThread)
+            && (self.cross_window_enabled
+                || self.windows.len() > 1
+                || self.rsp_query_plan.static_data_plan.is_some())
+        {
+            self.process_single_thread_window_results();
+        }
+    }
+
     /// Evaluates and publishes whatever the windows currently hold, for
     /// [`OperationMode::SingleThread`]
     pub fn process_single_thread_window_results(&mut self)
