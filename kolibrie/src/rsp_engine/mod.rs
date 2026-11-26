@@ -132,17 +132,22 @@ impl OutputStage {
     }
 }
 
+/// The static plan's solutions, with the static store generation they were computed at
+type StaticCache = Arc<Mutex<Option<(u64, Arc<TextBindings>)>>>;
+
 /// The static plan and output stage the join path applies, cloned once per coordinator
 #[derive(Debug, Clone)]
 struct JoinStage {
     static_data_plan: Option<PhysicalOperator>,
+    static_cache: StaticCache,
     output: OutputStage,
 }
 
 impl JoinStage {
-    fn of(plan: &RSPQueryPlan) -> Self {
+    fn of(plan: &RSPQueryPlan, static_cache: &StaticCache) -> Self {
         Self {
             static_data_plan: plan.static_data_plan.clone(),
+            static_cache: Arc::clone(static_cache),
             output: plan.output.clone(),
         }
     }
@@ -335,6 +340,7 @@ where
     sync_policy: SyncPolicy,
     /// Separate store for static background triples (never touched by window processors)
     static_db: Arc<Mutex<KolibrieDB>>,
+    static_cache: StaticCache,
     /// R2S operator for stream-type filtering (RSTREAM/ISTREAM/DSTREAM)
     r2s_operator: Arc<Mutex<Relation2StreamOperator<O>>>,
     /// Opt-in cross-window SDS+ reasoning state
@@ -551,6 +557,7 @@ where
             single_thread_last_materialized: Arc::new(Mutex::new(HashMap::new())),
             sync_policy,
             static_db,
+            static_cache: Arc::new(Mutex::new(None)),
             r2s_operator,
             cross_window_enabled,
             cross_window_rules: Arc::new(parsed_cross_window_rules),
@@ -655,7 +662,7 @@ where
         let receiver = self.window_result_receiver.clone();
         let consumer = self.r2s_consumer.function.clone();
         let num_windows = self.windows.len();
-        let join_stage = JoinStage::of(&self.rsp_query_plan);
+        let join_stage = JoinStage::of(&self.rsp_query_plan, &self.static_cache);
         let static_db = self.static_db.clone();
         let sync_policy = self.sync_policy.clone();
         let r2s_operator = Arc::clone(&self.r2s_operator);
@@ -970,7 +977,7 @@ where
                 "SingleThread: all {} windows materialized, emitting",
                 num_windows
             );
-            let join_stage = JoinStage::of(&self.rsp_query_plan);
+            let join_stage = JoinStage::of(&self.rsp_query_plan, &self.static_cache);
             if self.cross_window_enabled {
                 if let Some(dict) = &self.cross_window_dictionary {
                     emit_cross_window_results(
@@ -1193,7 +1200,7 @@ fn emit_results<O>(
     let joined = join_window_results(last_materialized);
 
     let final_results = if let Some(ref plan) = join_stage.static_data_plan {
-        let static_bindings = execute_plan_as_bindings(static_db, plan);
+        let static_bindings = static_plan_bindings(static_db, plan, &join_stage.static_cache);
         debug!("emit_results: static bindings = {}", static_bindings.len());
         joined.join(&static_bindings)
     } else {
@@ -1233,14 +1240,26 @@ fn join_window_results(window_buffers: &HashMap<String, TextBindings>) -> TextBi
     joined
 }
 
-/// Execute a physical plan against the static-data `KolibrieDB` and return the results as a
-/// list of variable-binding maps
-fn execute_plan_as_bindings(
+/// The static plan's solutions, recomputed only when the static store has changed since the
+/// cached ones
+fn static_plan_bindings(
     static_db: &Arc<Mutex<KolibrieDB>>,
     plan: &PhysicalOperator,
-) -> TextBindings {
+    cache: &StaticCache,
+) -> Arc<TextBindings> {
     let mut db = static_db.lock().unwrap();
-    TextBindings::from_maps(&ExecutionEngine::execute(plan, &mut *db))
+    let generation = db.dataset_index.generation();
+    let mut cache = cache.lock().unwrap();
+    if let Some((cached_at, bindings)) = cache.as_ref() {
+        if *cached_at == generation {
+            return Arc::clone(bindings);
+        }
+    }
+    let bindings = Arc::new(TextBindings::from_maps(&ExecutionEngine::execute(
+        plan, &mut *db,
+    )));
+    *cache = Some((generation, Arc::clone(&bindings)));
+    bindings
 }
 
 fn build_cross_window_sds(
@@ -1380,4 +1399,45 @@ fn emit_cross_window_results<O>(
     );
 
     emit_results(&materialized, join_stage, static_db, r2s, ts, consumer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::streamertail_optimizer::{build_logical_plan, Streamertail};
+
+    #[test]
+    fn static_solutions_are_reused_until_the_store_changes() {
+        let mut db = KolibrieDB::new();
+        db.parse_ntriples_and_add("<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> .");
+        let prefixes = db.prefixes.clone();
+        let logical = build_logical_plan(
+            Vec::new(),
+            vec![("?s", "<http://ex.org/p>", "?o")],
+            Vec::new(),
+            &prefixes,
+            &mut db,
+            &[],
+            None,
+        );
+        let plan = Streamertail::new(&db).find_best_plan(&logical);
+        let static_db = Arc::new(Mutex::new(db));
+        let cache: StaticCache = Arc::new(Mutex::new(None));
+
+        let first = static_plan_bindings(&static_db, &plan, &cache);
+        let again = static_plan_bindings(&static_db, &plan, &cache);
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "an unchanged store reuses the solutions"
+        );
+        assert_eq!(first.len(), 1);
+
+        static_db
+            .lock()
+            .unwrap()
+            .parse_ntriples_and_add("<http://ex.org/c> <http://ex.org/p> <http://ex.org/d> .");
+        let changed = static_plan_bindings(&static_db, &plan, &cache);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!(changed.len(), 2);
+    }
 }

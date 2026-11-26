@@ -807,29 +807,69 @@ impl TextBindings {
             })
             .collect();
 
-        let mut rows = Vec::new();
-        for left_row in &self.rows {
-            for right_row in &other.rows {
-                let compatible = shared.iter().all(|&(left, right)| {
-                    match (&left_row[left], &right_row[right]) {
+        let merge = |left_row: &Vec<Option<String>>, right_row: &Vec<Option<String>>| {
+            let compatible =
+                shared.iter().all(
+                    |&(left, right)| match (&left_row[left], &right_row[right]) {
                         (Some(left), Some(right)) => left == right,
                         _ => true,
-                    }
-                });
-                if !compatible {
+                    },
+                );
+            if !compatible {
+                return None;
+            }
+            let mut row = vec![None; schema.len()];
+            row[..left_row.len()].clone_from_slice(left_row);
+            for &(right, target) in &carried {
+                row[target] = right_row[right].clone();
+            }
+            for &(left, right) in &shared {
+                if row[left].is_none() {
+                    row[left] = right_row[right].clone();
+                }
+            }
+            Some(row)
+        };
+
+        // A row with an unbound shared cell matches any value, so it is always a candidate
+        fn key<'r>(
+            row: &'r [Option<String>],
+            columns: impl Iterator<Item = usize>,
+        ) -> Option<Vec<&'r str>> {
+            columns.map(|column| row[column].as_deref()).collect()
+        }
+        let mut table: HashMap<Vec<&str>, Vec<usize>> = HashMap::new();
+        let mut unkeyed: Vec<usize> = Vec::new();
+        for (index, right_row) in other.rows.iter().enumerate() {
+            match key(right_row, shared.iter().map(|&(_, right)| right)) {
+                Some(key) if !shared.is_empty() => table.entry(key).or_default().push(index),
+                _ => unkeyed.push(index),
+            }
+        }
+
+        let all: Vec<usize> = (0..other.rows.len()).collect();
+        let mut rows = Vec::new();
+        for left_row in &self.rows {
+            let probed = match key(left_row, shared.iter().map(|&(left, _)| left)) {
+                Some(key) if !shared.is_empty() => {
+                    table.get(&key).map(Vec::as_slice).unwrap_or(&[])
+                }
+                _ => {
+                    rows.extend(all.iter().filter_map(|&i| merge(left_row, &other.rows[i])));
                     continue;
                 }
-                let mut row = vec![None; schema.len()];
-                row[..left_row.len()].clone_from_slice(left_row);
-                for &(right, target) in &carried {
-                    row[target] = right_row[right].clone();
-                }
-                for &(left, right) in &shared {
-                    if row[left].is_none() {
-                        row[left] = right_row[right].clone();
-                    }
-                }
-                rows.push(row);
+            };
+            // Merging the two ascending lists keeps the nested loop's row order
+            let (mut p, mut u) = (0, 0);
+            while p < probed.len() || u < unkeyed.len() {
+                let index = if u == unkeyed.len() || (p < probed.len() && probed[p] < unkeyed[u]) {
+                    p += 1;
+                    probed[p - 1]
+                } else {
+                    u += 1;
+                    unkeyed[u - 1]
+                };
+                rows.extend(merge(left_row, &other.rows[index]));
             }
         }
         TextBindings { schema, rows }
@@ -985,6 +1025,43 @@ mod text_bindings_tests {
         left.push_pairs([("s", "a")]);
         assert!(left.join(&TextBindings::new()).is_empty());
         assert!(TextBindings::new().join(&left).is_empty());
+    }
+
+    #[test]
+    fn joining_with_unbound_shared_cells_matches_the_nested_loop_in_order() {
+        let mut left = TextBindings::new();
+        left.push_pairs([("a", "1"), ("b", "x")]);
+        left.push_pairs([("a", "2")]);
+        left.push_pairs([("a", "3"), ("b", "y")]);
+        left.push_pairs([("a", "4"), ("b", "x")]);
+        let mut right = TextBindings::new();
+        right.push_pairs([("b", "y"), ("c", "p")]);
+        right.push_pairs([("c", "q")]);
+        right.push_pairs([("b", "x"), ("c", "r")]);
+        right.push_pairs([("b", "x"), ("c", "s")]);
+
+        let mut expected = Vec::new();
+        for l in 0..left.len() {
+            for r in 0..right.len() {
+                let (lb, rb) = (left.get(l, "b"), right.get(r, "b"));
+                if lb.is_some() && rb.is_some() && lb != rb {
+                    continue;
+                }
+                let mut pairs = vec![("a".to_string(), left.get(l, "a").unwrap().to_string())];
+                if let Some(b) = lb.or(rb) {
+                    pairs.push(("b".to_string(), b.to_string()));
+                }
+                if let Some(c) = right.get(r, "c") {
+                    pairs.push(("c".to_string(), c.to_string()));
+                }
+                pairs.sort();
+                expected.push(pairs);
+            }
+        }
+
+        let joined = left.join(&right);
+        let actual: Vec<_> = (0..joined.len()).map(|i| row(&joined, i)).collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]
