@@ -1,10 +1,12 @@
 0.3.2
 Added
 - RSP-QL `WINDOW` blocks take a full SPARQL group pattern: FILTER, BIND, VALUES, UNION, GRAPH and nested groups
+- Static background data of a running RSP engine can be changed: `RSPEngine::remove_static_ntriples`, `add_static_triples`, `remove_static_triples`, and `update_static` for SPARQL Update
 Changed
 - `WindowBlock::patterns` is replaced by `WindowBlock::pattern`, the block's group graph pattern
 - `Rule::filters` holds `shared::condition::Condition`, the type SPARQL FILTERs use, instead of `shared::rule::FilterCondition`, which is removed; `Condition::from_filter` is now `streamertail_optimizer::condition_from_filter`
 - Adding to an RSP window no longer copies the content of every open window, so filling large windows is much faster
+- `RSPEngine::add_static_ntriples` no longer rebuilds every index and the statistics on each call, so adding static data in small batches is much faster
 Fixed
 - Rule FILTERs comparing two variables, using `||`, `!` or nested conditions, or reading typed numeric literals, are evaluated as SPARQL FILTERs are; a FILTER variable the rule body does not bind is an error
 - RSP-QL queries apply the FILTER, BIND and VALUES outside their WINDOW blocks and the SELECT projection instead of ignoring them; BIND and VALUES in a query that joins windows or static data are an error

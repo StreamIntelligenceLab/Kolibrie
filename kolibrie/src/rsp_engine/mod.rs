@@ -30,6 +30,7 @@ use std::time::Instant;
 use std::{println as debug, println as error};
 
 use crate::database::KolibrieDB;
+use crate::execute_query::{execute_sparql_update, UpdateSummary};
 use crate::rule_execution::process_rule_definition;
 use crate::streamertail_optimizer::{
     Condition, ExecutionEngine, LogicalOperator, PhysicalOperator,
@@ -1051,12 +1052,46 @@ where
         self.r2r.lock().unwrap().parse_data(data)
     }
 
-    /// Pre-populate the static background store with N-Triples data
+    /// Parses N-Triples and adds them to the static background data, also while the engine runs
     pub fn add_static_ntriples(&mut self, data: &str) {
+        self.static_db.lock().unwrap().parse_ntriples_and_add(data);
+    }
+
+    /// Parses N-Triples and removes them from the static background data, returning how many
+    /// were present; a blank node is local to its document, so a triple with one matches nothing
+    pub fn remove_static_ntriples(&mut self, data: &str) -> usize {
         let mut db = self.static_db.lock().unwrap();
-        db.parse_ntriples_and_add(data);
-        db.get_or_build_stats();
-        db.build_all_indexes();
+        let triples =
+            db.parse_and_encode_ntriples_in_scope(data, shared::rdf_term::next_document_scope());
+        triples
+            .iter()
+            .filter(|triple| db.delete_triple(triple))
+            .count()
+    }
+
+    /// Adds triples encoded in the engine's term space, as [`Self::parse_data`] returns them, to
+    /// the static background data
+    pub fn add_static_triples(&mut self, triples: &[Triple]) {
+        let mut db = self.static_db.lock().unwrap();
+        for triple in triples {
+            db.add_triple(triple.clone());
+        }
+    }
+
+    /// Removes triples encoded in the engine's term space from the static background data,
+    /// returning how many were present
+    pub fn remove_static_triples(&mut self, triples: &[Triple]) -> usize {
+        let mut db = self.static_db.lock().unwrap();
+        triples
+            .iter()
+            .filter(|triple| db.delete_triple(triple))
+            .count()
+    }
+
+    /// Runs a SPARQL Update (`INSERT DATA`, `DELETE DATA`, `DELETE ... INSERT ... WHERE`, ...)
+    /// against the static background data
+    pub fn update_static(&mut self, sparql_update: &str) -> Result<UpdateSummary, String> {
+        execute_sparql_update(sparql_update, &mut self.static_db.lock().unwrap())
     }
 
     /// Get information about configured windows
