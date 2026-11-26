@@ -8,6 +8,7 @@ Changed
 - Adding to an RSP window no longer copies the content of every open window, so filling large windows is much faster
 - `RSPEngine::add_static_ntriples` no longer rebuilds every index and the statistics on each call, so adding static data in small batches is much faster
 - RSP queries that join windows with static data reuse the static solutions until the static data changes, and join with a hash join, so each report is much faster
+- The static patterns of an RSP query are planned from the static data's statistics and planned again as they change, instead of once without any data
 Fixed
 - Rule FILTERs comparing two variables, using `||`, `!` or nested conditions, or reading typed numeric literals, are evaluated as SPARQL FILTERs are; a FILTER variable the rule body does not bind is an error
 - RSP-QL queries apply the FILTER, BIND and VALUES outside their WINDOW blocks and the SELECT projection instead of ignoring them; BIND and VALUES in a query that joins windows or static data are an error

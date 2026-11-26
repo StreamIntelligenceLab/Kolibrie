@@ -396,7 +396,7 @@ where
         }
         let mut database = query_config.database.clone();
 
-        let static_data_plan = if !query_config.static_patterns.is_empty() {
+        let static_logical_plan = if !query_config.static_patterns.is_empty() {
             let logical_plan = build_logical_plan(
                 Vec::new(),
                 query_config.static_patterns.clone(),
@@ -413,10 +413,9 @@ where
 
         let mut optimizer = Streamertail::new(&database);
 
-        let static_data_plan = match static_data_plan {
-            Some(v) => Some(optimizer.find_best_plan(&v)),
-            None => None,
-        };
+        let static_data_plan = static_logical_plan
+            .as_ref()
+            .map(|plan| optimizer.find_best_plan(plan));
 
         let window_plans = window_plans
             .iter()
@@ -426,6 +425,7 @@ where
         Ok(RSPQueryPlan {
             window_plans,
             static_data_plan,
+            static_logical_plan,
             output: query_config.output.clone(),
         })
     }

@@ -33,7 +33,7 @@ use crate::database::KolibrieDB;
 use crate::execute_query::{execute_sparql_update, UpdateSummary};
 use crate::rule_execution::process_rule_definition;
 use crate::streamertail_optimizer::{
-    Condition, ExecutionEngine, LogicalOperator, PhysicalOperator,
+    Condition, DatabaseStats, ExecutionEngine, LogicalOperator, PhysicalOperator, Streamertail,
 };
 use datalog::cross_window_sds::{
     all_component_iris, sds_with_expiry_to_external, Sds, WindowData, WindowedTriple,
@@ -98,6 +98,8 @@ pub struct RSPQueryPlan {
     pub window_plans: Vec<PhysicalOperator>,
     /// Plan for patterns outside any window, if the query has them
     pub static_data_plan: Option<PhysicalOperator>,
+    /// The logical form of that plan, re-planned against the static data as it changes
+    pub static_logical_plan: Option<LogicalOperator>,
     /// The outer FILTERs and SELECT projection, applied once windows and static data are joined;
     /// empty when they were compiled into the single window plan instead
     pub output: OutputStage,
@@ -132,13 +134,23 @@ impl OutputStage {
     }
 }
 
-/// The static plan's solutions, with the static store generation they were computed at
-type StaticCache = Arc<Mutex<Option<(u64, Arc<TextBindings>)>>>;
+/// The static plan's solutions and the plan that produced them, as of one static store
+/// generation
+#[derive(Debug)]
+struct StaticSolutions {
+    generation: u64,
+    stats: Arc<DatabaseStats>,
+    plan: PhysicalOperator,
+    bindings: Arc<TextBindings>,
+}
+
+type StaticCache = Arc<Mutex<Option<StaticSolutions>>>;
 
 /// The static plan and output stage the join path applies, cloned once per coordinator
 #[derive(Debug, Clone)]
 struct JoinStage {
     static_data_plan: Option<PhysicalOperator>,
+    static_logical_plan: Option<LogicalOperator>,
     static_cache: StaticCache,
     output: OutputStage,
 }
@@ -147,6 +159,7 @@ impl JoinStage {
     fn of(plan: &RSPQueryPlan, static_cache: &StaticCache) -> Self {
         Self {
             static_data_plan: plan.static_data_plan.clone(),
+            static_logical_plan: plan.static_logical_plan.clone(),
             static_cache: Arc::clone(static_cache),
             output: plan.output.clone(),
         }
@@ -1200,7 +1213,12 @@ fn emit_results<O>(
     let joined = join_window_results(last_materialized);
 
     let final_results = if let Some(ref plan) = join_stage.static_data_plan {
-        let static_bindings = static_plan_bindings(static_db, plan, &join_stage.static_cache);
+        let static_bindings = static_plan_bindings(
+            static_db,
+            plan,
+            join_stage.static_logical_plan.as_ref(),
+            &join_stage.static_cache,
+        );
         debug!("emit_results: static bindings = {}", static_bindings.len());
         joined.join(&static_bindings)
     } else {
@@ -1240,25 +1258,39 @@ fn join_window_results(window_buffers: &HashMap<String, TextBindings>) -> TextBi
     joined
 }
 
-/// The static plan's solutions, recomputed only when the static store has changed since the
-/// cached ones
+/// The static plan's solutions, recomputed only when the static store has changed, with the plan
+/// re-chosen whenever the store's planning statistics have been refreshed
 fn static_plan_bindings(
     static_db: &Arc<Mutex<KolibrieDB>>,
-    plan: &PhysicalOperator,
+    initial_plan: &PhysicalOperator,
+    logical_plan: Option<&LogicalOperator>,
     cache: &StaticCache,
 ) -> Arc<TextBindings> {
     let mut db = static_db.lock().unwrap();
     let generation = db.dataset_index.generation();
     let mut cache = cache.lock().unwrap();
-    if let Some((cached_at, bindings)) = cache.as_ref() {
-        if *cached_at == generation {
-            return Arc::clone(bindings);
+    if let Some(cached) = cache.as_ref() {
+        if cached.generation == generation {
+            return Arc::clone(&cached.bindings);
         }
     }
+    let stats = db.get_or_build_planning_stats();
+    let plan = match (cache.take(), logical_plan) {
+        (Some(cached), _) if Arc::ptr_eq(&cached.stats, &stats) => cached.plan,
+        (_, Some(logical)) => {
+            Streamertail::with_cached_stats(Arc::clone(&stats)).find_best_plan(logical)
+        }
+        (_, None) => initial_plan.clone(),
+    };
     let bindings = Arc::new(TextBindings::from_maps(&ExecutionEngine::execute(
-        plan, &mut *db,
+        &plan, &mut *db,
     )));
-    *cache = Some((generation, Arc::clone(&bindings)));
+    *cache = Some(StaticSolutions {
+        generation,
+        stats,
+        plan,
+        bindings: Arc::clone(&bindings),
+    });
     bindings
 }
 
@@ -1404,7 +1436,7 @@ fn emit_cross_window_results<O>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::streamertail_optimizer::{build_logical_plan, Streamertail};
+    use crate::streamertail_optimizer::build_logical_plan;
 
     #[test]
     fn static_solutions_are_reused_until_the_store_changes() {
@@ -1424,8 +1456,8 @@ mod tests {
         let static_db = Arc::new(Mutex::new(db));
         let cache: StaticCache = Arc::new(Mutex::new(None));
 
-        let first = static_plan_bindings(&static_db, &plan, &cache);
-        let again = static_plan_bindings(&static_db, &plan, &cache);
+        let first = static_plan_bindings(&static_db, &plan, Some(&logical), &cache);
+        let again = static_plan_bindings(&static_db, &plan, Some(&logical), &cache);
         assert!(
             Arc::ptr_eq(&first, &again),
             "an unchanged store reuses the solutions"
@@ -1436,8 +1468,50 @@ mod tests {
             .lock()
             .unwrap()
             .parse_ntriples_and_add("<http://ex.org/c> <http://ex.org/p> <http://ex.org/d> .");
-        let changed = static_plan_bindings(&static_db, &plan, &cache);
+        let changed = static_plan_bindings(&static_db, &plan, Some(&logical), &cache);
         assert!(!Arc::ptr_eq(&first, &changed));
         assert_eq!(changed.len(), 2);
+    }
+
+    #[test]
+    fn the_static_plan_is_rechosen_for_the_data_that_arrives() {
+        let mut empty = KolibrieDB::new();
+        let prefixes = empty.prefixes.clone();
+        let logical = build_logical_plan(
+            Vec::new(),
+            vec![
+                ("?s", "<http://ex.org/kind>", "<http://ex.org/Stop>"),
+                ("?s", "<http://ex.org/name>", "\"Gent\""),
+            ],
+            Vec::new(),
+            &prefixes,
+            &mut empty,
+            &[],
+            None,
+        );
+        let planned_empty = Streamertail::new(&empty).find_best_plan(&logical);
+        let static_db = Arc::new(Mutex::new(empty));
+        let cache: StaticCache = Arc::new(Mutex::new(None));
+
+        let mut data = String::from("<http://ex.org/s0> <http://ex.org/name> \"Gent\" .\n");
+        for i in 0..2000 {
+            data.push_str(&format!(
+                "<http://ex.org/s{i}> <http://ex.org/kind> <http://ex.org/Stop> .\n"
+            ));
+        }
+        static_db.lock().unwrap().parse_ntriples_and_add(&data);
+        let solutions = static_plan_bindings(&static_db, &planned_empty, Some(&logical), &cache);
+        assert_eq!(solutions.len(), 1);
+
+        let stats = static_db.lock().unwrap().get_or_build_planning_stats();
+        let expected = Streamertail::with_cached_stats(stats).find_best_plan(&logical);
+        let cached = cache.lock().unwrap();
+        let used = &cached.as_ref().expect("cached").plan;
+        assert_ne!(
+            format!("{planned_empty:?}"),
+            format!("{expected:?}"),
+            "statistics change the plan, so reusing the empty-store plan would be visible"
+        );
+        assert_eq!(format!("{used:?}"), format!("{expected:?}"));
     }
 }
