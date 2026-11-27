@@ -134,6 +134,13 @@ impl OutputStage {
     }
 }
 
+/// The incremental SDS+ state, with the static store generation it was derived from
+#[derive(Debug, Default)]
+struct CrossWindowState {
+    sds_plus: SdsWithExpiry,
+    static_generation: Option<u64>,
+}
+
 /// The static plan's solutions and the plan that produced them, as of one static store
 /// generation
 #[derive(Debug)]
@@ -360,7 +367,7 @@ where
     cross_window_enabled: bool,
     cross_window_rules: Arc<Vec<Rule>>,
     cross_window_context: Option<WindowContext>,
-    cross_window_sds_plus: Arc<Mutex<SdsWithExpiry>>,
+    cross_window_sds_plus: Arc<Mutex<CrossWindowState>>,
     cross_window_latest_contents: Arc<Mutex<HashMap<String, Vec<(Triple, u64)>>>>,
     /// The term space the cross-window reasoner shares with the R2R store
     cross_window_dictionary: Option<SharedTerms>,
@@ -575,7 +582,7 @@ where
             cross_window_enabled,
             cross_window_rules: Arc::new(parsed_cross_window_rules),
             cross_window_context,
-            cross_window_sds_plus: Arc::new(Mutex::new(HashMap::new())),
+            cross_window_sds_plus: Arc::new(Mutex::new(CrossWindowState::default())),
             cross_window_latest_contents: Arc::new(Mutex::new(HashMap::new())),
             cross_window_dictionary: shared_dict,
             cross_window_output_iris: Arc::new(cross_window_output_iris),
@@ -1343,6 +1350,7 @@ fn build_cross_window_sds(
                 window.window_iri.clone(),
                 WindowData {
                     alpha: window.width as u64,
+                    slide: window.slide as u64,
                     triples,
                 },
             );
@@ -1409,7 +1417,7 @@ fn emit_cross_window_results<O>(
     ts: usize,
     consumer: &Arc<dyn Fn(O) -> () + Send + Sync>,
     rules: &[Rule],
-    previous_sds_plus: &Arc<Mutex<SdsWithExpiry>>,
+    previous_sds_plus: &Arc<Mutex<CrossWindowState>>,
     latest_contents: &Arc<Mutex<HashMap<String, Vec<(Triple, u64)>>>>,
     dict: &SharedTerms,
     output_iris: &[String],
@@ -1417,19 +1425,28 @@ fn emit_cross_window_results<O>(
 ) where
     O: 'static + Clone + Hash + Eq + From<Vec<(String, String)>>,
 {
+    let static_generation = static_db.lock().unwrap().dataset_index.generation();
     let latest = latest_contents.lock().unwrap().clone();
     let sds = build_cross_window_sds(window_configs, &latest, static_db, dict, output_iris);
 
     let external_buckets = match mode {
         CrossWindowReasoningMode::Incremental => {
+            // A static change can end a fact before its expiry, so derive it all again then
             let new_sds_plus = {
-                let old = previous_sds_plus.lock().unwrap().clone();
+                let state = previous_sds_plus.lock().unwrap();
+                let old = if state.static_generation == Some(static_generation) {
+                    state.sds_plus.clone()
+                } else {
+                    SdsWithExpiry::new()
+                };
+                drop(state);
                 incremental_sds_plus(rules, &sds, &old, dict, ts as u64)
             };
 
             {
-                let mut old = previous_sds_plus.lock().unwrap();
-                *old = new_sds_plus.clone();
+                let mut state = previous_sds_plus.lock().unwrap();
+                state.sds_plus = new_sds_plus.clone();
+                state.static_generation = Some(static_generation);
             }
 
             let component_iris = all_component_iris(&sds);

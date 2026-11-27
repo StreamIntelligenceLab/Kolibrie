@@ -50,9 +50,20 @@ pub struct WindowedTriple {
 pub struct WindowData {
     /// Window width α (in the same time unit as event_time)
     pub alpha: u64,
+    /// How far the window advances, which with `alpha` decides when each triple leaves it
+    pub slide: u64,
     /// Contents of the window, including triples that have already expired: liveness is decided per
     /// fact at translation time, not on arrival
     pub triples: Vec<WindowedTriple>,
+}
+
+impl WindowData {
+    /// When a triple seen at `event_time` leaves the window: the close of the last window instance
+    /// holding it, which opens at the latest multiple of `slide` not after `event_time`
+    pub fn expiry(&self, event_time: u64) -> u64 {
+        let slide = self.slide.max(1);
+        (event_time / slide * slide).saturating_add(self.alpha)
+    }
 }
 
 /// An RSP-QL Streaming Dataset (SDS) at a point in time
@@ -97,7 +108,7 @@ pub fn translate_sds_to_datalog(
 
     for (window_iri, window_data) in &sds.windows {
         for wt in &window_data.triples {
-            let expiry = wt.event_time.saturating_add(window_data.alpha);
+            let expiry = window_data.expiry(wt.event_time);
             if expiry <= current_time {
                 continue;
             }
@@ -209,6 +220,7 @@ mod tests {
             "http://sensor/".to_string(),
             WindowData {
                 alpha: 10,
+                slide: 1,
                 triples: vec![WindowedTriple {
                     subject: "sensorA".to_string(),
                     predicate: "reading".to_string(),

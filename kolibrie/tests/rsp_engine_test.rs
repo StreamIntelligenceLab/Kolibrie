@@ -164,7 +164,8 @@ fn rsp_ql_dstream_semantics() {
 }
 
 use kolibrie::rsp_engine::{
-    OperationMode, QueryExecutionMode, RSPBuilder, RSPEngine, ResultConsumer, SimpleR2R,
+    CrossWindowReasoningMode, OperationMode, QueryExecutionMode, RSPBuilder, RSPEngine,
+    ResultConsumer, SimpleR2R,
 };
 use shared::query::{Fallback, SyncPolicy};
 use shared::triple::Triple;
@@ -1556,4 +1557,63 @@ fn builder_triples_join_as_static_data() {
             .any(|row| row.iter().any(|(k, v)| k == "room" && v.contains("room1"))),
         "{rows:?}"
     );
+}
+
+/// A cross-window rule over static data no longer fires once that static fact is removed
+#[test]
+fn rsp_cross_window_forgets_a_removed_static_fact() {
+    for mode in [
+        CrossWindowReasoningMode::Naive,
+        CrossWindowReasoningMode::Incremental,
+    ] {
+        let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+        let sink = Arc::clone(&results);
+        let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+            .add_rsp_ql_query(
+                r#"REGISTER RSTREAM <http://out/stream> AS
+                SELECT ?sensor ?room
+                FROM NAMED WINDOW :wind1 ON :stream1 [RANGE 10 STEP 10]
+                WHERE { WINDOW :wind1 { ?sensor <http://test/hotspot> ?room . } }"#,
+            )
+            .add_cross_window_rules(
+                r#"{ ?sensor <:wind1http://test/reading> ?value .
+                     ?sensor <urn:kolibrie:static:http://test/locatedIn> ?room }
+                   => { ?sensor <:wind1http://test/hotspot> ?room }"#,
+            )
+            .set_cross_window_reasoning_mode(mode)
+            .add_consumer(ResultConsumer {
+                function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+            })
+            .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+                QueryExecutionMode::Volcano,
+            )))
+            .set_operation_mode(OperationMode::SingleThread)
+            .build()
+            .expect("builds");
+        let located = "<http://test/s0> <http://test/locatedIn> <http://test/room1> .";
+        let reading = "<http://test/s0> <http://test/reading> \"25\" .";
+        engine.add_static_ntriples(located);
+
+        for triple in engine.parse_data(reading) {
+            engine.add_to_stream("stream1", triple, 1);
+        }
+        engine.advance_time(10);
+        assert!(
+            !results.lock().unwrap().is_empty(),
+            "{mode:?}: the hotspot is derived from the static location"
+        );
+
+        assert_eq!(engine.remove_static_ntriples(located), 1);
+        let before = results.lock().unwrap().len();
+        for triple in engine.parse_data(reading) {
+            engine.add_to_stream("stream1", triple, 11);
+        }
+        engine.advance_time(20);
+        let rows = results.lock().unwrap();
+        assert!(
+            rows[before..].is_empty(),
+            "{mode:?}: no hotspot once the location is gone, got {:?}",
+            &rows[before..]
+        );
+    }
 }

@@ -33,6 +33,7 @@ fn make_sds() -> Sds {
         "http://sensor/".to_string(),
         WindowData {
             alpha: 10,
+            slide: 1,
             triples: vec![WindowedTriple {
                 subject: "sensorA".to_string(),
                 predicate: "reading".to_string(),
@@ -45,6 +46,7 @@ fn make_sds() -> Sds {
         "http://map/".to_string(),
         WindowData {
             alpha: 20,
+            slide: 1,
             triples: vec![WindowedTriple {
                 subject: "sensorA".to_string(),
                 predicate: "location".to_string(),
@@ -302,6 +304,7 @@ fn test_expiry_chain_propagation() {
         "http://a/".to_string(),
         WindowData {
             alpha: 10,
+            slide: 1,
             triples: vec![WindowedTriple {
                 subject: "x".to_string(),
                 predicate: "p".to_string(),
@@ -412,4 +415,49 @@ this is not a rule
         parse_n3_document(document, &mut reasoner).is_err(),
         "document parser must reject non-whitespace leftover input"
     );
+}
+
+#[test]
+fn a_tumbling_window_fact_expires_when_its_window_closes() {
+    let dict = make_dict();
+    let rules = parse_rules(&dict);
+    let reading = |event_time| WindowedTriple {
+        subject: "sensorA".to_string(),
+        predicate: "reading".to_string(),
+        object: "25".to_string(),
+        event_time,
+    };
+    let mut sds = make_sds();
+    // RANGE 10 STEP 10: a reading at 9 belongs to [0, 10) only
+    sds.windows.insert(
+        "http://sensor/".to_string(),
+        WindowData {
+            alpha: 10,
+            slide: 10,
+            triples: vec![reading(9)],
+        },
+    );
+    let empty_old: SdsWithExpiry = HashMap::new();
+    let old = incremental_sds_plus(&rules, &sds, &empty_old, &dict, 9);
+    assert!(!pred_strings(
+        &sds_with_expiry_to_external(&old, &dict, &all_component_iris(&sds)),
+        "http://result/",
+        &dict
+    )
+    .is_empty());
+
+    // At 12 the reading's window has closed and the next one holds no reading
+    sds.windows
+        .get_mut("http://sensor/")
+        .unwrap()
+        .triples
+        .clear();
+    let incremental = incremental_sds_plus(&rules, &sds, &old, &dict, 12);
+    let incremental = sds_with_expiry_to_external(&incremental, &dict, &all_component_iris(&sds));
+    let naive = naive_sds_plus(&rules, &sds, &dict, 12);
+    assert_eq!(
+        pred_strings(&incremental, "http://result/", &dict),
+        pred_strings(&naive, "http://result/", &dict)
+    );
+    assert!(pred_strings(&naive, "http://result/", &dict).is_empty());
 }

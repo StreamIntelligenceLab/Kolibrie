@@ -70,6 +70,7 @@ fn make_citybench_sds(size: usize, update_ratio_percent: usize) -> Sds {
         TRAFFIC_IRI.to_string(),
         WindowData {
             alpha: TRAFFIC_ALPHA,
+            slide: 1,
             triples: traffic,
         },
     );
@@ -102,6 +103,7 @@ fn make_citybench_sds(size: usize, update_ratio_percent: usize) -> Sds {
         PARKING_IRI.to_string(),
         WindowData {
             alpha: PARKING_ALPHA,
+            slide: 1,
             triples: parking,
         },
     );
