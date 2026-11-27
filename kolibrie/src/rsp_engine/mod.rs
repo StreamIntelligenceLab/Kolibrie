@@ -35,13 +35,9 @@ use crate::rule_execution::process_rule_definition;
 use crate::streamertail_optimizer::{
     Condition, DatabaseStats, ExecutionEngine, LogicalOperator, PhysicalOperator, Streamertail,
 };
-use datalog::cross_window_sds::{
-    all_component_iris, sds_with_expiry_to_external, Sds, WindowData, WindowedTriple,
-};
+use datalog::cross_window_sds::{Sds, WindowData, WindowedTriple};
 use datalog::parser_n3_logic::{parse_n3_rules_for_sds, WindowContext};
-use datalog::reasoning::materialisation::cross_window_incremental::{
-    incremental_sds_plus, SdsWithExpiry,
-};
+use datalog::reasoning::materialisation::cross_window_incremental::IncrementalSdsPlus;
 use datalog::reasoning::materialisation::cross_window_naive::naive_sds_plus;
 use shared::hybrid::{
     normalize_stream_iri, HybridError, HybridProbabilityResult, SeedId, SeedRegistry,
@@ -137,7 +133,7 @@ impl OutputStage {
 /// The incremental SDS+ state, with the static store generation it was derived from
 #[derive(Debug, Default)]
 struct CrossWindowState {
-    sds_plus: SdsWithExpiry,
+    sds_plus: Option<IncrementalSdsPlus>,
     static_generation: Option<u64>,
 }
 
@@ -1397,6 +1393,70 @@ fn build_cross_window_sds(
     sds
 }
 
+/// Brings the incremental SDS+ to `current_time` and returns each window's facts, by window IRI;
+/// a static change can end a fact before its expiry, so the SDS+ is derived again from scratch then
+fn advance_sds_plus(
+    state: &mut CrossWindowState,
+    window_configs: &[RSPWindow],
+    latest_contents: &HashMap<String, Vec<(Triple, u64)>>,
+    static_db: &Arc<Mutex<KolibrieDB>>,
+    dict: &SharedTerms,
+    output_iris: &[String],
+    rules: &[Rule],
+    current_time: u64,
+) -> HashMap<String, Vec<Triple>> {
+    let static_generation = static_db.lock().unwrap().dataset_index.generation();
+    if state.sds_plus.is_none() || state.static_generation != Some(static_generation) {
+        let mut components: Vec<String> = window_configs
+            .iter()
+            .map(|window| window.window_iri.clone())
+            .collect();
+        components.push(CROSS_WINDOW_STATIC_IRI.to_string());
+        components.extend(output_iris.iter().cloned());
+        let mut sds_plus = IncrementalSdsPlus::new(rules, dict, components);
+        let static_component = window_configs.len();
+        for triple in static_db
+            .lock()
+            .unwrap()
+            .query_default_triples(None, None, None)
+        {
+            sds_plus.insert(static_component, &triple, u64::MAX);
+        }
+        state.sds_plus = Some(sds_plus);
+        state.static_generation = Some(static_generation);
+    }
+    let sds_plus = state.sds_plus.as_mut().expect("the SDS+ was created above");
+    for (component, window) in window_configs.iter().enumerate() {
+        let spec = WindowData {
+            alpha: window.width as u64,
+            slide: window.slide as u64,
+            triples: Vec::new(),
+        };
+        for (triple, event_time) in latest_contents
+            .get(&window.window_iri)
+            .into_iter()
+            .flatten()
+        {
+            let expiry = spec.expiry(*event_time);
+            if expiry > current_time {
+                sds_plus.insert(component, triple, expiry);
+            }
+        }
+    }
+    sds_plus.advance(current_time);
+    let mut facts = sds_plus.component_facts();
+    window_configs
+        .iter()
+        .enumerate()
+        .map(|(component, window)| {
+            (
+                window.window_iri.clone(),
+                facts.remove(&component).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
 fn execute_window_plans_on_external_buckets(
     window_configs: &[RSPWindow],
     window_plans: &[PhysicalOperator],
@@ -1439,34 +1499,25 @@ fn emit_cross_window_results<O>(
 ) where
     O: 'static + Clone + Hash + Eq + From<Vec<(String, String)>>,
 {
-    let static_generation = static_db.lock().unwrap().dataset_index.generation();
     let latest = latest_contents.lock().unwrap().clone();
-    let sds = build_cross_window_sds(window_configs, &latest, static_db, dict, output_iris);
-
     let external_buckets = match mode {
         CrossWindowReasoningMode::Incremental => {
-            // A static change can end a fact before its expiry, so derive it all again then
-            let new_sds_plus = {
-                let state = previous_sds_plus.lock().unwrap();
-                let old = if state.static_generation == Some(static_generation) {
-                    state.sds_plus.clone()
-                } else {
-                    SdsWithExpiry::new()
-                };
-                drop(state);
-                incremental_sds_plus(rules, &sds, &old, dict, ts as u64)
-            };
-
-            {
-                let mut state = previous_sds_plus.lock().unwrap();
-                state.sds_plus = new_sds_plus.clone();
-                state.static_generation = Some(static_generation);
-            }
-
-            let component_iris = all_component_iris(&sds);
-            sds_with_expiry_to_external(&new_sds_plus, dict, &component_iris)
+            let mut state = previous_sds_plus.lock().unwrap();
+            advance_sds_plus(
+                &mut state,
+                window_configs,
+                &latest,
+                static_db,
+                dict,
+                output_iris,
+                rules,
+                ts as u64,
+            )
         }
-        CrossWindowReasoningMode::Naive => naive_sds_plus(rules, &sds, dict, ts as u64),
+        CrossWindowReasoningMode::Naive => {
+            let sds = build_cross_window_sds(window_configs, &latest, static_db, dict, output_iris);
+            naive_sds_plus(rules, &sds, dict, ts as u64)
+        }
     };
 
     let materialized = execute_window_plans_on_external_buckets(

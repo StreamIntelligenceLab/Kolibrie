@@ -11,7 +11,7 @@
 //! Maintaining a materialised streaming dataset across ticks instead of rebuilding it
 
 use crate::cross_window_sds::{
-    all_component_iris, strip_window_prefix, translate_sds_to_datalog, Sds,
+    all_component_iris, annotate_predicate, strip_window_prefix, translate_sds_to_datalog, Sds,
 };
 use crate::reasoning::materialisation::provenance_semi_naive::semi_naive_with_initial_tags_and_delta;
 use crate::reasoning::Reasoner;
@@ -109,4 +109,166 @@ pub fn incremental_sds_plus(
     }
 
     result
+}
+
+/// The SDS+ kept as encoded facts in one reasoner across ticks, so each tick only adds the facts
+/// that are new or live longer and drops those that expired
+///
+/// Components are named by their index in the IRIs given to [`Self::new`]; a fact's predicate is
+/// the component's IRI followed by its local predicate, as [`annotate_predicate`] writes it
+pub struct IncrementalSdsPlus {
+    reasoner: Reasoner,
+    tags: TagStore<ExpirationProvenance>,
+    components: Vec<String>,
+    by_length: Vec<String>,
+    annotated: HashMap<(usize, u32), u32>,
+    local: HashMap<u32, Option<(usize, u32)>>,
+    delta: Vec<Triple>,
+}
+
+impl std::fmt::Debug for IncrementalSdsPlus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncrementalSdsPlus")
+            .field("components", &self.components)
+            .field("facts", &self.reasoner.dataset_index.len_default())
+            .field("expiring", &self.tags.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl IncrementalSdsPlus {
+    /// An empty SDS+ over these component IRIs, deriving with `rules`
+    pub fn new(rules: &[Rule], dict: &SharedTerms, components: Vec<String>) -> Self {
+        let mut reasoner = Reasoner::new();
+        reasoner.adopt_terms(dict.clone());
+        for rule in rules {
+            reasoner.add_rule(rule.clone());
+        }
+        let mut by_length = components.clone();
+        by_length.sort_by_key(|iri| std::cmp::Reverse(iri.len()));
+        Self {
+            reasoner,
+            tags: TagStore::new(ExpirationProvenance),
+            components,
+            by_length,
+            annotated: HashMap::new(),
+            local: HashMap::new(),
+            delta: Vec::new(),
+        }
+    }
+
+    fn annotate(&mut self, component: usize, triple: &Triple) -> Triple {
+        let key = (component, triple.predicate);
+        let predicate = match self.annotated.get(&key) {
+            Some(&id) => id,
+            None => {
+                let dict = self.reasoner.terms();
+                let local = dict.decode(triple.predicate).unwrap_or_default();
+                let id = dict.encode(&annotate_predicate(&self.components[component], &local));
+                self.annotated.insert(key, id);
+                self.local.insert(id, Some(key));
+                id
+            }
+        };
+        Triple {
+            subject: triple.subject,
+            predicate,
+            object: triple.object,
+        }
+    }
+
+    /// Adds `triple` to `component` until `expiry`, unless it is already there as long
+    pub fn insert(&mut self, component: usize, triple: &Triple, expiry: u64) {
+        let fact = self.annotate(component, triple);
+        if !self.reasoner.dataset_index.insert(&fact) && self.tags.get_tag(&fact) >= expiry {
+            return;
+        }
+        self.tags.set_tag(&fact, expiry);
+        self.delta.push(fact);
+    }
+
+    /// Drops the facts expired by `current_time`, then derives from the facts added since the
+    /// last call
+    pub fn advance(&mut self, current_time: u64) {
+        let expired: Vec<Triple> = self
+            .tags
+            .iter()
+            .filter(|(_, &expiry)| expiry <= current_time)
+            .map(|(fact, _)| fact.clone())
+            .collect();
+        for fact in &expired {
+            self.reasoner.dataset_index.delete(fact);
+            self.tags.set_tag(fact, u64::MAX);
+        }
+        let delta = std::mem::take(&mut self.delta);
+        if delta.is_empty() {
+            return;
+        }
+        let tags = std::mem::replace(&mut self.tags, TagStore::new(ExpirationProvenance));
+        let (_, tags) = semi_naive_with_initial_tags_and_delta(
+            &mut self.reasoner,
+            None,
+            ExpirationProvenance,
+            tags,
+            delta,
+        );
+        self.tags = tags;
+    }
+
+    fn component_of(&mut self, predicate: u32) -> Option<(usize, u32)> {
+        if let Some(&known) = self.local.get(&predicate) {
+            return known;
+        }
+        let dict = self.reasoner.terms();
+        let found = dict.decode(predicate).and_then(|text| {
+            let (iri, local) = strip_window_prefix(&text, &self.by_length)?;
+            let component = self.components.iter().position(|c| c == iri)?;
+            Some((component, dict.encode(local)))
+        });
+        self.local.insert(predicate, found);
+        found
+    }
+
+    /// The live facts of each component, by component index, with their local predicates
+    pub fn component_facts(&mut self) -> HashMap<usize, Vec<Triple>> {
+        let mut facts: HashMap<usize, Vec<Triple>> = HashMap::new();
+        for fact in self.reasoner.dataset_index.query(None, None, None) {
+            if let Some((component, predicate)) = self.component_of(fact.predicate) {
+                facts.entry(component).or_default().push(Triple {
+                    subject: fact.subject,
+                    predicate,
+                    object: fact.object,
+                });
+            }
+        }
+        facts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn triple(dict: &SharedTerms, s: &str, p: &str, o: &str) -> Triple {
+        let (subject, predicate, object) = dict.encode_triple(s, p, o);
+        Triple {
+            subject,
+            predicate,
+            object,
+        }
+    }
+
+    #[test]
+    fn a_fact_lives_until_its_latest_expiry_and_is_then_dropped() {
+        let dict = SharedTerms::new();
+        let mut sds_plus = IncrementalSdsPlus::new(&[], &dict, vec!["http://w/".to_string()]);
+        let reading = triple(&dict, "s", "reading", "1");
+        sds_plus.insert(0, &reading, 10);
+        sds_plus.insert(0, &reading, 20);
+        sds_plus.insert(0, &reading, 15);
+        sds_plus.advance(12);
+        assert_eq!(sds_plus.component_facts()[&0], vec![reading]);
+        sds_plus.advance(20);
+        assert!(sds_plus.component_facts().is_empty());
+    }
 }

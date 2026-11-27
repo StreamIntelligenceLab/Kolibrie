@@ -1685,3 +1685,100 @@ fn rsp_cross_window_rule_premise_must_name_a_window() {
         .expect("a premise without a window is an error");
     assert!(error.contains("names no window"), "{error}");
 }
+
+/// Rows per report from a cross-window query over two sliding windows and static data that
+/// changes halfway, so incremental reasoning can be held to what naive reasoning derives
+fn sliding_cross_window_reports(mode: CrossWindowReasoningMode) -> Vec<Vec<String>> {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+        .add_rsp_ql_query(
+            r#"REGISTER RSTREAM <http://out/stream> AS
+            SELECT *
+            FROM NAMED WINDOW :w1 ON :stream1 [RANGE 20 STEP 10]
+            FROM NAMED WINDOW :w2 ON :stream2 [RANGE 30 STEP 10]
+            WHERE {
+                WINDOW :w1 { ?s <http://test/alarm> ?b . }
+                WINDOW :w2 { ?s <http://test/at> ?r . }
+            }"#,
+        )
+        .add_rules(
+            r#"{ ?s <:w1http://test/reading> ?v .
+                 ?s <:w2http://test/at> ?r .
+                 ?r <urn:kolibrie:static:http://test/inBuilding> ?b }
+               => { ?s <:w1http://test/alarm> ?b }"#,
+        )
+        .add_triples(
+            "<http://test/r0> <http://test/inBuilding> <http://test/b0> .\n\
+             <http://test/r1> <http://test/inBuilding> <http://test/b1> .",
+        )
+        .set_cross_window_reasoning_mode(mode)
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+        })
+        .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+            QueryExecutionMode::Volcano,
+        )))
+        .set_operation_mode(OperationMode::SingleThread)
+        .build()
+        .expect("builds");
+    let mut reports = Vec::new();
+    for tick in 0..8usize {
+        let start = tick * 10 + 1;
+        for sensor in 0..6usize {
+            if (sensor + tick) % 3 != 0 {
+                let reading = format!("<http://test/s{sensor}> <http://test/reading> \"{tick}\" .");
+                for triple in engine.parse_data(&reading) {
+                    engine.add_to_stream("stream1", triple, start + sensor);
+                }
+            }
+            if sensor % 2 == tick % 2 {
+                let at = format!(
+                    "<http://test/s{sensor}> <http://test/at> <http://test/r{}> .",
+                    (sensor + tick / 2) % 2
+                );
+                for triple in engine.parse_data(&at) {
+                    engine.add_to_stream("stream2", triple, start + sensor);
+                }
+            }
+        }
+        if tick == 4 {
+            engine.remove_static_ntriples(
+                "<http://test/r1> <http://test/inBuilding> <http://test/b1> .",
+            );
+            engine.add_static_ntriples(
+                "<http://test/r0> <http://test/inBuilding> <http://test/b2> .",
+            );
+        }
+        engine.advance_time(start + 9);
+        let mut rows: Vec<String> = results
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|mut row| {
+                row.sort();
+                format!("{row:?}")
+            })
+            .collect();
+        rows.sort();
+        reports.push(rows);
+    }
+    engine.stop();
+    reports
+}
+
+/// Incremental cross-window reasoning reports the same rows as naive reasoning, report by report
+#[test]
+fn rsp_incremental_cross_window_reasoning_matches_naive_over_time() {
+    let naive = sliding_cross_window_reports(CrossWindowReasoningMode::Naive);
+    let incremental = sliding_cross_window_reports(CrossWindowReasoningMode::Incremental);
+    assert!(
+        naive.iter().filter(|rows| !rows.is_empty()).count() > 4,
+        "the scenario derives in most reports: {naive:?}"
+    );
+    assert!(
+        naive.iter().flatten().any(|row| row.contains("b2")),
+        "the static change shows: {naive:?}"
+    );
+    assert_eq!(naive, incremental);
+}

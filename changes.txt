@@ -4,6 +4,7 @@ Added
 - Static background data of a running RSP engine can be changed: `RSPEngine::remove_static_ntriples`, `add_static_triples`, `remove_static_triples`, and `update_static` for SPARQL Update
 - `RSPEngine::advance_time` moves the clock of every window, so windows report when their time has passed instead of when the next item arrives
 - `RSPBuilder::add_rules` runs N3 rules over `<WINDOW_IRIpredicate>` or `<urn:kolibrie:static:predicate>` predicates as cross-window reasoning by itself, so `add_cross_window_rules` is no longer needed for them
+- `IncrementalSdsPlus` keeps a materialised streaming dataset as encoded facts across ticks
 Changed
 - `WindowBlock::patterns` is replaced by `WindowBlock::pattern`, the block's group graph pattern
 - An N3 RDF Message Log names its stream and envelopes under `urn:kolibrie:rdf-message-stream:1` instead of `urn:eyeron:rdf-message-stream:1`
@@ -13,6 +14,7 @@ Changed
 - RSP queries that join windows with static data reuse the static solutions until the static data changes, and join with a hash join, so each report is much faster
 - The static patterns of an RSP query are planned from the static data's statistics and planned again as they change, instead of once without any data
 - Datalog rules join each premise on the variables already bound instead of in written order, so a rule whose premises are not written in a connected order no longer builds a cross product and runs much faster
+- Incremental cross-window (SDS+) reasoning in the RSP engine keeps its facts encoded in one reasoner across reports and loads static data once per change, instead of decoding, re-encoding and reloading every window and static fact on each report, so each report is much faster with large windows or static data
 Fixed
 - Rule FILTERs comparing two variables, using `||`, `!` or nested conditions, or reading typed numeric literals, are evaluated as SPARQL FILTERs are; a FILTER variable the rule body does not bind is an error
 - RSP-QL queries apply the FILTER, BIND and VALUES outside their WINDOW blocks and the SELECT projection instead of ignoring them; BIND and VALUES in a query that joins windows or static data are an error
