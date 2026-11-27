@@ -233,7 +233,7 @@ pub(crate) fn sha1_hex(data: &[u8]) -> String {
 }
 
 /// A UUID-shaped string from the first 16 bytes of the text's SHA-1, with version 5 and the
-/// RFC 4122 variant set; no namespace is mixed in, as in eyeron
+/// RFC 4122 variant set; no namespace is mixed in
 fn uuid_of(text: &str) -> String {
     let hex = sha1_hex(text.as_bytes());
     let mut bytes = [0u8; 16];

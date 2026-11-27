@@ -8,7 +8,7 @@
  * you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Proofs of what a run outputs, in eyeron's `pe:` vocabulary, so eyeron's checker can verify them
+//! Proofs of what a run outputs, in the `pe:` proof vocabulary that proof checkers verify
 
 use crate::builtins::Builtin;
 use crate::parser::{LOCAL_EXISTENTIAL, LOCAL_UNIVERSAL};
@@ -42,7 +42,7 @@ enum Premise {
 }
 
 impl N3Reasoner {
-    /// A proof of what the run output, for eyeron's `--check-proof`: the claims, then one step for
+    /// A `pe:` proof of what the run output: the claims, then one step for
     /// every triple they rest on
     ///
     /// The run must have had [`N3Reasoner::enable_proofs`] called before loading. A triple
@@ -411,7 +411,7 @@ impl N3Reasoner {
     }
 }
 
-/// A term as N3, its blank nodes labelled as eyeron reads the source and a witness by its number
+/// A term as N3, its blank nodes labelled as in the source and a witness by its number
 /// after `witness`
 fn render(node: &Node, witness: &str) -> String {
     Renderer {

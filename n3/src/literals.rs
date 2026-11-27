@@ -224,7 +224,7 @@ fn valid_iri(value: &str) -> bool {
         })
 }
 
-/// A term written the way eyeron's `Debug` writes it, so skolem IRIs follow its scheme
+/// A term in the debug spelling that skolem IRIs are derived from
 fn debug_text(m: &Matcher<'_>, id: u32) -> String {
     if let Some(items) = m.list_items(id) {
         let members: Vec<String> = items.iter().map(|&item| debug_text(m, item)).collect();

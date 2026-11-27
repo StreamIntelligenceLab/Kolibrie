@@ -75,9 +75,9 @@ fn is_message_delimiter(line: &str) -> bool {
 }
 
 const MESSAGE: &str = "https://eyereasoner.github.io/eyeling/vocab/message#";
-const STREAM: &str = "urn:eyeron:rdf-message-stream:1";
+const STREAM: &str = "urn:kolibrie:rdf-message-stream:1";
 
-/// Parses an RDF Message Log into the replay view eyeron gives it: one stream, an ordered
+/// Parses an RDF Message Log into its replay view: one stream, an ordered
 /// envelope per message, and each non-empty message's triples as a named payload graph
 ///
 /// # Errors
@@ -176,7 +176,7 @@ pub fn parse_message_log(text: &str, base: Option<&str>) -> Result<Document, N3E
             ));
             continue;
         }
-        // Labels are the message's own, spelled as eyeron spells them so proofs can name them.
+        // Labels are the message's own, spelled as in the source so proofs can name them.
         let payload_document = parse_with(
             &format!("{prefixes}\n{body}"),
             base,
@@ -249,7 +249,7 @@ fn parse_with(
     Ok(parser.document)
 }
 
-/// Prefixes usable without a declaration, as eyeron and cwm predefine them
+/// Prefixes usable without a declaration, as N3 reasoners conventionally predefine them
 const WELL_KNOWN_PREFIXES: [(&str, &str); 10] = [
     ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
     ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
@@ -546,7 +546,7 @@ impl Parser {
         loop {
             let (verb, inverse) = self.parse_verb(out)?;
             loop {
-                // eyeron lists a statement before those its object's brackets imply
+                // A statement is listed before those its object's brackets imply
                 let mut nested = Vec::new();
                 let object = self.parse_path(&mut nested)?;
                 let statement = if inverse {
@@ -657,7 +657,7 @@ impl Parser {
         reifier
     }
 
-    /// A blank node the syntax implies, named as eyeron names it, `kind` then a counter shared by
+    /// A blank node the syntax implies, named `kind` then a counter shared by
     /// every kind, skipping labels the source spells itself
     fn fresh_blank(&mut self, kind: &str) -> Node {
         loop {

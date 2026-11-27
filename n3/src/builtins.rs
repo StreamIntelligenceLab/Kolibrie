@@ -89,8 +89,8 @@ pub enum Builtin {
     Time(TimeOp),
 }
 
-/// The built-ins eyeron implements that this engine does not yet, by namespace and local name;
-/// any other name in a built-in namespace is an ordinary predicate, as in eyeron
+/// Known built-ins this engine does not implement yet, by namespace and local name; any other
+/// name in a built-in namespace is an ordinary predicate
 const NOT_YET: [(&str, &str); 5] = [
     (
         "https://eyereasoner.github.io/eyeling/vocab/sudoku#",
@@ -243,7 +243,7 @@ impl Builtin {
         }
     }
 
-    /// Whether an IRI names a built-in eyeron implements and this engine does not yet
+    /// Whether an IRI names a known built-in this engine does not implement yet
     pub(crate) fn not_yet(iri: &str) -> bool {
         NOT_YET
             .iter()

@@ -33,7 +33,7 @@ pub use error::N3Error;
 pub use parser::{parse_document, parse_message_log, parse_rdf_star, parse_trig};
 pub use reasoner::N3Reasoner;
 
-/// Parses one input the way eyeron chooses its reader: an RDF Message Log when the text is one,
+/// Parses one input with the reader it calls for: an RDF Message Log when the text is one,
 /// TriG when `trig` is set, N3 otherwise
 ///
 /// # Errors
