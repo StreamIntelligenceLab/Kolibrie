@@ -35,8 +35,8 @@ use crate::rule_execution::process_rule_definition;
 use crate::streamertail_optimizer::{
     Condition, DatabaseStats, ExecutionEngine, LogicalOperator, PhysicalOperator, Streamertail,
 };
-use datalog::cross_window_sds::{Sds, WindowData, WindowedTriple};
-use datalog::parser_n3_logic::{parse_n3_rules_for_sds, WindowContext};
+use datalog::cross_window_sds::{strip_window_prefix, Sds, WindowData, WindowedTriple};
+use datalog::parser_n3_logic::WindowContext;
 use datalog::reasoning::materialisation::cross_window_incremental::IncrementalSdsPlus;
 use datalog::reasoning::materialisation::cross_window_naive::naive_sds_plus;
 use shared::hybrid::{
@@ -45,6 +45,9 @@ use shared::hybrid::{
 use shared::triple::Triple;
 
 pub mod builder;
+mod cross_window_rules;
+
+use cross_window_rules::{lower_n3_rules, RuleWindows};
 
 pub use crate::rsp::simple_r2r::QueryExecutionMode;
 pub use crate::rsp::simple_r2r::SimpleR2R;
@@ -183,6 +186,8 @@ pub struct WindowResult {
     pub raw_triples: Vec<(Triple, u64)>,
 }
 
+/// The component cross-window reasoning keeps static data under, and the conclusions outside
+/// any window
 pub(crate) const CROSS_WINDOW_STATIC_IRI: &str = "urn:kolibrie:static:";
 
 /// The callback the output stream is delivered to
@@ -365,7 +370,6 @@ where
     cross_window_latest_contents: Arc<Mutex<HashMap<String, Vec<(Triple, u64)>>>>,
     /// The term space the cross-window reasoner shares with the R2R store
     cross_window_dictionary: Option<SharedTerms>,
-    cross_window_output_iris: Arc<Vec<String>>,
     cross_window_reasoning_mode: CrossWindowReasoningMode,
     hybrid_seed_registry: Arc<Mutex<SeedRegistry>>,
     latest_hybrid_results: Arc<Mutex<HashMap<String, HashMap<Triple, HybridProbabilityResult>>>>,
@@ -442,52 +446,21 @@ where
 
         let mut parsed_cross_window_rules = Vec::new();
         let mut cross_window_context = None;
-        let mut cross_window_output_iris = Vec::new();
         if let Some(n3_rules) = cross_window_rules {
             let dict = shared_dict.as_ref().ok_or_else(|| {
                 "Cross-window SDS+ reasoning requires a SimpleR2R shared dictionary".to_string()
             })?;
-            let mut reasoner = datalog::reasoning::Reasoner::new();
-            reasoner.adopt_terms(dict.clone());
-            let window_widths: HashMap<String, u64> = query_config
-                .windows
-                .iter()
-                .map(|w| (w.window_iri.clone(), w.width as u64))
-                .collect();
-            let (rules, context) =
-                parse_n3_rules_for_sds(n3_rules, &mut reasoner, window_widths)
-                    .map_err(|e| format!("Failed to parse cross-window N3 rules: {}", e))?;
-            for rule in &rules {
-                for (_, predicate, _) in &rule.premise {
-                    let Term::Constant(id) = predicate else {
-                        continue;
-                    };
-                    let iri = reasoner.decode_term(*id).unwrap_or_default();
-                    if !context.predicate_to_window.contains_key(id)
-                        && !iri.starts_with(CROSS_WINDOW_STATIC_IRI)
-                    {
-                        return Err(format!(
-                            "cross-window rule premise <{iri}> names no window; write it as \
-                             <WINDOW_IRIpredicate> or <{CROSS_WINDOW_STATIC_IRI}predicate>"
-                        ));
-                    }
-                }
-            }
-            let window_iris: HashSet<String> = query_config
-                .windows
-                .iter()
-                .map(|w| w.window_iri.clone())
-                .collect();
-            cross_window_output_iris = context
-                .all_component_iris
-                .iter()
-                .filter(|iri| {
-                    !window_iris.contains(*iri) && iri.as_str() != CROSS_WINDOW_STATIC_IRI
-                })
-                .cloned()
-                .collect();
+            let windows = RuleWindows::new(
+                query_config
+                    .windows
+                    .iter()
+                    .map(|w| w.window_iri.clone())
+                    .collect(),
+                query_config.database.prefixes.clone(),
+            );
+            let rules = lower_n3_rules(n3_rules, &windows, dict)?;
+            cross_window_context = Some(window_context(&rules, dict, &query_config.windows));
             parsed_cross_window_rules = rules;
-            cross_window_context = Some(context);
         }
 
         if !triples.trim().is_empty() {
@@ -595,7 +568,6 @@ where
             cross_window_sds_plus: Arc::new(Mutex::new(CrossWindowState::default())),
             cross_window_latest_contents: Arc::new(Mutex::new(HashMap::new())),
             cross_window_dictionary: shared_dict,
-            cross_window_output_iris: Arc::new(cross_window_output_iris),
             cross_window_reasoning_mode,
             hybrid_seed_registry: Arc::new(Mutex::new(SeedRegistry::new())),
             latest_hybrid_results: Arc::new(Mutex::new(HashMap::new())),
@@ -701,7 +673,6 @@ where
         let cross_window_sds_plus = Arc::clone(&self.cross_window_sds_plus);
         let cross_window_latest_contents = Arc::clone(&self.cross_window_latest_contents);
         let cross_window_dictionary = self.cross_window_dictionary.clone();
-        let cross_window_output_iris = Arc::clone(&self.cross_window_output_iris);
         let cross_window_reasoning_mode = self.cross_window_reasoning_mode;
         let window_configs = self.window_configs.clone();
         let window_plans = self.rsp_query_plan.window_plans.clone();
@@ -746,7 +717,6 @@ where
                                                         &cross_window_sds_plus,
                                                         &cross_window_latest_contents,
                                                         dict,
-                                                        &cross_window_output_iris,
                                                         cross_window_reasoning_mode,
                                                     );
                                                 }
@@ -833,7 +803,6 @@ where
                                     &cross_window_sds_plus,
                                     &cross_window_latest_contents,
                                     dict,
-                                    &cross_window_output_iris,
                                     cross_window_reasoning_mode,
                                 );
                             }
@@ -868,7 +837,6 @@ where
                                                 &cross_window_sds_plus,
                                                 &cross_window_latest_contents,
                                                 dict,
-                                                &cross_window_output_iris,
                                                 cross_window_reasoning_mode,
                                             );
                                         }
@@ -915,7 +883,6 @@ where
                             &cross_window_sds_plus,
                             &cross_window_latest_contents,
                             dict,
-                            &cross_window_output_iris,
                             cross_window_reasoning_mode,
                         );
                     }
@@ -1037,7 +1004,6 @@ where
                         &self.cross_window_sds_plus,
                         &self.cross_window_latest_contents,
                         dict,
-                        &self.cross_window_output_iris,
                         self.cross_window_reasoning_mode,
                     );
                 }
@@ -1326,12 +1292,46 @@ fn static_plan_bindings(
     bindings
 }
 
+/// Which window each window-scoped predicate of `rules` reads or writes
+fn window_context(rules: &[Rule], dict: &SharedTerms, windows: &[RSPWindow]) -> WindowContext {
+    let mut all_component_iris: Vec<String> = windows
+        .iter()
+        .map(|window| window.window_iri.clone())
+        .chain([CROSS_WINDOW_STATIC_IRI.to_string()])
+        .collect();
+    all_component_iris.sort_by_key(|iri| std::cmp::Reverse(iri.len()));
+    let mut predicate_to_window = HashMap::new();
+    for (_, predicate, _) in rules
+        .iter()
+        .flat_map(|rule| rule.premise.iter().chain(&rule.conclusion))
+    {
+        let Term::Constant(id) = predicate else {
+            continue;
+        };
+        let Some(text) = dict.decode(*id) else {
+            continue;
+        };
+        if let Some((window, _)) = strip_window_prefix(&text, &all_component_iris) {
+            if window != CROSS_WINDOW_STATIC_IRI {
+                predicate_to_window.insert(*id, window.to_string());
+            }
+        }
+    }
+    WindowContext {
+        predicate_to_window,
+        window_widths: windows
+            .iter()
+            .map(|window| (window.window_iri.clone(), window.width as u64))
+            .collect(),
+        all_component_iris,
+    }
+}
+
 fn build_cross_window_sds(
     window_configs: &[RSPWindow],
     latest_contents: &HashMap<String, Vec<(Triple, u64)>>,
     static_db: &Arc<Mutex<KolibrieDB>>,
     dict: &SharedTerms,
-    output_iris: &[String],
 ) -> Sds {
     let mut sds = Sds::new();
 
@@ -1367,10 +1367,6 @@ fn build_cross_window_sds(
         }
     }
 
-    for iri in output_iris {
-        sds.output_iris.insert(iri.clone());
-    }
-
     let static_triples = {
         let db = static_db.lock().unwrap();
         let dict_r = dict.view();
@@ -1401,7 +1397,6 @@ fn advance_sds_plus(
     latest_contents: &HashMap<String, Vec<(Triple, u64)>>,
     static_db: &Arc<Mutex<KolibrieDB>>,
     dict: &SharedTerms,
-    output_iris: &[String],
     rules: &[Rule],
     current_time: u64,
 ) -> HashMap<String, Vec<Triple>> {
@@ -1412,7 +1407,6 @@ fn advance_sds_plus(
             .map(|window| window.window_iri.clone())
             .collect();
         components.push(CROSS_WINDOW_STATIC_IRI.to_string());
-        components.extend(output_iris.iter().cloned());
         let mut sds_plus = IncrementalSdsPlus::new(rules, dict, components);
         let static_component = window_configs.len();
         for triple in static_db
@@ -1494,7 +1488,6 @@ fn emit_cross_window_results<O>(
     previous_sds_plus: &Arc<Mutex<CrossWindowState>>,
     latest_contents: &Arc<Mutex<HashMap<String, Vec<(Triple, u64)>>>>,
     dict: &SharedTerms,
-    output_iris: &[String],
     mode: CrossWindowReasoningMode,
 ) where
     O: 'static + Clone + Hash + Eq + From<Vec<(String, String)>>,
@@ -1509,13 +1502,12 @@ fn emit_cross_window_results<O>(
                 &latest,
                 static_db,
                 dict,
-                output_iris,
                 rules,
                 ts as u64,
             )
         }
         CrossWindowReasoningMode::Naive => {
-            let sds = build_cross_window_sds(window_configs, &latest, static_db, dict, output_iris);
+            let sds = build_cross_window_sds(window_configs, &latest, static_db, dict);
             naive_sds_plus(rules, &sds, dict, ts as u64)
         }
     };

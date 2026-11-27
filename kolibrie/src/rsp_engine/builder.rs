@@ -15,7 +15,7 @@ use crate::rsp::r2r::R2ROperator;
 use crate::rsp::r2s::StreamOperator;
 use crate::rsp::s2r::{ReportStrategy, Tick};
 use crate::rsp::simple_r2r::SimpleR2R;
-use crate::rsp_engine::CROSS_WINDOW_STATIC_IRI;
+use crate::rsp_engine::cross_window_rules::{n3_reads_windows, RuleWindows};
 use crate::rsp_engine::{
     CrossWindowReasoningMode, OperationMode, OutputStage, QueryExecutionMode, RSPEngine,
     RSPQueryPlan, RSPWindow, ResultConsumer,
@@ -24,8 +24,6 @@ use crate::streamertail_optimizer::{
     build_logical_plan, build_logical_plan_from_group, condition_from_filter_with_resolver,
     LogicalOperator, PhysicalOperator, Streamertail,
 };
-use datalog::parser_n3_logic::parse_n3_rules_for_sds;
-use datalog::reasoning::Reasoner;
 use shared::query::{
     FilterExpression, GroupGraphPattern, RSPQLSelectQuery, StreamType, SyncPolicy, ValuesClause,
     WindowBlock, WindowClause,
@@ -33,7 +31,6 @@ use shared::query::{
 use shared::rule::Rule;
 use shared::triple::Triple;
 use std::any::TypeId;
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -205,7 +202,7 @@ where
     }
 
     /// Enable cross-window SDS+ reasoning with an N3 rule document; [`Self::add_rules`] chooses
-    /// it by itself for rules over window-scoped or static predicates
+    /// it by itself for rules with a `{ … } <urn:kolibrie:window> :window` graph
     pub fn add_cross_window_rules(mut self, n3_rules: &'a str) -> RSPBuilder<'a, I, O> {
         self.cross_window_rules = Some(n3_rules);
         self
@@ -232,9 +229,12 @@ where
         self
     }
 
-    /// Adds N3 reasoning rules: rules over plain predicates run on each window's content, and
-    /// rules over `<WINDOW_IRIpredicate>` or `<urn:kolibrie:static:predicate>` run as
-    /// cross-window SDS+ reasoning
+    /// Adds N3 reasoning rules
+    ///
+    /// Rules made of plain triples run on each window's content. Rules holding a graph
+    /// `{ … } <urn:kolibrie:window> :window`, which puts its triples in that window of the query,
+    /// run as cross-window SDS+ reasoning; their plain triples are static data, and in a
+    /// conclusion a fact other rules can read but no window query sees
     pub fn add_rules(mut self, rules: &'a str) -> RSPBuilder<'a, I, O> {
         self.rules = Some(rules);
         self
@@ -453,7 +453,9 @@ where
         let operation_mode = self.operation_mode;
         let (rules, cross_window_rules) = match self.cross_window_rules.take() {
             Some(cross_window) => (rules, Some(cross_window)),
-            None if rules_read_windows(rules, rsp_ql_query) => ("", Some(rules)),
+            None if n3_reads_windows(rules, &RuleWindows::of_query(rsp_ql_query))? => {
+                ("", Some(rules))
+            }
             None => (rules, None),
         };
         if cross_window_rules.is_some()
@@ -505,28 +507,4 @@ where
             self.cross_window_reasoning_mode,
         )
     }
-}
-
-/// Whether N3 `rules` name a window of `query`, or static data, in a predicate, which makes them
-/// cross-window rules
-fn rules_read_windows(rules: &str, query: &str) -> bool {
-    if rules.trim().is_empty() {
-        return false;
-    }
-    let Ok((_, parsed)) = parse_combined_query(query) else {
-        return false;
-    };
-    let Some(register) = parsed.register_clause else {
-        return false;
-    };
-    let mut components: HashMap<String, u64> = register
-        .query
-        .window_clause
-        .iter()
-        .map(|window| (window.window_iri.to_string(), 0))
-        .collect();
-    components.insert(CROSS_WINDOW_STATIC_IRI.to_string(), 0);
-    let mut scratch = Reasoner::new();
-    parse_n3_rules_for_sds(rules, &mut scratch, components)
-        .is_ok_and(|(_, context)| !context.predicate_to_window.is_empty())
 }

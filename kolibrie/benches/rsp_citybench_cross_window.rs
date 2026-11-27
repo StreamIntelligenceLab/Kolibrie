@@ -31,13 +31,13 @@ WHERE {
 
 const CROSS_WINDOW_RULES: &str = r#"
 {
-  ?road <:trafficWindowhttp://citybench.example/avgSpeed> ?speed .
-  ?lot <:parkingWindowhttp://citybench.example/nearRoad> ?road .
-  ?lot <:parkingWindowhttp://citybench.example/occupancy> ?occupancy
+  { ?road <http://citybench.example/avgSpeed> ?speed } <urn:kolibrie:window> :trafficWindow .
+  { ?lot <http://citybench.example/nearRoad> ?road .
+    ?lot <http://citybench.example/occupancy> ?occupancy } <urn:kolibrie:window> :parkingWindow
 }
 =>
 {
-  ?road <:trafficWindowhttp://citybench.example/congested> <true>
+  { ?road <http://citybench.example/congested> <true> } <urn:kolibrie:window> :trafficWindow
 }
 "#;
 
@@ -57,12 +57,12 @@ const PER_WINDOW_RULES: &str = r#"
 /// A cross-window rule whose premise never matches, so only the SDS+ pipeline itself costs
 const IDLE_CROSS_WINDOW_RULES: &str = r#"
 {
-  ?road <:trafficWindowhttp://citybench.example/neverSeen> ?x .
-  ?lot <:parkingWindowhttp://citybench.example/nearRoad> ?road
+  { ?road <http://citybench.example/neverSeen> ?x } <urn:kolibrie:window> :trafficWindow .
+  { ?lot <http://citybench.example/nearRoad> ?road } <urn:kolibrie:window> :parkingWindow
 }
 =>
 {
-  ?road <:trafficWindowhttp://citybench.example/congested> <true>
+  { ?road <http://citybench.example/congested> <true> } <urn:kolibrie:window> :trafficWindow
 }
 "#;
 

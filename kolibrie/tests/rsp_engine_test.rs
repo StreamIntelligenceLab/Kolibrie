@@ -817,9 +817,9 @@ fn make_cross_window_query() -> &'static str {
 
 fn make_cross_window_rules() -> &'static str {
     r#"
-{ ?sensor <:wind1http://test/reading> ?value .
-  ?sensor <:wind2http://test/location> ?room }
-=> { ?sensor <:wind1http://test/hotspot> ?room }
+{ { ?sensor <http://test/reading> ?value } <urn:kolibrie:window> :wind1 .
+  { ?sensor <http://test/location> ?room } <urn:kolibrie:window> :wind2 }
+=> { { ?sensor <http://test/hotspot> ?room } <urn:kolibrie:window> :wind1 }
     "#
 }
 
@@ -1576,9 +1576,9 @@ fn rsp_cross_window_forgets_a_removed_static_fact() {
                 WHERE { WINDOW :wind1 { ?sensor <http://test/hotspot> ?room . } }"#,
             )
             .add_cross_window_rules(
-                r#"{ ?sensor <:wind1http://test/reading> ?value .
-                     ?sensor <urn:kolibrie:static:http://test/locatedIn> ?room }
-                   => { ?sensor <:wind1http://test/hotspot> ?room }"#,
+                r#"{ { ?sensor <http://test/reading> ?value } <urn:kolibrie:window> :wind1 .
+                     ?sensor <http://test/locatedIn> ?room }
+                   => { { ?sensor <http://test/hotspot> ?room } <urn:kolibrie:window> :wind1 }"#,
             )
             .set_cross_window_reasoning_mode(mode)
             .add_consumer(ResultConsumer {
@@ -1672,18 +1672,53 @@ fn rsp_cross_window_rules_reject_plain_rules_alongside() {
     assert!(error.contains("cannot be combined"), "{error}");
 }
 
-/// A cross-window rule premise that names no window could never match, so it is an error
+/// Rules joining a window name and a predicate in one IRI are rejected with how to rewrite them,
+/// whichever method they are given through
 #[test]
-fn rsp_cross_window_rule_premise_must_name_a_window() {
-    let error = cross_window_builder()
-        .add_cross_window_rules(
-            "{ ?s <:wind1http://test/reading> ?v . ?s <http://test/location> ?r } \
-             => { ?s <:wind1http://test/hotspot> ?r }",
+fn rsp_run_together_window_predicates_are_an_error() {
+    let rule = "{ ?s <:wind1http://test/reading> ?v } => { ?s <:wind1http://test/hotspot> ?v }";
+    for builder in [
+        cross_window_builder().add_rules(rule),
+        cross_window_builder().add_cross_window_rules(rule),
+    ] {
+        let error = builder.build().err().expect("the old syntax is an error");
+        assert!(error.contains("<urn:kolibrie:window>"), "{error}");
+    }
+}
+
+/// A rule's conclusion outside any window is kept for other rules to read as static data
+#[test]
+fn rsp_cross_window_rules_chain_through_a_conclusion_outside_any_window() {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = cross_window_builder()
+        .add_rules(
+            r#"{ { ?s <http://test/reading> ?v } <urn:kolibrie:window> :wind1 }
+               => { ?s <http://test/active> <http://test/yes> } .
+               { ?s <http://test/active> <http://test/yes> .
+                 { ?s <http://test/location> ?room } <urn:kolibrie:window> :wind2 }
+               => { { ?s <http://test/hotspot> ?room } <urn:kolibrie:window> :wind1 }"#,
         )
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+        })
         .build()
-        .err()
-        .expect("a premise without a window is an error");
-    assert!(error.contains("names no window"), "{error}");
+        .expect("builds");
+    for triple in engine.parse_data("<http://test/sensorA> <http://test/reading> \"25\" .") {
+        engine.add_to_stream("stream1", triple, 1);
+    }
+    for triple in
+        engine.parse_data("<http://test/sensorA> <http://test/location> <http://test/room1> .")
+    {
+        engine.add_to_stream("stream2", triple, 2);
+    }
+    engine.stop();
+    let rows = results.lock().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.iter().any(|(k, v)| k == "room" && v.contains("room1"))),
+        "{rows:?}"
+    );
 }
 
 /// Rows per report from a cross-window query over two sliding windows and static data that
@@ -1703,10 +1738,10 @@ fn sliding_cross_window_reports(mode: CrossWindowReasoningMode) -> Vec<Vec<Strin
             }"#,
         )
         .add_rules(
-            r#"{ ?s <:w1http://test/reading> ?v .
-                 ?s <:w2http://test/at> ?r .
-                 ?r <urn:kolibrie:static:http://test/inBuilding> ?b }
-               => { ?s <:w1http://test/alarm> ?b }"#,
+            r#"{ { ?s <http://test/reading> ?v } <urn:kolibrie:window> :w1 .
+                 { ?s <http://test/at> ?r } <urn:kolibrie:window> :w2 .
+                 ?r <http://test/inBuilding> ?b }
+               => { { ?s <http://test/alarm> ?b } <urn:kolibrie:window> :w1 }"#,
         )
         .add_triples(
             "<http://test/r0> <http://test/inBuilding> <http://test/b0> .\n\

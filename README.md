@@ -893,6 +893,79 @@ the projected variables; `RSTREAM` reports every solution and `DSTREAM` the ones
 disappeared. `remove_static_ntriples`, `add_static_triples` and
 `remove_static_triples` change static data without SPARQL.
 
+#### Reasoning over windows
+
+`add_rules` takes N3 rules. Rules made of plain triples run on each window's content
+on its own. Such rules can also be written in SPARQL and given to `add_sparql_rules`,
+which takes one rule per string and allows `FILTER`:
+
+```sparql
+PREFIX ex: <http://example.org/>
+RULE :Late :- CONSTRUCT { ?train ex:late ex:yes . }
+WHERE { ?train ex:delay ?d . FILTER(?d >= 10) }
+```
+
+A rule that needs facts from several windows, or from a window and static data, puts
+each window's triples in a quoted graph naming that window:
+
+```rust
+use kolibrie::rsp_engine::{OperationMode, QueryExecutionMode, RSPBuilder};
+use kolibrie::rsp_engine::{RSPEngine, ResultConsumer, SimpleR2R};
+use shared::triple::Triple;
+use std::sync::Arc;
+
+let query = r#"
+    PREFIX ex: <http://example.org/>
+    REGISTER RSTREAM <http://example.org/risks> AS
+    SELECT ?journey ?train ?platform
+    FROM NAMED WINDOW :delays ON :trains [RANGE 30 STEP 30]
+    FROM NAMED WINDOW :platforms ON :stations [RANGE 60 STEP 30]
+    WHERE {
+        WINDOW :delays { ?journey ex:atRisk ?train . }
+        WINDOW :platforms { ?train ex:platform ?platform . }
+    }
+"#;
+let rules = r#"
+    { { ?train ex:delay ?d } <urn:kolibrie:window> :delays .
+      { ?train ex:platform ?p } <urn:kolibrie:window> :platforms .
+      ?journey ex:connection ?train }
+    => { { ?journey ex:atRisk ?train } <urn:kolibrie:window> :delays } .
+"#;
+let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+    .add_rsp_ql_query(query)
+    .add_rules(rules)
+    .add_triples("<http://example.org/j1> <http://example.org/connection> <http://example.org/ic512> .")
+    .add_consumer(ResultConsumer {
+        function: Arc::new(|row: Vec<(String, String)>| println!("{row:?}")),
+    })
+    .add_r2r(Box::new(SimpleR2R::with_execution_mode(QueryExecutionMode::Volcano)))
+    .set_operation_mode(OperationMode::SingleThread)
+    .build()
+    .expect("the rules should load");
+
+for triple in engine.parse_data(r#"<http://example.org/ic512> <http://example.org/delay> "12" ."#) {
+    engine.add_to_stream("trains", triple, 10);
+}
+for triple in engine.parse_data(r#"<http://example.org/ic512> <http://example.org/platform> "4" ."#) {
+    engine.add_to_stream("stations", triple, 12);
+}
+engine.advance_time(30);
+engine.stop();
+```
+
+- `{ … } <urn:kolibrie:window> :delays` puts the graph's triples in the query's window
+  `:delays`. Window names and prefixed names resolve with the query's prefixes, so the
+  rules above need no `@prefix` of their own.
+- A premise triple outside any window graph, like `?journey ex:connection ?train`,
+  matches static data. A conclusion outside one is a fact other rules can read, but no
+  window query sees it.
+- A derived fact lasts as long as the facts it was derived from: it is dropped when its
+  premises leave their windows, or when the static data it used is removed.
+- `set_cross_window_reasoning_mode` picks `Incremental` (the default), which keeps
+  derived facts between reports, or `Naive`, which derives everything again each time.
+
+Cross-window rules cannot be combined with per-window rules in one engine.
+
 ### Machine Learning Integration
 
 **All machine learning examples can be found [here](https://github.com/StreamIntelligenceLab/Kolibrie/tree/main/kolibrie/examples/sparql_syntax/combination)**.
