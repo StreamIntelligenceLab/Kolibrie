@@ -199,7 +199,9 @@ impl R2ROperator<Triple, Vec<PhysicalOperator>, Vec<(String, String)>> for Simpl
 
     fn materialize(&mut self) -> Vec<Triple> {
         for t in &self.derived_triples {
-            self.item.delete_triple(t);
+            if !self.holders.contains_key(t) {
+                self.item.delete_triple(t);
+            }
         }
         self.derived_triples.clear();
 
@@ -285,5 +287,22 @@ mod tests {
         assert_eq!(r2r.item.quad_count(), 1, "window B still holds the triple");
         r2r.remove(&triple); // window B moves on
         assert_eq!(r2r.item.quad_count(), 0);
+    }
+
+    #[test]
+    fn a_window_triple_survives_clearing_an_earlier_derivation_of_it() {
+        let mut r2r = SimpleR2R::new();
+        r2r.load_rules("{ ?s <http://ex.org/p> ?o } => { ?s <http://ex.org/q> ?o }")
+            .unwrap();
+        let premise =
+            r2r.parse_data("<http://ex.org/s> <http://ex.org/p> <http://ex.org/o> .")[0].clone();
+        let derived =
+            r2r.parse_data("<http://ex.org/s> <http://ex.org/q> <http://ex.org/o> .")[0].clone();
+        r2r.add(premise.clone()); // window A derives `derived`
+        r2r.materialize();
+        r2r.remove(&premise);
+        r2r.add(derived.clone()); // window B holds `derived` as content
+        r2r.materialize();
+        assert_eq!(r2r.item.quad_count(), 1, "window B's triple is still there");
     }
 }

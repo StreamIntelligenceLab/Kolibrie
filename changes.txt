@@ -20,6 +20,7 @@ Fixed
 - RSP windows report every window an arriving item closes, oldest first, instead of one; `ON_CONTENT_CHANGE` reports when the content changes rather than when it stays the same; `PERIODIC` reports every STEP
 - Triples given to `RSPBuilder::add_triples` are used as background data instead of being dropped
 - A triple held by two windows of one RSP query stays visible to the one that still holds it
+- Each window of an RSP query matches its pattern and runs its rules over its own content, instead of also over what the other windows held when they last reported
 - Incremental cross-window (SDS+) reasoning drops a window's facts when that window closes, as naive reasoning does, instead of keeping them for a full window width after their last arrival; `WindowData` gains a `slide`
 - Incremental cross-window reasoning no longer keeps facts derived from static data that has since been removed or updated
 - Cross-window rules combined with rules over plain predicates, and cross-window rule premises that name no window, are build errors instead of rules that silently never fire

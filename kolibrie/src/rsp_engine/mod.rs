@@ -209,7 +209,6 @@ macro_rules! create_window_processor {
      $r2r_store:expr, $has_joins:expr, $cross_window_enabled:expr,
      $window_result_sender:expr, $r2s_consumer_func:expr,
      $seed_registry:expr, $latest_hybrid_results:expr) => {{
-        let mut prev_window_triples: Vec<I> = Vec::new();
         move |content: ContentContainer<I>| {
             debug!(
                 "Processing window {} with query: {:?} using {:?} execution",
@@ -259,14 +258,9 @@ macro_rules! create_window_processor {
                 }
             }
 
-            for t in &prev_window_triples {
-                store.remove(t);
-            }
-            prev_window_triples.clear();
-
-            for t in content.into_iter() {
-                prev_window_triples.push(t.clone());
-                store.add(t);
+            let window_triples: Vec<I> = content.into_iter().collect();
+            for t in &window_triples {
+                store.add(t.clone());
             }
 
             store.materialize();
@@ -281,6 +275,10 @@ macro_rules! create_window_processor {
             let results = store.execute_query(&$query);
             debug!("Got # results {} for window {}", results.len(), $window_iri);
 
+            // Windows share the store, so each takes its content out before releasing it
+            for t in &window_triples {
+                store.remove(t);
+            }
             drop(store);
 
             if $has_joins {
@@ -659,7 +657,7 @@ where
                 })
             };
 
-            let mut processor = create_window_processor!(
+            let processor = create_window_processor!(
                 window_iri,
                 query,
                 query_execution_mode,
