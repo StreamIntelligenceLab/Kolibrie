@@ -2,7 +2,7 @@
 
 use crate::reasoning::materialisation::infer_generic::{InferenceStrategy, SolutionMapping};
 use crate::reasoning::materialisation::replace_variables_with_bound_values;
-use crate::reasoning::rules::{evaluate_filters, join_premise_with_hash_join};
+use crate::reasoning::rules::{evaluate_filters, join_order, join_premise_with_hash_join};
 use crate::reasoning::{convert_string_binding_to_u32, Reasoner};
 use shared::dictionary::Dictionary;
 use shared::rule::Rule;
@@ -25,9 +25,9 @@ impl NaiveStrategy {
 
         let mut cur_binding_set = vec![BTreeMap::new()];
 
-        for premise in &rule.premise {
+        for j in join_order(&rule.premise, 0) {
             cur_binding_set =
-                join_premise_with_hash_join(premise, all_facts, cur_binding_set, dict);
+                join_premise_with_hash_join(&rule.premise[j], all_facts, cur_binding_set, dict);
             if cur_binding_set.is_empty() {
                 break;
             }

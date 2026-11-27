@@ -41,6 +41,40 @@ const CROSS_WINDOW_RULES: &str = r#"
 }
 "#;
 
+/// The same CityBench rule, written for the per-window rules path, which sees plain predicates
+const PER_WINDOW_RULES: &str = r#"
+{
+  ?road <http://citybench.example/avgSpeed> ?speed .
+  ?lot <http://citybench.example/nearRoad> ?road .
+  ?lot <http://citybench.example/occupancy> ?occupancy
+}
+=>
+{
+  ?road <http://citybench.example/congested> <true>
+}
+"#;
+
+/// A cross-window rule whose premise never matches, so only the SDS+ pipeline itself costs
+const IDLE_CROSS_WINDOW_RULES: &str = r#"
+{
+  ?road <:trafficWindowhttp://citybench.example/neverSeen> ?x .
+  ?lot <:parkingWindowhttp://citybench.example/nearRoad> ?road
+}
+=>
+{
+  ?road <:trafficWindowhttp://citybench.example/congested> <true>
+}
+"#;
+
+/// Which reasoning an engine runs over the same query and stream
+#[derive(Clone, Copy, Debug)]
+enum Reasoning {
+    None,
+    PerWindow,
+    CrossWindow(CrossWindowReasoningMode),
+    IdleCrossWindow(CrossWindowReasoningMode),
+}
+
 #[derive(Clone)]
 struct CityEvent {
     stream: &'static str,
@@ -49,7 +83,7 @@ struct CityEvent {
 }
 
 fn make_engine(
-    mode: CrossWindowReasoningMode,
+    reasoning: Reasoning,
 ) -> (
     RSPEngine<Triple, Vec<(String, String)>>,
     Arc<Mutex<Vec<Vec<(String, String)>>>>,
@@ -62,10 +96,18 @@ fn make_engine(
         }),
     };
 
-    let engine = RSPBuilder::new()
-        .add_rsp_ql_query(RSP_QUERY)
-        .add_cross_window_rules(CROSS_WINDOW_RULES)
-        .set_cross_window_reasoning_mode(mode)
+    let builder = RSPBuilder::new().add_rsp_ql_query(RSP_QUERY);
+    let builder = match reasoning {
+        Reasoning::None => builder,
+        Reasoning::PerWindow => builder.add_rules(PER_WINDOW_RULES),
+        Reasoning::CrossWindow(mode) => builder
+            .add_cross_window_rules(CROSS_WINDOW_RULES)
+            .set_cross_window_reasoning_mode(mode),
+        Reasoning::IdleCrossWindow(mode) => builder
+            .add_cross_window_rules(IDLE_CROSS_WINDOW_RULES)
+            .set_cross_window_reasoning_mode(mode),
+    };
+    let engine = builder
         .add_consumer(consumer)
         .add_r2r(Box::new(SimpleR2R::with_execution_mode(
             QueryExecutionMode::Volcano,
@@ -163,7 +205,7 @@ fn feed_events(engine: &mut RSPEngine<Triple, Vec<(String, String)>>, events: &[
 }
 
 fn prepare_engine_for_update(
-    mode: CrossWindowReasoningMode,
+    reasoning: Reasoning,
     size: usize,
     update_ratio_percent: usize,
 ) -> (
@@ -171,7 +213,7 @@ fn prepare_engine_for_update(
     Arc<Mutex<Vec<Vec<(String, String)>>>>,
     Vec<CityEvent>,
 ) {
-    let (mut engine, results) = make_engine(mode);
+    let (mut engine, results) = make_engine(reasoning);
     let initial = generate_initial_stream(size);
     feed_events(&mut engine, &initial);
     engine.process_single_thread_window_results();
@@ -182,7 +224,8 @@ fn prepare_engine_for_update(
 }
 
 fn run_rsp_scenario(mode: CrossWindowReasoningMode, size: usize, ratio: usize) -> BTreeSet<String> {
-    let (mut engine, results, updates) = prepare_engine_for_update(mode, size, ratio);
+    let (mut engine, results, updates) =
+        prepare_engine_for_update(Reasoning::CrossWindow(mode), size, ratio);
     feed_events(&mut engine, &updates);
     engine.stop();
 
@@ -226,7 +269,13 @@ fn bench_rsp_citybench_cross_window(c: &mut Criterion) {
                 &(size, ratio),
                 |b, &(size, ratio)| {
                     b.iter_batched(
-                        || prepare_engine_for_update(CrossWindowReasoningMode::Naive, size, ratio),
+                        || {
+                            prepare_engine_for_update(
+                                Reasoning::CrossWindow(CrossWindowReasoningMode::Naive),
+                                size,
+                                ratio,
+                            )
+                        },
                         |(mut engine, results, updates)| {
                             feed_events(&mut engine, black_box(&updates));
                             engine.stop();
@@ -244,7 +293,7 @@ fn bench_rsp_citybench_cross_window(c: &mut Criterion) {
                     b.iter_batched(
                         || {
                             prepare_engine_for_update(
-                                CrossWindowReasoningMode::Incremental,
+                                Reasoning::CrossWindow(CrossWindowReasoningMode::Incremental),
                                 size,
                                 ratio,
                             )
@@ -264,6 +313,51 @@ fn bench_rsp_citybench_cross_window(c: &mut Criterion) {
     group.finish();
 }
 
+/// The same query and stream under each reasoning path, so their overheads compare directly
+fn bench_rsp_reasoning_paths(c: &mut Criterion) {
+    let mut group = c.benchmark_group("rsp_reasoning_paths");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(8));
+    let paths = [
+        ("no_rules", Reasoning::None),
+        ("per_window_rules", Reasoning::PerWindow),
+        (
+            "idle_sds_plus_naive",
+            Reasoning::IdleCrossWindow(CrossWindowReasoningMode::Naive),
+        ),
+        (
+            "idle_sds_plus_incremental",
+            Reasoning::IdleCrossWindow(CrossWindowReasoningMode::Incremental),
+        ),
+        (
+            "sds_plus_naive",
+            Reasoning::CrossWindow(CrossWindowReasoningMode::Naive),
+        ),
+        (
+            "sds_plus_incremental",
+            Reasoning::CrossWindow(CrossWindowReasoningMode::Incremental),
+        ),
+    ];
+    for &size in &[1_000, 10_000] {
+        group.throughput(Throughput::Elements(size as u64));
+        for (name, reasoning) in paths {
+            group.bench_with_input(BenchmarkId::new(name, size), &size, |b, &size| {
+                b.iter_batched(
+                    || prepare_engine_for_update(reasoning, size, 100),
+                    |(mut engine, results, updates)| {
+                        feed_events(&mut engine, black_box(&updates));
+                        engine.stop();
+                        black_box(results.lock().unwrap().len())
+                    },
+                    criterion::BatchSize::SmallInput,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
 fn bench_rsp_citybench_correctness(c: &mut Criterion) {
     c.bench_function("rsp_citybench_cross_window_correctness", |b| {
         b.iter(|| assert_same_rsp_output(500, 10));
@@ -273,6 +367,7 @@ fn bench_rsp_citybench_correctness(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_rsp_citybench_cross_window,
+    bench_rsp_reasoning_paths,
     bench_rsp_citybench_correctness
 );
 criterion_main!(benches);
