@@ -803,6 +803,96 @@ let people = execute(
 .into_rows();
 ```
 
+### RDF Stream Processing
+
+Kolibrie offers two ways to evaluate the same rules over data that keeps changing.
+
+#### A long-lived store for periodic snapshots
+
+When each update replaces part of a state, such as the current delay of every train,
+keep one store, apply each change as a SPARQL Update, and run one `SELECT` with a
+`UNION` branch per rule. Indexes are maintained on every insert and delete, so only
+the changed triples cost anything.
+
+```rust
+for change in [
+    "PREFIX ex: <http://example.org/> DELETE WHERE { ex:ic512 ex:delay ?old }",
+    "PREFIX ex: <http://example.org/> INSERT DATA { ex:ic512 ex:delay 12 . ex:j1 ex:connection ex:ic512 }",
+] {
+    execute_sparql_update(change, &mut db).expect("the update should run");
+}
+
+let alerts = execute(
+    r#"
+    PREFIX ex: <http://example.org/>
+    SELECT ?journey ?train WHERE {
+        { ?journey ex:connection ?train . ?train ex:delay ?d . FILTER(?d >= 10) }
+        UNION
+        { ?journey ex:uses ?train . ?train ex:status ex:Cancelled }
+    }
+    "#,
+    &mut db,
+)
+.expect("the query should run");
+assert_eq!(alerts.len(), 1);
+```
+
+#### Continuous queries over windows
+
+The RSP engine registers an RSP-QL query once and evaluates it over time-based
+windows as items arrive. A `WINDOW` block takes any group graph pattern, including
+`FILTER` and `UNION`; patterns outside it are matched against static background data,
+which can be added, removed or updated while the engine runs. A window reports when an
+item arrives after it closes, or as soon as `advance_time` says its time has passed.
+
+```rust
+use kolibrie::rsp_engine::{OperationMode, QueryExecutionMode, RSPBuilder};
+use kolibrie::rsp_engine::{RSPEngine, ResultConsumer, SimpleR2R};
+use shared::triple::Triple;
+use std::sync::Arc;
+
+let query = r#"
+    PREFIX ex: <http://example.org/>
+    REGISTER ISTREAM <http://example.org/alerts> AS
+    SELECT ?journey ?train
+    FROM NAMED WINDOW :w ON :trains [RANGE 30 STEP 30]
+    WHERE {
+        WINDOW :w { ?train ex:delay ?d . FILTER(?d >= 10) }
+        ?journey ex:connection ?train .
+    }
+"#;
+let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+    .add_rsp_ql_query(query)
+    .add_consumer(ResultConsumer {
+        function: Arc::new(|row: Vec<(String, String)>| println!("{row:?}")),
+    })
+    .add_r2r(Box::new(SimpleR2R::with_execution_mode(QueryExecutionMode::Volcano)))
+    .set_operation_mode(OperationMode::SingleThread)
+    .build()
+    .expect("the query should register");
+
+engine.add_static_ntriples(
+    "<http://example.org/j1> <http://example.org/connection> <http://example.org/ic512> .",
+);
+for triple in engine.parse_data(r#"<http://example.org/ic512> <http://example.org/delay> "12" ."#) {
+    engine.add_to_stream("trains", triple, 15);
+}
+engine.advance_time(30);
+
+engine
+    .update_static(r#"
+        PREFIX ex: <http://example.org/>
+        DELETE DATA { ex:j1 ex:connection ex:ic512 }
+    "#)
+    .expect("the update should run");
+engine.stop();
+```
+
+`ISTREAM` reports only solutions that were not in the previous window, compared on
+the projected variables; `RSTREAM` reports every solution and `DSTREAM` the ones that
+disappeared. `remove_static_ntriples`, `add_static_triples` and
+`remove_static_triples` change static data without SPARQL.
+
 ### Machine Learning Integration
 
 **All machine learning examples can be found [here](https://github.com/StreamIntelligenceLab/Kolibrie/tree/main/kolibrie/examples/sparql_syntax/combination)**.
