@@ -18,7 +18,7 @@ use log::{debug, error};
 use shared::query::{Fallback, SyncPolicy};
 use shared::rule::Rule;
 use shared::term_encoder::SharedTerms;
-use shared::terms::TextBindings;
+use shared::terms::{Term, TextBindings};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -187,7 +187,7 @@ pub struct WindowResult {
     pub raw_triples: Vec<(Triple, u64)>,
 }
 
-const CROSS_WINDOW_STATIC_IRI: &str = "urn:kolibrie:static:";
+pub(crate) const CROSS_WINDOW_STATIC_IRI: &str = "urn:kolibrie:static:";
 
 /// The callback the output stream is delivered to
 pub struct ResultConsumer<I> {
@@ -463,6 +463,22 @@ where
             let (rules, context) =
                 parse_n3_rules_for_sds(n3_rules, &mut reasoner, window_widths)
                     .map_err(|e| format!("Failed to parse cross-window N3 rules: {}", e))?;
+            for rule in &rules {
+                for (_, predicate, _) in &rule.premise {
+                    let Term::Constant(id) = predicate else {
+                        continue;
+                    };
+                    let iri = reasoner.decode_term(*id).unwrap_or_default();
+                    if !context.predicate_to_window.contains_key(id)
+                        && !iri.starts_with(CROSS_WINDOW_STATIC_IRI)
+                    {
+                        return Err(format!(
+                            "cross-window rule premise <{iri}> names no window; write it as \
+                             <WINDOW_IRIpredicate> or <{CROSS_WINDOW_STATIC_IRI}predicate>"
+                        ));
+                    }
+                }
+            }
             let window_iris: HashSet<String> = query_config
                 .windows
                 .iter()

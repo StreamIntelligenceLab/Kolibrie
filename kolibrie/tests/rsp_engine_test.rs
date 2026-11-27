@@ -1617,3 +1617,71 @@ fn rsp_cross_window_forgets_a_removed_static_fact() {
         );
     }
 }
+
+fn cross_window_builder<'a>() -> RSPBuilder<'a, Triple, Vec<(String, String)>> {
+    RSPBuilder::new()
+        .add_rsp_ql_query(make_cross_window_query())
+        .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+            QueryExecutionMode::Volcano,
+        )))
+        .set_operation_mode(OperationMode::SingleThread)
+}
+
+/// `add_rules` runs rules over window-scoped predicates as cross-window reasoning
+#[test]
+fn rsp_add_rules_chooses_cross_window_reasoning_for_window_scoped_rules() {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = cross_window_builder()
+        .add_rules(make_cross_window_rules())
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+        })
+        .build()
+        .expect("builds");
+    for triple in engine.parse_data("<http://test/sensorA> <http://test/reading> \"25\" .") {
+        engine.add_to_stream("stream1", triple, 1);
+    }
+    for triple in
+        engine.parse_data("<http://test/sensorA> <http://test/location> <http://test/room1> .")
+    {
+        engine.add_to_stream("stream2", triple, 2);
+    }
+    engine.stop();
+    let results = results.lock().unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|row| row.iter().any(|(k, v)| k == "room" && v.contains("room1"))),
+        "{:?}",
+        *results
+    );
+}
+
+/// Cross-window rules next to rules over plain predicates are rejected, not half ignored
+#[test]
+fn rsp_cross_window_rules_reject_plain_rules_alongside() {
+    let plain =
+        "{ ?s <http://test/reading> ?v } => { ?s <http://test/active> <http://test/yes> } .";
+    let error = cross_window_builder()
+        .add_cross_window_rules(make_cross_window_rules())
+        .add_rules(plain)
+        .build()
+        .err()
+        .expect("mixed rule sets are an error");
+    assert!(error.contains("cannot be combined"), "{error}");
+}
+
+/// A cross-window rule premise that names no window could never match, so it is an error
+#[test]
+fn rsp_cross_window_rule_premise_must_name_a_window() {
+    let error = cross_window_builder()
+        .add_cross_window_rules(
+            "{ ?s <:wind1http://test/reading> ?v . ?s <http://test/location> ?r } \
+             => { ?s <:wind1http://test/hotspot> ?r }",
+        )
+        .build()
+        .err()
+        .expect("a premise without a window is an error");
+    assert!(error.contains("names no window"), "{error}");
+}
