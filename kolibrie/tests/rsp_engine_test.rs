@@ -1721,8 +1721,9 @@ fn rsp_cross_window_rules_chain_through_a_conclusion_outside_any_window() {
     );
 }
 
-/// Rows per report from a cross-window query over two sliding windows and static data that
-/// changes halfway, so incremental reasoning can be held to what naive reasoning derives
+/// Rows per report, and then of the flush at stop, from a cross-window query over two sliding
+/// windows and static data that changes halfway, so incremental reasoning can be held to what
+/// naive reasoning derives
 fn sliding_cross_window_reports(mode: CrossWindowReasoningMode) -> Vec<Vec<String>> {
     let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
     let sink = Arc::clone(&results);
@@ -1799,6 +1800,17 @@ fn sliding_cross_window_reports(mode: CrossWindowReasoningMode) -> Vec<Vec<Strin
         reports.push(rows);
     }
     engine.stop();
+    let mut flushed: Vec<String> = results
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|mut row| {
+            row.sort();
+            format!("{row:?}")
+        })
+        .collect();
+    flushed.sort();
+    reports.push(flushed);
     reports
 }
 

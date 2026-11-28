@@ -142,6 +142,7 @@ where
     deterministic_items: HashSet<I>,
     probabilistic_occurrences: Vec<ProbabilisticOccurrence<I>>,
     last_timestamp_changed: usize,
+    valid_at: usize,
     origin: String,
 }
 
@@ -155,6 +156,7 @@ where
             deterministic_items: HashSet::new(),
             probabilistic_occurrences: Vec::new(),
             last_timestamp_changed: 0,
+            valid_at: 0,
             origin: String::default(),
         }
     }
@@ -164,6 +166,7 @@ where
             deterministic_items: HashSet::new(),
             probabilistic_occurrences: Vec::new(),
             last_timestamp_changed: 0,
+            valid_at: 0,
             origin: origin.to_string(),
         }
     }
@@ -189,7 +192,7 @@ where
             .entry(triple)
             .and_modify(|last_ts| *last_ts = (*last_ts).max(ts))
             .or_insert(ts);
-        self.last_timestamp_changed = ts;
+        self.last_timestamp_changed = self.last_timestamp_changed.max(ts);
     }
     fn add_probabilistic(&mut self, occurrence: ProbabilisticOccurrence<I>) {
         self.add_element(occurrence.item.clone(), occurrence.event.event_time);
@@ -201,9 +204,15 @@ where
             self.probabilistic_occurrences.push(occurrence);
         }
     }
-    /// Timestamp of the most recent addition
+    /// Latest timestamp of any addition, whatever order the items were added in
     pub fn get_last_timestamp_changed(&self) -> usize {
         self.last_timestamp_changed
+    }
+
+    /// The latest instant this content describes: the last instant inside a closed window, or
+    /// the window's current time for a flush, and never before its latest item
+    pub fn valid_at(&self) -> usize {
+        self.valid_at.max(self.last_timestamp_changed)
     }
 
     /// The items, without their timestamps
@@ -335,9 +344,11 @@ where
         }
         self.app_time = ts;
         for window in due {
-            let Some(content) = self.active_windows.get(&window).cloned() else {
+            let Some(mut content) = self.active_windows.get(&window).cloned() else {
                 continue;
             };
+            // Windows are half-open, so the last instant inside one is just before it closes
+            content.valid_at = window.close.saturating_sub(1);
             debug!("Window triggers! {:?}", window);
             self.report.reported(&content);
             if let Some(sender) = &self.consumer {
@@ -416,6 +427,7 @@ where
             }
         }
 
+        merged.valid_at = self.app_time;
         if merged.len() > 0 {
             if let Some(call_back) = &mut self.call_back {
                 (call_back)(merged.clone());
@@ -583,6 +595,14 @@ mod tests {
             sink.lock().unwrap().push(subjects);
         }));
         (window, reports)
+    }
+
+    #[test]
+    fn an_earlier_item_added_last_keeps_the_latest_timestamp() {
+        let mut content = ContentContainer::new();
+        content.add(triple("late"), 5);
+        content.add(triple("early"), 3);
+        assert_eq!(content.get_last_timestamp_changed(), 5);
     }
 
     #[test]

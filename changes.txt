@@ -30,6 +30,8 @@ Fixed
 - Incremental cross-window reasoning no longer keeps facts derived from static data that has since been removed or updated
 - Cross-window rules combined with rules over plain predicates are a build error instead of rules that silently never fire
 - `WINDOW` blocks in the `WHERE` of a SPARQL rule are no longer dropped
+- Incremental cross-window reasoning drops a window's facts once the window has closed, also when its last slide is empty, for the flush at `RSPEngine::stop`, and after `advance_time`, as naive reasoning does, instead of keeping them until a later item arrives; `WindowResult` gains `valid_at` and `ContentContainer` gains `valid_at()`
+- `ContentContainer::get_last_timestamp_changed` returns the latest timestamp of the content instead of that of whichever item was added last, which for an `RSPEngine::stop` flush was arbitrary
 
 0.3.1
 Added

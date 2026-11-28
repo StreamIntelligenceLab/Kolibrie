@@ -358,6 +358,205 @@ fn bench_rsp_reasoning_paths(c: &mut Criterion) {
     group.finish();
 }
 
+/// Two heavily overlapping windows: each report shares nine tenths of its content with the last;
+/// a declared window the query does not read joins in all its triples, so both are read
+const LONG_RUN_QUERY: &str = r#"
+REGISTER RSTREAM <http://citybench.example/out> AS
+SELECT *
+FROM NAMED WINDOW :trafficWindow ON :trafficStream [RANGE 600 STEP 60]
+FROM NAMED WINDOW :parkingWindow ON :parkingStream [RANGE 600 STEP 60]
+WHERE {
+    WINDOW :trafficWindow {
+        ?road <http://citybench.example/atRisk> <true> .
+    }
+    WINDOW :parkingWindow {
+        ?lot <http://citybench.example/nearRoad> ?road .
+    }
+}
+"#;
+
+/// A three-step chain through two intermediate facts and static district data
+const LONG_RUN_RULES: &str = r#"
+{
+  { ?road <http://citybench.example/avgSpeed> ?speed } <urn:kolibrie:window> :trafficWindow .
+  { ?lot <http://citybench.example/nearRoad> ?road } <urn:kolibrie:window> :parkingWindow
+}
+=>
+{ ?road <http://citybench.example/congested> <true> } .
+{
+  ?road <http://citybench.example/congested> <true> .
+  ?road <http://citybench.example/inDistrict> ?district
+}
+=>
+{ ?district <http://citybench.example/busy> <true> } .
+{
+  ?district <http://citybench.example/busy> <true> .
+  ?road <http://citybench.example/inDistrict> ?district .
+  { ?road <http://citybench.example/avgSpeed> ?speed } <urn:kolibrie:window> :trafficWindow
+}
+=>
+{
+  { ?road <http://citybench.example/atRisk> <true> } <urn:kolibrie:window> :trafficWindow
+}
+"#;
+
+/// The same shape whose first premise never matches, so only the SDS+ pipeline costs
+const LONG_RUN_IDLE_RULES: &str = r#"
+{
+  { ?road <http://citybench.example/neverSeen> ?speed } <urn:kolibrie:window> :trafficWindow .
+  { ?lot <http://citybench.example/nearRoad> ?road } <urn:kolibrie:window> :parkingWindow
+}
+=>
+{
+  { ?road <http://citybench.example/atRisk> <true> } <urn:kolibrie:window> :trafficWindow
+}
+"#;
+
+const LONG_RUN_SLIDE: usize = 60;
+const LONG_RUN_WARMUP_SLIDES: usize = 10;
+const LONG_RUN_MEASURED_SLIDES: usize = 50;
+const LONG_RUN_DISTRICTS: usize = 100;
+
+/// One slide's arrivals in time order: `per_slide` traffic readings and a quarter as many
+/// parking lots, on roads that rotate so a road returns only after the window has dropped it
+fn long_run_slide(slide: usize, per_slide: usize) -> Vec<CityEvent> {
+    let roads = per_slide * LONG_RUN_WARMUP_SLIDES;
+    let start = 1 + slide * LONG_RUN_SLIDE;
+    let mut events = Vec::with_capacity(per_slide + per_slide / 2);
+    for j in 0..per_slide {
+        events.push(traffic_event(
+            (slide * per_slide + j) % roads,
+            start + j % LONG_RUN_SLIDE,
+        ));
+    }
+    for j in 0..(per_slide / 4).max(1) {
+        let lot = slide * per_slide + j;
+        let road = (slide * per_slide + j * 4) % roads;
+        events.extend(parking_events(lot, road, start + j % LONG_RUN_SLIDE));
+    }
+    events.sort_by_key(|event| event.ts);
+    events
+}
+
+/// An engine with full windows and its district data, and the slides still to arrive
+fn prepare_long_run(
+    rules: Option<&'static str>,
+    mode: CrossWindowReasoningMode,
+    per_slide: usize,
+) -> (
+    RSPEngine<Triple, Vec<(String, String)>>,
+    Arc<Mutex<Vec<Vec<(String, String)>>>>,
+    Vec<CityEvent>,
+) {
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&results);
+    let builder = RSPBuilder::new().add_rsp_ql_query(LONG_RUN_QUERY);
+    let builder = match rules {
+        Some(rules) => builder
+            .add_cross_window_rules(rules)
+            .set_cross_window_reasoning_mode(mode),
+        None => builder,
+    };
+    let mut engine = builder
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |row: Vec<(String, String)>| sink.lock().unwrap().push(row)),
+        })
+        .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+            QueryExecutionMode::Volcano,
+        )))
+        .set_operation_mode(OperationMode::SingleThread)
+        .build()
+        .expect("long-running cross-window engine must build");
+
+    let districts: String = (0..per_slide * LONG_RUN_WARMUP_SLIDES)
+        .map(|road| {
+            format!(
+                "<http://citybench.example/road_{}> <http://citybench.example/inDistrict> <http://citybench.example/district_{}> .\n",
+                road,
+                road % LONG_RUN_DISTRICTS
+            )
+        })
+        .collect();
+    engine.add_static_ntriples(&districts);
+
+    for slide in 0..LONG_RUN_WARMUP_SLIDES {
+        feed_events(&mut engine, &long_run_slide(slide, per_slide));
+    }
+    engine.process_single_thread_window_results();
+    results.lock().unwrap().clear();
+
+    let measured = (LONG_RUN_WARMUP_SLIDES..LONG_RUN_WARMUP_SLIDES + LONG_RUN_MEASURED_SLIDES)
+        .flat_map(|slide| long_run_slide(slide, per_slide))
+        .collect();
+    (engine, results, measured)
+}
+
+/// The rows each mode reports over the measured slides, which must agree and not be empty
+fn assert_long_run_modes_agree(per_slide: usize) {
+    let rows = |mode| {
+        let (mut engine, results, updates) =
+            prepare_long_run(Some(LONG_RUN_RULES), mode, per_slide);
+        feed_events(&mut engine, &updates);
+        engine.stop();
+        let mut rows: Vec<String> = results
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|row| format!("{row:?}"))
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    let naive = rows(CrossWindowReasoningMode::Naive);
+    assert!(!naive.is_empty(), "the long-running rules must derive rows");
+    assert_eq!(naive, rows(CrossWindowReasoningMode::Incremental));
+}
+
+/// Fifty reports over heavily overlapping windows, where incremental reasoning keeps what the
+/// previous report derived and naive reasoning rebuilds it; `no_rules` and `idle_sds_plus` give
+/// the cost of the windows and of the SDS+ pipeline alone
+fn bench_rsp_long_running_cross_window(c: &mut Criterion) {
+    let mut group = c.benchmark_group("rsp_long_running_cross_window");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(20));
+    let incremental = CrossWindowReasoningMode::Incremental;
+    let paths = [
+        ("no_rules", None, incremental),
+        ("idle_sds_plus", Some(LONG_RUN_IDLE_RULES), incremental),
+        (
+            "sds_plus_naive",
+            Some(LONG_RUN_RULES),
+            CrossWindowReasoningMode::Naive,
+        ),
+        ("sds_plus_incremental", Some(LONG_RUN_RULES), incremental),
+    ];
+    assert_long_run_modes_agree(20);
+    for &per_slide in &[100, 1_000] {
+        group.throughput(Throughput::Elements(
+            (per_slide * LONG_RUN_MEASURED_SLIDES) as u64,
+        ));
+        for (name, rules, mode) in paths {
+            group.bench_with_input(
+                BenchmarkId::new(name, format!("{per_slide}_per_slide")),
+                &per_slide,
+                |b, &per_slide| {
+                    b.iter_batched(
+                        || prepare_long_run(rules, mode, per_slide),
+                        |(mut engine, results, updates)| {
+                            feed_events(&mut engine, black_box(&updates));
+                            engine.stop();
+                            black_box(results.lock().unwrap().len())
+                        },
+                        criterion::BatchSize::LargeInput,
+                    );
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 fn bench_rsp_citybench_correctness(c: &mut Criterion) {
     c.bench_function("rsp_citybench_cross_window_correctness", |b| {
         b.iter(|| assert_same_rsp_output(500, 10));
@@ -368,6 +567,7 @@ criterion_group!(
     benches,
     bench_rsp_citybench_cross_window,
     bench_rsp_reasoning_paths,
+    bench_rsp_long_running_cross_window,
     bench_rsp_citybench_correctness
 );
 criterion_main!(benches);

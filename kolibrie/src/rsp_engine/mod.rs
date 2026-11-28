@@ -140,6 +140,22 @@ struct CrossWindowState {
     static_generation: Option<u64>,
 }
 
+/// Each window's latest content with per-triple timestamps, and the latest instant any of them
+/// describes, which is when cross-window reasoning judges expiry
+#[derive(Clone, Debug, Default)]
+struct LatestWindowContents {
+    by_window: HashMap<String, Vec<(Triple, u64)>>,
+    valid_at: u64,
+}
+
+impl LatestWindowContents {
+    fn record(&mut self, result: &WindowResult) {
+        self.by_window
+            .insert(result.window_iri.clone(), result.raw_triples.clone());
+        self.valid_at = self.valid_at.max(result.valid_at);
+    }
+}
+
 /// The static plan's solutions and the plan that produced them, as of one static store
 /// generation
 #[derive(Debug)]
@@ -184,6 +200,8 @@ pub struct WindowResult {
     pub timestamp: usize,
     /// The window's content with per-triple timestamps, for cross-window reasoning
     pub raw_triples: Vec<(Triple, u64)>,
+    /// The latest instant that content describes, for cross-window reasoning
+    pub valid_at: u64,
 }
 
 /// The component cross-window reasoning keeps static data under, and the conclusions outside
@@ -238,6 +256,7 @@ macro_rules! create_window_processor {
                     results: TextBindings::new(),
                     timestamp: ts,
                     raw_triples,
+                    valid_at: content.valid_at() as u64,
                 };
 
                 if let Err(e) = $window_result_sender.send(window_res) {
@@ -298,6 +317,7 @@ macro_rules! create_window_processor {
                     results: mapped_results,
                     timestamp: ts,
                     raw_triples: Vec::new(),
+                    valid_at: ts as u64,
                 };
 
                 if let Err(e) = $window_result_sender.send(window_res) {
@@ -367,7 +387,7 @@ where
     cross_window_rules: Arc<Vec<Rule>>,
     cross_window_context: Option<WindowContext>,
     cross_window_sds_plus: Arc<Mutex<CrossWindowState>>,
-    cross_window_latest_contents: Arc<Mutex<HashMap<String, Vec<(Triple, u64)>>>>,
+    cross_window_latest_contents: Arc<Mutex<LatestWindowContents>>,
     /// The term space the cross-window reasoner shares with the R2R store
     cross_window_dictionary: Option<SharedTerms>,
     cross_window_reasoning_mode: CrossWindowReasoningMode,
@@ -573,7 +593,7 @@ where
             cross_window_rules: Arc::new(parsed_cross_window_rules),
             cross_window_context,
             cross_window_sds_plus: Arc::new(Mutex::new(CrossWindowState::default())),
-            cross_window_latest_contents: Arc::new(Mutex::new(HashMap::new())),
+            cross_window_latest_contents: Arc::new(Mutex::new(LatestWindowContents::default())),
             cross_window_dictionary: shared_dict,
             cross_window_reasoning_mode,
             hybrid_seed_registry: Arc::new(Mutex::new(SeedRegistry::new())),
@@ -769,10 +789,10 @@ where
 
                     max_ts = max_ts.max(window_result.timestamp);
                     if cross_window_enabled {
-                        cross_window_latest_contents.lock().unwrap().insert(
-                            window_result.window_iri.clone(),
-                            window_result.raw_triples.clone(),
-                        );
+                        cross_window_latest_contents
+                            .lock()
+                            .unwrap()
+                            .record(&window_result);
                     }
                     last_materialized.insert(
                         window_result.window_iri.clone(),
@@ -786,10 +806,7 @@ where
                     while let Ok(wr) = receiver.try_recv() {
                         max_ts = max_ts.max(wr.timestamp);
                         if cross_window_enabled {
-                            cross_window_latest_contents
-                                .lock()
-                                .unwrap()
-                                .insert(wr.window_iri.clone(), wr.raw_triples.clone());
+                            cross_window_latest_contents.lock().unwrap().record(&wr);
                         }
                         last_materialized.insert(wr.window_iri.clone(), wr.results.clone());
                         cycle_triggered.insert(wr.window_iri.clone());
@@ -975,10 +992,10 @@ where
         while let Ok(window_result) = self.window_result_receiver.try_recv() {
             max_ts = max_ts.max(window_result.timestamp);
             if self.cross_window_enabled {
-                self.cross_window_latest_contents.lock().unwrap().insert(
-                    window_result.window_iri.clone(),
-                    window_result.raw_triples.clone(),
-                );
+                self.cross_window_latest_contents
+                    .lock()
+                    .unwrap()
+                    .record(&window_result);
             }
             let rows = last_mat
                 .entry(window_result.window_iri.clone())
@@ -1493,7 +1510,7 @@ fn emit_cross_window_results<O>(
     consumer: &Arc<dyn Fn(O) -> () + Send + Sync>,
     rules: &[Rule],
     previous_sds_plus: &Arc<Mutex<CrossWindowState>>,
-    latest_contents: &Arc<Mutex<HashMap<String, Vec<(Triple, u64)>>>>,
+    latest_contents: &Arc<Mutex<LatestWindowContents>>,
     dict: &SharedTerms,
     mode: CrossWindowReasoningMode,
 ) where
@@ -1506,16 +1523,16 @@ fn emit_cross_window_results<O>(
             advance_sds_plus(
                 &mut state,
                 window_configs,
-                &latest,
+                &latest.by_window,
                 static_db,
                 dict,
                 rules,
-                ts as u64,
+                latest.valid_at,
             )
         }
         CrossWindowReasoningMode::Naive => {
-            let sds = build_cross_window_sds(window_configs, &latest, static_db, dict);
-            naive_sds_plus(rules, &sds, dict, ts as u64)
+            let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
+            naive_sds_plus(rules, &sds, dict, latest.valid_at)
         }
     };
 
