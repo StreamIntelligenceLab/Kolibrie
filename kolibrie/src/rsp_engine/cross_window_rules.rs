@@ -11,9 +11,10 @@
 //! window-annotated predicates SDS+ reasoning runs on
 
 use super::CROSS_WINDOW_STATIC_IRI;
-use crate::parser::parse_combined_query;
+use crate::parser::{convert_triple_pattern, parse_combined_query, rule_filter_condition};
 use datalog::cross_window_sds::annotate_predicate;
 use n3::syntax::{Node, Statement, LOG_IMPLIES};
+use shared::query::{FilterExpression, GroupGraphPattern, LexicalTriplePattern, WindowBlock};
 use shared::rdf_term::spell_literal;
 use shared::rule::{check_rule_safety, Rule};
 use shared::term_encoder::SharedTerms;
@@ -269,6 +270,156 @@ fn lower_term(node: &Node, dict: &SharedTerms) -> Result<Term, String> {
     }
 }
 
+/// Whether SPARQL `rule` has a `WINDOW` block in its `WHERE` or its `CONSTRUCT`
+pub(crate) fn sparql_reads_windows(rule: &str) -> bool {
+    let Ok((_, query)) = parse_combined_query(rule) else {
+        return false;
+    };
+    let Ok(Some(rule)) = query.single_rule() else {
+        return false;
+    };
+    !rule.window_blocks.is_empty() || !rule.conclusion_window_blocks.is_empty()
+}
+
+/// Lowers a SPARQL cross-window rule: triples in a `WINDOW :w { … }` block are in window `:w`,
+/// and any other triple is static data, or a fact derived for other rules only
+pub(crate) fn lower_sparql_rule(
+    text: &str,
+    windows: &RuleWindows,
+    dict: &SharedTerms,
+) -> Result<Rule, String> {
+    let (_, query) =
+        parse_combined_query(text).map_err(|error| format!("cross-window SPARQL rule: {error}"))?;
+    let rule = query
+        .single_rule()?
+        .ok_or_else(|| "cross-window SPARQL rule: no RULE found".to_string())?;
+    let (patterns, filters, values, binds, subqueries) = &rule.body;
+    if !rule.negated_body.is_empty()
+        || values.is_some()
+        || !binds.is_empty()
+        || !subqueries.is_empty()
+        || rule.ml_predict.is_some()
+        || rule.prob_annotation.is_some()
+        || !rule.window_clause.is_empty()
+    {
+        return Err(
+            "cross-window SPARQL rules take triples, FILTERs and WINDOW blocks, \
+                    not NOT, VALUES, BIND, subqueries, ML.PREDICT, PROB or FROM NAMED WINDOW"
+                .to_string(),
+        );
+    }
+    let mut prefixes = windows.prefixes.clone();
+    prefixes.extend(query.prefixes.clone());
+
+    let mut premise = Vec::new();
+    let mut conditions: Vec<&FilterExpression> = filters.iter().collect();
+    for triple in patterns {
+        premise.push(lower_sparql_triple(
+            *triple,
+            CROSS_WINDOW_STATIC_IRI,
+            &prefixes,
+            dict,
+        )?);
+    }
+    for block in &rule.window_blocks {
+        let window = windows.window(&resolve_name(block.window_name, &prefixes))?;
+        let mut triples = Vec::new();
+        flatten_window_block(&block.pattern, &mut triples, &mut conditions)?;
+        for triple in triples {
+            premise.push(lower_sparql_triple(triple, window, &prefixes, dict)?);
+        }
+    }
+
+    let mut conclusion = Vec::new();
+    for triple in &rule.conclusion {
+        conclusion.push(lower_sparql_triple(
+            *triple,
+            CROSS_WINDOW_STATIC_IRI,
+            &prefixes,
+            dict,
+        )?);
+    }
+    for block in &rule.conclusion_window_blocks {
+        conclusion.extend(lower_conclusion_block(block, windows, &prefixes, dict)?);
+    }
+
+    let rule = Rule {
+        premise,
+        negative_premise: Vec::new(),
+        filters: conditions
+            .into_iter()
+            .map(|filter| rule_filter_condition(filter, &prefixes))
+            .collect(),
+        conclusion,
+    };
+    check_rule_safety(&rule).map_err(|error| format!("cross-window rule: {error}"))?;
+    Ok(rule)
+}
+
+fn lower_conclusion_block(
+    block: &WindowBlock<'_>,
+    windows: &RuleWindows,
+    prefixes: &HashMap<String, String>,
+    dict: &SharedTerms,
+) -> Result<Vec<TriplePattern>, String> {
+    let window = windows.window(&resolve_name(block.window_name, prefixes))?;
+    let mut triples = Vec::new();
+    let mut conditions = Vec::new();
+    flatten_window_block(&block.pattern, &mut triples, &mut conditions)?;
+    if !conditions.is_empty() {
+        return Err("a CONSTRUCT WINDOW block takes triples only".to_string());
+    }
+    triples
+        .into_iter()
+        .map(|triple| lower_sparql_triple(triple, window, prefixes, dict))
+        .collect()
+}
+
+/// The triples and FILTERs of a rule's `WINDOW` block, which may hold nothing else
+fn flatten_window_block<'q, 'a>(
+    pattern: &'q GroupGraphPattern<'a>,
+    triples: &mut Vec<LexicalTriplePattern<'a>>,
+    conditions: &mut Vec<&'q FilterExpression<'a>>,
+) -> Result<(), String> {
+    match pattern {
+        GroupGraphPattern::Unit => {}
+        GroupGraphPattern::Bgp(patterns) => triples.extend(patterns.iter().copied()),
+        GroupGraphPattern::Join(parts) => {
+            for part in parts {
+                flatten_window_block(part, triples, conditions)?;
+            }
+        }
+        GroupGraphPattern::Filter(filter) => conditions.push(filter),
+        _ => {
+            return Err(
+                "a rule's WINDOW block takes triples and FILTERs, not UNION, GRAPH, BIND, \
+                 VALUES or subqueries"
+                    .to_string(),
+            )
+        }
+    }
+    Ok(())
+}
+
+fn lower_sparql_triple(
+    triple: LexicalTriplePattern<'_>,
+    component: &str,
+    prefixes: &HashMap<String, String>,
+    dict: &SharedTerms,
+) -> Result<TriplePattern, String> {
+    let mut terms = dict.write();
+    let (subject, predicate, object) = convert_triple_pattern(triple, &mut terms, prefixes);
+    let Term::Constant(id) = predicate else {
+        return Err(format!(
+            "a cross-window rule's predicate must be an IRI, not {}",
+            triple.1
+        ));
+    };
+    let iri = terms.decode(id).unwrap_or_default().to_string();
+    let annotated = terms.encode(&annotate_predicate(component, &iri));
+    Ok((subject, Term::Constant(annotated), object))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +509,65 @@ mod tests {
         let rules = "{ ?s <:w1http://ex/p> ?o } => { ?s <:w1http://ex/q> ?o }";
         let error = n3_reads_windows(rules, &windows()).unwrap_err();
         assert!(error.contains("no longer read"), "{error}");
+    }
+
+    #[test]
+    fn sparql_window_blocks_name_windows_and_plain_triples_are_static() {
+        let dict = SharedTerms::new();
+        let rule = lower_sparql_rule(
+            "PREFIX ex: <http://ex/>
+             RULE :R :- CONSTRUCT { WINDOW :w1 { ?x ex:p ?z . } ?x ex:seen ?z . }
+             WHERE { WINDOW :w1 { ?x ex:p ?y . } WINDOW :w2 { ?y ex:p ?z . FILTER(?z != ex:a) }
+                     ?z ex:in ex:room . }",
+            &windows(),
+            &dict,
+        )
+        .unwrap();
+        let premise: Vec<String> = rule
+            .premise
+            .iter()
+            .map(|(_, p, _)| predicate(&dict, p))
+            .collect();
+        assert_eq!(
+            premise,
+            [
+                "urn:kolibrie:static:http://ex/in",
+                ":w1http://ex/p",
+                ":w2http://ex/p"
+            ]
+        );
+        let conclusion: Vec<String> = rule
+            .conclusion
+            .iter()
+            .map(|(_, p, _)| predicate(&dict, p))
+            .collect();
+        assert_eq!(
+            conclusion,
+            ["urn:kolibrie:static:http://ex/seen", ":w1http://ex/p"]
+        );
+        assert_eq!(rule.filters.len(), 1);
+    }
+
+    #[test]
+    fn sparql_rules_without_window_blocks_are_per_window_rules() {
+        assert!(!sparql_reads_windows(
+            "RULE :R :- CONSTRUCT { ?s <http://ex/q> ?o . } WHERE { ?s <http://ex/p> ?o . }"
+        ));
+        assert!(sparql_reads_windows(
+            "RULE :R :- CONSTRUCT { ?s <http://ex/q> ?o . } WHERE { WINDOW :w1 { ?s <http://ex/p> ?o . } }"
+        ));
+    }
+
+    #[test]
+    fn a_sparql_window_block_with_union_is_an_error() {
+        let error = lower_sparql_rule(
+            "RULE :R :- CONSTRUCT { ?s <http://ex/q> ?o . }
+             WHERE { WINDOW :w1 { { ?s <http://ex/p> ?o . } UNION { ?s <http://ex/r> ?o . } } }",
+            &windows(),
+            &SharedTerms::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("triples and FILTERs"), "{error}");
     }
 
     #[test]

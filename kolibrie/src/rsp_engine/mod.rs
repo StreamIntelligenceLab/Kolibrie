@@ -47,7 +47,7 @@ use shared::triple::Triple;
 pub mod builder;
 mod cross_window_rules;
 
-use cross_window_rules::{lower_n3_rules, RuleWindows};
+use cross_window_rules::{lower_n3_rules, lower_sparql_rule, RuleWindows};
 
 pub use crate::rsp::simple_r2r::QueryExecutionMode;
 pub use crate::rsp::simple_r2r::SimpleR2R;
@@ -417,6 +417,7 @@ where
         reasoning_rules: Vec<Rule>,
         sparql_rules: Vec<String>,
         cross_window_rules: Option<&str>,
+        cross_window_sparql_rules: Vec<String>,
         cross_window_reasoning_mode: CrossWindowReasoningMode,
     ) -> Result<RSPEngine<I, O>, String> {
         let mut store = r2r;
@@ -446,7 +447,7 @@ where
 
         let mut parsed_cross_window_rules = Vec::new();
         let mut cross_window_context = None;
-        if let Some(n3_rules) = cross_window_rules {
+        if cross_window_rules.is_some() || !cross_window_sparql_rules.is_empty() {
             let dict = shared_dict.as_ref().ok_or_else(|| {
                 "Cross-window SDS+ reasoning requires a SimpleR2R shared dictionary".to_string()
             })?;
@@ -458,7 +459,13 @@ where
                     .collect(),
                 query_config.database.prefixes.clone(),
             );
-            let rules = lower_n3_rules(n3_rules, &windows, dict)?;
+            let mut rules = match cross_window_rules {
+                Some(n3_rules) => lower_n3_rules(n3_rules, &windows, dict)?,
+                None => Vec::new(),
+            };
+            for rule in &cross_window_sparql_rules {
+                rules.push(lower_sparql_rule(rule, &windows, dict)?);
+            }
             cross_window_context = Some(window_context(&rules, dict, &query_config.windows));
             parsed_cross_window_rules = rules;
         }

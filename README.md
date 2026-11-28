@@ -964,6 +964,21 @@ engine.stop();
 - `set_cross_window_reasoning_mode` picks `Incremental` (the default), which keeps
   derived facts between reports, or `Naive`, which derives everything again each time.
 
+The same rule can be written in SPARQL and given to `add_sparql_rules`. A `WINDOW`
+block in `WHERE` reads that window, one in `CONSTRUCT` puts the conclusion there, and
+triples outside any block are static data, as in the N3 form. Blocks take triples and
+`FILTER`s:
+
+```sparql
+PREFIX ex: <http://example.org/>
+RULE :AtRisk :- CONSTRUCT { WINDOW :delays { ?journey ex:atRisk ?train . } }
+WHERE {
+    WINDOW :delays { ?train ex:delay ?d . FILTER(?d >= 10) }
+    WINDOW :platforms { ?train ex:platform ?p . }
+    ?journey ex:connection ?train .
+}
+```
+
 Cross-window rules cannot be combined with per-window rules in one engine.
 
 ### Machine Learning Integration

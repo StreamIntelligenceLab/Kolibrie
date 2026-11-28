@@ -1817,3 +1817,74 @@ fn rsp_incremental_cross_window_reasoning_matches_naive_over_time() {
     );
     assert_eq!(naive, incremental);
 }
+
+/// A SPARQL rule with WINDOW blocks runs as cross-window reasoning: block triples read their
+/// window, a FILTER inside a block applies, plain triples read static data, and a CONSTRUCT
+/// WINDOW block puts the conclusion where the query reads it
+#[test]
+fn rsp_sparql_rule_window_blocks_reason_across_windows_and_static_data() {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = cross_window_builder()
+        .add_sparql_rules(vec![r#"PREFIX t: <http://test/>
+            RULE :Hotspot :- CONSTRUCT { WINDOW :wind1 { ?sensor t:hotspot ?room . } }
+            WHERE {
+                WINDOW :wind1 { ?sensor t:reading ?value . FILTER(?value > 20) }
+                WINDOW :wind2 { ?sensor t:location ?room . }
+                ?room t:monitored t:yes .
+            }"#
+        .to_string()])
+        .add_triples(
+            "<http://test/room1> <http://test/monitored> <http://test/yes> .\n\
+             <http://test/room2> <http://test/monitored> <http://test/yes> .",
+        )
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+        })
+        .build()
+        .expect("builds");
+    let integer = "<http://www.w3.org/2001/XMLSchema#integer>";
+    for (sensor, value, room) in [("A", 25, "room1"), ("B", 15, "room2"), ("C", 30, "room3")] {
+        let reading =
+            format!("<http://test/{sensor}> <http://test/reading> \"{value}\"^^{integer} .");
+        for triple in engine.parse_data(&reading) {
+            engine.add_to_stream("stream1", triple, 1);
+        }
+        let location =
+            format!("<http://test/{sensor}> <http://test/location> <http://test/{room}> .");
+        for triple in engine.parse_data(&location) {
+            engine.add_to_stream("stream2", triple, 2);
+        }
+    }
+    engine.stop();
+    let mut sensors: Vec<String> = results
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|row| {
+            row.iter()
+                .filter(|(k, _)| k == "sensor")
+                .map(|(_, v)| v.clone())
+        })
+        .collect();
+    sensors.sort();
+    sensors.dedup();
+    assert_eq!(
+        sensors,
+        ["http://test/A"],
+        "B fails the FILTER, C's room is not static data"
+    );
+}
+
+/// A SPARQL rule's WINDOW block naming no window of the query is a build error
+#[test]
+fn rsp_sparql_rule_window_block_must_name_a_query_window() {
+    let error = cross_window_builder()
+        .add_sparql_rules(vec![r#"RULE :R :- CONSTRUCT { ?s <http://test/q> ?o . }
+            WHERE { WINDOW :wind9 { ?s <http://test/p> ?o . } }"#
+            .to_string()])
+        .build()
+        .err()
+        .expect("an unknown window is an error");
+    assert!(error.contains(":wind1, :wind2"), "{error}");
+}

@@ -15,7 +15,7 @@ use crate::rsp::r2r::R2ROperator;
 use crate::rsp::r2s::StreamOperator;
 use crate::rsp::s2r::{ReportStrategy, Tick};
 use crate::rsp::simple_r2r::SimpleR2R;
-use crate::rsp_engine::cross_window_rules::{n3_reads_windows, RuleWindows};
+use crate::rsp_engine::cross_window_rules::{n3_reads_windows, sparql_reads_windows, RuleWindows};
 use crate::rsp_engine::{
     CrossWindowReasoningMode, OperationMode, OutputStage, QueryExecutionMode, RSPEngine,
     RSPQueryPlan, RSPWindow, ResultConsumer,
@@ -196,6 +196,10 @@ where
     }
 
     /// Supplies SPARQL RULE strings, parsed in `RSPEngine::new()` after the dictionary merge
+    ///
+    /// A rule with a `WINDOW :w { … }` block in its `WHERE` or `CONSTRUCT` runs as cross-window
+    /// SDS+ reasoning, its other triples reading static data; any other rule runs on each
+    /// window's content
     pub fn add_sparql_rules(mut self, rules: Vec<String>) -> RSPBuilder<'a, I, O> {
         self.sparql_rules = rules;
         self
@@ -458,10 +462,15 @@ where
             }
             None => (rules, None),
         };
-        if cross_window_rules.is_some()
+        let (cross_window_sparql_rules, sparql_rules): (Vec<String>, Vec<String>) =
+            std::mem::take(&mut self.sparql_rules)
+                .into_iter()
+                .partition(|rule| sparql_reads_windows(rule));
+        let cross_window = cross_window_rules.is_some() || !cross_window_sparql_rules.is_empty();
+        if cross_window
             && (!rules.trim().is_empty()
                 || !self.reasoning_rules.is_empty()
-                || !self.sparql_rules.is_empty())
+                || !sparql_rules.is_empty())
         {
             return Err(
                 "cross-window rules cannot be combined with rules over plain \
@@ -470,7 +479,7 @@ where
             );
         }
 
-        if cross_window_rules.is_some() {
+        if cross_window {
             if TypeId::of::<I>() != TypeId::of::<Triple>() {
                 return Err(
                     "Cross-window SDS+ reasoning currently requires Triple input items".to_string(),
@@ -484,7 +493,7 @@ where
             }
         }
 
-        let query_config = self.parse_rsp_ql_query(rsp_ql_query, cross_window_rules.is_some())?;
+        let query_config = self.parse_rsp_ql_query(rsp_ql_query, cross_window)?;
 
         let sync_policy = query_config.sync_policy.clone();
 
@@ -502,8 +511,9 @@ where
             rsp_query_plan,
             sync_policy,
             self.reasoning_rules,
-            self.sparql_rules,
+            sparql_rules,
             cross_window_rules,
+            cross_window_sparql_rules,
             self.cross_window_reasoning_mode,
         )
     }

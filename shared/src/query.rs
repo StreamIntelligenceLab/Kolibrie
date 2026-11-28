@@ -477,6 +477,8 @@ pub struct CombinedRule<'a> {
     pub window_blocks: Vec<WindowBlock<'a>>,
     /// Facts derived when the body matches — the `CONSTRUCT` template
     pub conclusion: Vec<(&'a str, &'a str, &'a str)>,
+    /// `WINDOW` blocks of the `CONSTRUCT` template, naming the window their facts go into
+    pub conclusion_window_blocks: Vec<WindowBlock<'a>>,
     /// An `ML.PREDICT` clause supplying bindings from a model
     pub ml_predict: Option<MLPredictClause<'a>>,
     /// `PROB(...)` annotation making this rule probabilistic

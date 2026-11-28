@@ -369,23 +369,39 @@ pub(crate) fn parse_prefix_nom(input: &str) -> IResult<&str, (&str, &str)> {
     sparql_prefix_declaration(input)
 }
 
-/// A `CONSTRUCT { ... }` template, which becomes a rule's conclusion
-pub(crate) fn parse_construct_clause(input: &str) -> IResult<&str, Vec<(&str, &str, &str)>> {
+/// A rule's `CONSTRUCT { ... }` template: its triples, and the `WINDOW` blocks naming the window
+/// theirs go into
+fn parse_rule_construct_clause(
+    input: &str,
+) -> IResult<&str, (Vec<(&str, &str, &str)>, Vec<WindowBlock<'_>>)> {
     let (input, _) = multispace0.parse(input)?;
     let (input, _) = tag("CONSTRUCT").parse(input)?;
     let (input, _) = multispace0.parse(input)?;
-
-    let (input, conclusions) = delimited(
-        char('{'),
-        preceded(
-            multispace0,
-            terminated(parse_triple_block_nom, opt((multispace0, char('.')))),
-        ),
-        preceded(multispace0, char('}')),
-    )
-    .parse(input)?;
-
-    Ok((input, conclusions))
+    let (mut input, _) = char('{').parse(input)?;
+    let mut triples = Vec::new();
+    let mut window_blocks = Vec::new();
+    loop {
+        let (rest, _) = multispace0.parse(input)?;
+        if let Ok((rest, _)) = char::<_, nom::error::Error<&str>>('}').parse(rest) {
+            return Ok((rest, (triples, window_blocks)));
+        }
+        input = if let Ok((rest, block)) = parse_window_block(rest) {
+            window_blocks.push(block);
+            rest
+        } else {
+            let (rest, block) = parse_triple_block_nom(rest)?;
+            triples.extend(block);
+            rest
+        };
+        if let Ok((rest, _)) = (
+            multispace0::<_, nom::error::Error<&str>>,
+            char::<_, nom::error::Error<&str>>('.'),
+        )
+            .parse(input)
+        {
+            input = rest;
+        }
+    }
 }
 
 /// A `LIMIT` clause
@@ -2960,7 +2976,7 @@ pub(crate) fn parse_rule(input: &str) -> IResult<&str, CombinedRule<'_>> {
         (input, None, vec![])
     };
 
-    let (input, conclusions) = parse_construct_clause(input)?;
+    let (input, (conclusions, conclusion_window_blocks)) = parse_rule_construct_clause(input)?;
 
     let (input, _) = multispace0.parse(input)?;
 
@@ -2996,6 +3012,7 @@ pub(crate) fn parse_rule(input: &str) -> IResult<&str, CombinedRule<'_>> {
             negated_body: neg_patterns,
             window_blocks,
             conclusion: conclusions,
+            conclusion_window_blocks,
             ml_predict,
             prob_annotation,
         },
@@ -3236,6 +3253,24 @@ pub(crate) fn convert_triple_pattern(
     )
 }
 
+/// A rule's FILTER as the condition its reasoner evaluates, with prefixed names resolved
+pub(crate) fn rule_filter_condition(
+    filter: &FilterExpression<'_>,
+    prefixes: &HashMap<String, String>,
+) -> Condition {
+    Condition::from_filter_with(
+        filter,
+        &|value| {
+            if value.starts_with(['"', '\'', '<']) {
+                value.to_string()
+            } else {
+                resolve_term_with_prefix(value, prefixes)
+            }
+        },
+        &parse_arithmetic_operand,
+    )
+}
+
 /// Lowers a parsed rule into a [`Rule`] bound to `dict`
 pub fn convert_combined_rule<'a>(
     cr: CombinedRule<'a>,
@@ -3259,19 +3294,7 @@ pub fn convert_combined_rule<'a>(
         .body
         .1
         .iter()
-        .map(|filter_expr| {
-            Condition::from_filter_with(
-                filter_expr,
-                &|value| {
-                    if value.starts_with(['"', '\'', '<']) {
-                        value.to_string()
-                    } else {
-                        resolve_term_with_prefix(value, prefixes)
-                    }
-                },
-                &parse_arithmetic_operand,
-            )
-        })
+        .map(|filter_expr| rule_filter_condition(filter_expr, prefixes))
         .collect();
 
     let mut conclusion_triples: Vec<TriplePattern> = cr
