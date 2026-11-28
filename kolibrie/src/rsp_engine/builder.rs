@@ -346,10 +346,9 @@ where
         let block = window_blocks
             .iter()
             .find(|block| block.window_name == window_clause.window_iri);
-        let mut group = block.map_or_else(
-            || GroupGraphPattern::Bgp(vec![("?s", "?p", "?o")]),
-            |block| block.pattern.clone(),
-        );
+        // A window no block reads matches the empty pattern, one empty solution, so it adds no
+        // rows to the query and is there for the rules that read it
+        let mut group = block.map_or(GroupGraphPattern::Unit, |block| block.pattern.clone());
         // Lone window, no static data: the outer modifiers belong in this plan
         if let Some(m) = modifiers {
             let mut members = vec![group];

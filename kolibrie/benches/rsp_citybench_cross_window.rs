@@ -359,7 +359,7 @@ fn bench_rsp_reasoning_paths(c: &mut Criterion) {
 }
 
 /// Two heavily overlapping windows: each report shares nine tenths of its content with the last;
-/// a declared window the query does not read joins in all its triples, so both are read
+/// only the rules read the parking window
 const LONG_RUN_QUERY: &str = r#"
 REGISTER RSTREAM <http://citybench.example/out> AS
 SELECT *
@@ -368,9 +368,6 @@ FROM NAMED WINDOW :parkingWindow ON :parkingStream [RANGE 600 STEP 60]
 WHERE {
     WINDOW :trafficWindow {
         ?road <http://citybench.example/atRisk> <true> .
-    }
-    WINDOW :parkingWindow {
-        ?lot <http://citybench.example/nearRoad> ?road .
     }
 }
 "#;

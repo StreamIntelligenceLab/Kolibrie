@@ -1721,6 +1721,88 @@ fn rsp_cross_window_rules_chain_through_a_conclusion_outside_any_window() {
     );
 }
 
+/// Rows from two windows where the query's only WINDOW block reads `:w1`, with `rules` if any
+fn rows_with_an_unread_window(rules: Option<&str>) -> Vec<Vec<(String, String)>> {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let builder = RSPBuilder::new()
+        .add_rsp_ql_query(
+            r#"REGISTER RSTREAM <http://out/stream> AS
+            SELECT *
+            FROM NAMED WINDOW :w1 ON :stream1 [RANGE 10 STEP 10]
+            FROM NAMED WINDOW :w2 ON :stream2 [RANGE 10 STEP 10]
+            WHERE {
+                WINDOW :w1 { ?s <http://test/flag> ?f . }
+            }"#,
+        )
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+        })
+        .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+            QueryExecutionMode::Volcano,
+        )))
+        .set_operation_mode(OperationMode::SingleThread);
+    let builder = match rules {
+        Some(rules) => builder.add_rules(rules),
+        None => builder,
+    };
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = builder.build().expect("builds");
+    for triple in engine.parse_data("<http://test/a> <http://test/flag> <http://test/on> .") {
+        engine.add_to_stream("stream1", triple, 1);
+    }
+    for data in [
+        "<http://test/a> <http://test/reading> \"1\" .",
+        "<http://test/b> <http://test/reading> \"2\" .",
+        "<http://test/c> <http://test/reading> \"3\" .",
+    ] {
+        for triple in engine.parse_data(data) {
+            engine.add_to_stream("stream2", triple, 2);
+        }
+    }
+    engine.advance_time(10);
+    engine.stop();
+    let mut rows = results.lock().unwrap().clone();
+    for row in &mut rows {
+        row.sort();
+    }
+    rows.sort();
+    rows.dedup();
+    rows
+}
+
+/// A declared window no WINDOW block reads adds no rows to the query, instead of joining in
+/// every triple it holds
+#[test]
+fn rsp_a_window_the_query_does_not_read_adds_no_rows() {
+    assert_eq!(
+        rows_with_an_unread_window(None),
+        vec![vec![
+            ("f".to_string(), "http://test/on".to_string()),
+            ("s".to_string(), "http://test/a".to_string()),
+        ]]
+    );
+}
+
+/// A window only a cross-window rule reads feeds that rule, and adds no rows of its own
+#[test]
+fn rsp_a_window_only_rules_read_feeds_them_and_adds_no_rows() {
+    let rows = rows_with_an_unread_window(Some(
+        r#"{ { ?s <http://test/reading> ?v } <urn:kolibrie:window> :w2 }
+           => { { ?s <http://test/flag> <http://test/read> } <urn:kolibrie:window> :w1 }"#,
+    ));
+    let subjects: Vec<&str> = rows
+        .iter()
+        .flat_map(|row| {
+            row.iter()
+                .filter(|(k, _)| k == "s")
+                .map(|(_, v)| v.as_str())
+        })
+        .collect();
+    assert!(rows.iter().all(|row| row.len() == 2), "{rows:?}");
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(subjects.contains(&"http://test/c"), "{rows:?}");
+}
+
 /// Rows per report, and then of the flush at stop, from a cross-window query over two sliding
 /// windows and static data that changes halfway, so incremental reasoning can be held to what
 /// naive reasoning derives
