@@ -1,5 +1,6 @@
-//! Cross-window reasoning held to an oracle while the static data changes: each report is
-//! derived from scratch from the window contents and the static data at that report
+//! RSP queries over windows and static data held to an oracle while the static data changes:
+//! each report is derived from scratch from the window contents and the static data at that
+//! report, without rules and with each kind of cross-window reasoning, in both operation modes
 
 use kolibrie::rsp_engine::{
     CrossWindowReasoningMode, OperationMode, QueryExecutionMode, RSPBuilder, RSPEngine,
@@ -8,6 +9,7 @@ use kolibrie::rsp_engine::{
 use shared::triple::Triple;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const QUERY: &str = r#"REGISTER RSTREAM <http://out/stream> AS
 SELECT *
@@ -16,6 +18,18 @@ FROM NAMED WINDOW :w2 ON :stream2 [RANGE 30 STEP 10]
 WHERE {
     WINDOW :w1 { ?s <http://test/alarm> ?b . }
     WINDOW :w2 { ?s <http://test/alert> ?c . }
+    ?b <http://test/inCampus> ?c .
+}"#;
+
+/// The windows joined with two static patterns, without rules
+const PLAIN_QUERY: &str = r#"REGISTER RSTREAM <http://out/stream> AS
+SELECT *
+FROM NAMED WINDOW :w1 ON :stream1 [RANGE 20 STEP 10]
+FROM NAMED WINDOW :w2 ON :stream2 [RANGE 30 STEP 10]
+WHERE {
+    WINDOW :w1 { ?s <http://test/reading> ?v . }
+    WINDOW :w2 { ?s <http://test/at> ?r . }
+    ?r <http://test/inBuilding> ?b .
     ?b <http://test/inCampus> ?c .
 }"#;
 
@@ -33,6 +47,33 @@ const RULES: &str = r#"
   { ?s <http://test/at> ?r } <urn:kolibrie:window> :w2 }
 => { { ?s <http://test/alert> ?c } <urn:kolibrie:window> :w2 }
 "#;
+
+/// [`RULES`] with a negation that always holds, which the N3 reasoner derives from scratch
+const FROM_SCRATCH_RULES: &str = r#"
+@prefix log: <http://www.w3.org/2000/10/swap/log#> .
+{ { ?s <http://test/reading> ?v } <urn:kolibrie:window> :w1 .
+  { ?s <http://test/at> ?r } <urn:kolibrie:window> :w2 .
+  ?r <http://test/inBuilding> ?b .
+  ?scope log:notIncludes { ?s <http://test/never> ?x } }
+=> { { ?s <http://test/alarm> ?b } <urn:kolibrie:window> :w1 } .
+{ { ?s <http://test/alarm> ?b } <urn:kolibrie:window> :w1 .
+  ?b <http://test/inCampus> ?c }
+=> { ?s <http://test/campusAlarm> ?c } .
+{ ?s <http://test/campusAlarm> ?c .
+  { ?s <http://test/at> ?r } <urn:kolibrie:window> :w2 }
+=> { { ?s <http://test/alert> ?c } <urn:kolibrie:window> :w2 }
+"#;
+
+/// What an engine reasons with
+#[derive(Clone, Copy, Debug)]
+enum Reasoning {
+    /// [`PLAIN_QUERY`], without rules
+    None,
+    /// [`QUERY`] with [`RULES`], plain joins reasoned in this mode
+    Datalog(CrossWindowReasoningMode),
+    /// [`QUERY`] with [`FROM_SCRATCH_RULES`], which the N3 reasoner derives on every report
+    FromScratch,
+}
 
 const TICKS: usize = 14;
 const SENSORS: usize = 5;
@@ -108,8 +149,19 @@ impl StaticFacts {
         rooms.chain(buildings).collect::<Vec<_>>().join("\n")
     }
 
-    /// A random fact, as the triple text and the change it makes to the oracle's facts
+    /// A random fact, as the triple text and the change it makes to the oracle's facts; never
+    /// `r0 inBuilding b0` or `b0 inCampus c0`, so sensor `s0`, at `r0` every tick, gives every
+    /// report a row
     fn random_fact(rng: &mut Lcg) -> (String, bool, (usize, usize)) {
+        loop {
+            let fact = Self::any_fact(rng);
+            if fact.2 != (0, 0) {
+                return fact;
+            }
+        }
+    }
+
+    fn any_fact(rng: &mut Lcg) -> (String, bool, (usize, usize)) {
         if rng.below(2) == 0 {
             let (r, b) = (rng.below(ROOMS), rng.below(BUILDINGS));
             (
@@ -222,8 +274,13 @@ fn scenario(seed: u64) -> (Vec<Tick>, Vec<StaticFacts>) {
     (ticks, in_force)
 }
 
-/// The rows of the report closing at `close`, derived from scratch
-fn oracle_rows(ticks: &[Tick], facts: &StaticFacts, close: usize) -> Vec<String> {
+/// The rows of the report closing at `close` under `reasoning`, derived from scratch
+fn oracle_rows(
+    reasoning: Reasoning,
+    ticks: &[Tick],
+    facts: &StaticFacts,
+    close: usize,
+) -> Vec<String> {
     let in_window = |stream: &str, width: usize| -> BTreeSet<(String, String, String)> {
         ticks
             .iter()
@@ -242,6 +299,23 @@ fn oracle_rows(ticks: &[Tick], facts: &StaticFacts, close: usize) -> Vec<String>
     let w1 = in_window("stream1", 20);
     let w2 = in_window("stream2", 30);
     let index = |name: &str, i: usize| iri(name, i);
+    if let Reasoning::None = reasoning {
+        let mut rows = Vec::new();
+        for (s, _, v) in w1.iter().filter(|(_, p, _)| p.ends_with("/reading")) {
+            for (s2, _, room) in w2.iter().filter(|(_, p, _)| p.ends_with("/at")) {
+                for &(r, b) in facts.in_building.iter().filter(|_| s == s2) {
+                    for &(fb, c) in facts.in_campus.iter().filter(|&&(fb, _)| fb == b) {
+                        if *room == index("r", r) {
+                            let (b, c) = (index("b", fb), index("c", c));
+                            rows.push(format!("b={b}|c={c}|r={room}|s={s}|v={v}"));
+                        }
+                    }
+                }
+            }
+        }
+        rows.sort();
+        return rows;
+    }
     let mut alarm = BTreeSet::new();
     for (s, _, _) in w1.iter().filter(|(_, p, _)| p.ends_with("/reading")) {
         for (s2, _, room) in w2.iter().filter(|(_, p, _)| p.ends_with("/at")) {
@@ -314,25 +388,56 @@ fn apply(engine: &mut RSPEngine<Triple, Vec<(String, String)>>, change: &StaticC
     }
 }
 
-/// The rows of each tick's report, from an engine fed `ticks`
-fn engine_rows(mode: CrossWindowReasoningMode, ticks: &[Tick]) -> Vec<Vec<String>> {
+fn build(
+    reasoning: Reasoning,
+    operation_mode: OperationMode,
+    mode: Option<CrossWindowReasoningMode>,
+) -> Result<
+    (
+        RSPEngine<Triple, Vec<(String, String)>>,
+        Arc<Mutex<Vec<Vec<(String, String)>>>>,
+    ),
+    String,
+> {
     let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
     let sink = Arc::clone(&results);
     let initial = StaticFacts::initial().ntriples();
-    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
-        .add_rsp_ql_query(QUERY)
-        .add_rules(RULES)
+    let (query, rules) = match reasoning {
+        Reasoning::None => (PLAIN_QUERY, ""),
+        Reasoning::Datalog(_) => (QUERY, RULES),
+        Reasoning::FromScratch => (QUERY, FROM_SCRATCH_RULES),
+    };
+    let mut builder = RSPBuilder::new()
+        .add_rsp_ql_query(query)
+        .add_rules(rules)
         .add_triples(&initial)
-        .set_cross_window_reasoning_mode(mode)
         .add_consumer(ResultConsumer {
             function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
         })
         .add_r2r(Box::new(SimpleR2R::with_execution_mode(
             QueryExecutionMode::Volcano,
         )))
-        .set_operation_mode(OperationMode::SingleThread)
-        .build()
-        .expect("builds");
+        .set_operation_mode(operation_mode);
+    if let Some(mode) = mode {
+        builder = builder.set_cross_window_reasoning_mode(mode);
+    }
+    Ok((builder.build()?, results))
+}
+
+/// The rows of each tick's report, from an engine fed `ticks`; reports arrive on other threads
+/// in multi-threaded mode, so each tick waits for the `expected` rows before the static data
+/// changes again, and rows reported late fail the next tick
+fn engine_rows(
+    reasoning: Reasoning,
+    operation_mode: OperationMode,
+    ticks: &[Tick],
+    expected: &[usize],
+) -> Vec<Vec<String>> {
+    let mode = match reasoning {
+        Reasoning::Datalog(mode) => Some(mode),
+        _ => None,
+    };
+    let (mut engine, results) = build(reasoning, operation_mode, mode).expect("builds");
     let mut reports = Vec::new();
     for (tick, step) in ticks.iter().enumerate() {
         // Half the changes land before the tick's items and half after, all before its report
@@ -345,6 +450,10 @@ fn engine_rows(mode: CrossWindowReasoningMode, ticks: &[Tick]) -> Vec<Vec<String
         }
         late.iter().for_each(|change| apply(&mut engine, change));
         engine.advance_time(tick * 10 + 10);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while results.lock().unwrap().len() < expected[tick] && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let mut rows: Vec<String> = results
             .lock()
             .unwrap()
@@ -360,45 +469,90 @@ fn engine_rows(mode: CrossWindowReasoningMode, ticks: &[Tick]) -> Vec<Vec<String
         rows.sort();
         reports.push(rows);
     }
+    engine.stop();
     reports
 }
 
-fn assert_matches_oracle(mode: CrossWindowReasoningMode) {
+fn assert_matches_oracle(reasoning: Reasoning, operation_mode: OperationMode, seeds: u64) {
     let mut reports_with_rows = 0;
     let mut changes = 0;
-    for seed in 0..30 {
+    for seed in 0..seeds {
         let (ticks, in_force) = scenario(seed);
-        let actual = engine_rows(mode, &ticks);
-        for (tick, facts) in in_force.iter().enumerate() {
-            let expected = oracle_rows(&ticks, facts, tick * 10 + 10);
+        let expected: Vec<Vec<String>> = in_force
+            .iter()
+            .enumerate()
+            .map(|(tick, facts)| oracle_rows(reasoning, &ticks, facts, tick * 10 + 10))
+            .collect();
+        let counts: Vec<usize> = expected.iter().map(Vec::len).collect();
+        let actual = engine_rows(reasoning, operation_mode, &ticks, &counts);
+        for (tick, expected) in expected.iter().enumerate() {
             reports_with_rows += usize::from(!expected.is_empty());
             assert_eq!(
-                actual[tick],
+                &actual[tick],
                 expected,
-                "{mode:?}, seed {seed}, report closing at {}, static changes {:?}",
+                "{reasoning:?}, {operation_mode:?}, seed {seed}, report closing at {}, static \
+                 changes {:?}",
                 tick * 10 + 10,
                 ticks[tick].changes
             );
         }
         changes += ticks.iter().map(|tick| tick.changes.len()).sum::<usize>();
     }
+    let reports = seeds as usize * TICKS;
+    assert_eq!(reports_with_rows, reports, "every report has a row");
     assert!(
-        reports_with_rows > 100,
-        "the runs derive rows: {reports_with_rows}"
+        changes >= reports / 2,
+        "the runs change the static data: {changes}"
     );
-    assert!(changes > 200, "the runs change the static data: {changes}");
+}
+
+const SINGLE: OperationMode = OperationMode::SingleThread;
+const MULTI: OperationMode = OperationMode::MultiThread;
+const NAIVE: Reasoning = Reasoning::Datalog(CrossWindowReasoningMode::Naive);
+const INCREMENTAL: Reasoning = Reasoning::Datalog(CrossWindowReasoningMode::Incremental);
+
+/// A query joining windows with static data, without rules, reports after every static change
+/// what the oracle derives
+#[test]
+fn a_static_join_follows_static_changes_like_the_oracle() {
+    assert_matches_oracle(Reasoning::None, SINGLE, 30);
 }
 
 /// Naive cross-window reasoning reports, after every static change, what reasoning from scratch
 /// over the windows and the current static data derives
 #[test]
 fn naive_cross_window_reasoning_follows_static_changes_like_the_oracle() {
-    assert_matches_oracle(CrossWindowReasoningMode::Naive);
+    assert_matches_oracle(NAIVE, SINGLE, 30);
 }
 
 /// Incremental cross-window reasoning reports, after every static change, what reasoning from
 /// scratch over the windows and the current static data derives
 #[test]
 fn incremental_cross_window_reasoning_follows_static_changes_like_the_oracle() {
-    assert_matches_oracle(CrossWindowReasoningMode::Incremental);
+    assert_matches_oracle(INCREMENTAL, SINGLE, 30);
+}
+
+/// Rules the N3 reasoner derives from scratch report, after every static change, what the
+/// oracle derives
+#[test]
+fn n3_cross_window_reasoning_follows_static_changes_like_the_oracle() {
+    let incremental = build(
+        Reasoning::FromScratch,
+        SINGLE,
+        Some(CrossWindowReasoningMode::Incremental),
+    );
+    assert!(
+        incremental.is_err(),
+        "the rules must take the N3 path, which refuses incremental reasoning"
+    );
+    assert_matches_oracle(Reasoning::FromScratch, SINGLE, 30);
+}
+
+/// The coordinator thread re-evaluates the static join after every static change, as the
+/// single-threaded mode does
+#[test]
+fn every_kind_of_reasoning_follows_static_changes_in_multi_threaded_mode() {
+    for reasoning in [Reasoning::None, NAIVE, INCREMENTAL, Reasoning::FromScratch] {
+        assert_matches_oracle(reasoning, MULTI, 8);
+    }
 }
