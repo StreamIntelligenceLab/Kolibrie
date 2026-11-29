@@ -1,3 +1,42 @@
+0.3.2
+Added
+- RSP-QL `WINDOW` blocks take a full SPARQL group pattern: FILTER, BIND, VALUES, UNION, GRAPH and nested groups
+- Static background data of a running RSP engine can be changed: `RSPEngine::remove_static_ntriples`, `add_static_triples`, `remove_static_triples`, and `update_static` for SPARQL Update
+- `RSPEngine::advance_time` moves the clock of every window, so windows report when their time has passed instead of when the next item arrives
+- `RSPBuilder::add_rules` runs N3 rules holding a `{ … } <urn:kolibrie:window> :window` graph as cross-window reasoning by itself, so `add_cross_window_rules` is no longer needed for them
+- SPARQL rules reason across windows: a `WINDOW :w { … }` block in `WHERE` reads window `:w`, one in `CONSTRUCT` puts the conclusion there, and triples outside any block are static data; `CombinedRule` gains `conclusion_window_blocks`
+- Cross-window rules name a triple's window with a quoted graph, `{ ?s :p ?o } <urn:kolibrie:window> :w1`, resolved with the query's prefixes; a triple outside any window graph is static data in a premise, and in a conclusion a fact for other rules to read
+- `IncrementalSdsPlus` keeps a materialised streaming dataset as encoded facts across ticks
+- Cross-window N3 rules can use negation (`log:notIncludes`), aggregation (`log:collectAllIn`) and the other N3 built-ins: the N3 reasoner derives them again from scratch on every report, with the scope naming the window a clause reads, or a window graph inside the clause; asking for `CrossWindowReasoningMode::Incremental` with such rules is a build error
+- `KolibrieDB::materialize_n3_document` materializes an N3 document already parsed
+Changed
+- Cross-window rules no longer read a window joined to a predicate in one IRI, `<:w1http://ex/p>`, or static data as `<urn:kolibrie:static:http://ex/p>`; such rules are an error saying how to write them with `<urn:kolibrie:window>`
+- `WindowBlock::patterns` is replaced by `WindowBlock::pattern`, the block's group graph pattern
+- An N3 RDF Message Log names its stream and envelopes under `urn:kolibrie:rdf-message-stream:1` instead of `urn:eyeron:rdf-message-stream:1`
+- `Rule::filters` holds `shared::condition::Condition`, the type SPARQL FILTERs use, instead of `shared::rule::FilterCondition`, which is removed; `Condition::from_filter` is now `streamertail_optimizer::condition_from_filter`
+- Adding to an RSP window no longer copies the content of every open window, so filling large windows is much faster
+- `RSPBuilder::set_cross_window_reasoning_mode` left unset lets the engine choose: incremental reasoning for rules that are plain joins, reasoning from scratch for the rest
+- `RSPEngine::add_static_ntriples` no longer rebuilds every index and the statistics on each call, so adding static data in small batches is much faster
+- RSP queries that join windows with static data reuse the static solutions until the static data changes, and join with a hash join, so each report is much faster
+- The static patterns of an RSP query are planned from the static data's statistics and planned again as they change, instead of once without any data
+- Datalog rules join each premise on the variables already bound instead of in written order, so a rule whose premises are not written in a connected order no longer builds a cross product and runs much faster
+- Incremental cross-window (SDS+) reasoning in the RSP engine keeps its facts encoded in one reasoner across reports and loads static data once per change, instead of decoding, re-encoding and reloading every window and static fact on each report, so each report is much faster with large windows or static data
+Fixed
+- Rule FILTERs comparing two variables, using `||`, `!` or nested conditions, or reading typed numeric literals, are evaluated as SPARQL FILTERs are; a FILTER variable the rule body does not bind is an error
+- RSP-QL queries apply the FILTER, BIND and VALUES outside their WINDOW blocks and the SELECT projection instead of ignoring them; BIND and VALUES in a query that joins windows or static data are an error
+- RSP-QL ISTREAM and DSTREAM compare the projected variables, not every bound variable
+- RSP windows report every window an arriving item closes, oldest first, instead of one; `ON_CONTENT_CHANGE` reports when the content changes rather than when it stays the same; `PERIODIC` reports every STEP
+- Triples given to `RSPBuilder::add_triples` are used as background data instead of being dropped
+- A triple held by two windows of one RSP query stays visible to the one that still holds it
+- Each window of an RSP query matches its pattern and runs its rules over its own content, instead of also over what the other windows held when they last reported
+- Incremental cross-window (SDS+) reasoning drops a window's facts when that window closes, as naive reasoning does, instead of keeping them for a full window width after their last arrival; `WindowData` gains a `slide`
+- Incremental cross-window reasoning no longer keeps facts derived from static data that has since been removed or updated
+- Cross-window rules combined with rules over plain predicates are a build error instead of rules that silently never fire
+- `WINDOW` blocks in the `WHERE` of a SPARQL rule are no longer dropped
+- Incremental cross-window reasoning drops a window's facts once the window has closed, also when its last slide is empty, for the flush at `RSPEngine::stop`, and after `advance_time`, as naive reasoning does, instead of keeping them until a later item arrives; `WindowResult` gains `valid_at` and `ContentContainer` gains `valid_at()`
+- A window an RSP-QL query declares but reads in no `WINDOW` block adds no rows to the query, instead of joining in every triple it holds; such a window can be declared for the cross-window rules that read it
+- `ContentContainer::get_last_timestamp_changed` returns the latest timestamp of the content instead of that of whichever item was added last, which for an `RSPEngine::stop` flush was arbitrary
+
 0.3.1
 Added
 - N3 reasoning (`n3` crate): a full N3 parser and forward `=>` rules over lists, quoted formulas and blank nodes, with existentials introduced only where none is known; the remaining built-ins are reported as unsupported

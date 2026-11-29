@@ -24,7 +24,7 @@ use shared::query::{
     SparqlOperation, TrainNeuralRelationDecl, TrainingDataSource,
 };
 use shared::quoted_triple_store::QuotedTripleStore;
-use shared::rule::{FilterCondition, Rule};
+use shared::rule::{Condition, Rule};
 use shared::sdd::{SddBudgetError, SddId, SddLimits, SddProvenance};
 use shared::seed_spec::{ExclusiveChoice, SeedSpec};
 use shared::tag_store::TagStore;
@@ -169,7 +169,7 @@ pub struct CompiledRule {
     /// The rule's name, as written after `RULE`
     pub name: String,
     premise: Vec<LexPattern>,
-    filters: Vec<FilterCondition>,
+    filters: Vec<Condition>,
     conclusion: Vec<LexPattern>,
 }
 
@@ -741,7 +741,7 @@ fn lower_rule_term(
 fn lower_filter(
     filter: &FilterExpression<'_>,
     bound: &HashSet<&str>,
-    output: &mut Vec<FilterCondition>,
+    output: &mut Vec<Condition>,
 ) -> Result<(), String> {
     match filter {
         FilterExpression::And(left, right) => {
@@ -765,11 +765,11 @@ fn lower_filter(
             {
                 return Err("FILTER must compare a variable with a finite number".into());
             }
-            output.push(FilterCondition {
-                variable: name.to_string(),
-                operator: operator.to_string(),
-                value: number.to_string(),
-            });
+            output.push(Condition::new(
+                format!("?{name}"),
+                operator.to_string(),
+                number.to_string(),
+            ));
             Ok(())
         }
         _ => Err("only numeric comparisons joined by && are supported in program FILTERs".into()),

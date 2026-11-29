@@ -453,8 +453,7 @@ impl Matcher<'_> {
                     if self.backward.is_empty() {
                         self.extend(atom, sources, true, bindings)
                     } else {
-                        // Each fact and each proof is its own solution, as in eyeron, so a
-                        // collection over proofs counts them all.
+                        // Each fact and each proof is its own solution, counted separately
                         let mut out = Vec::new();
                         for binding in bindings {
                             out.extend(self.extend(atom, sources, true, vec![binding.clone()]));

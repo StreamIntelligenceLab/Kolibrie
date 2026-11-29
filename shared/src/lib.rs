@@ -10,6 +10,8 @@
 
 //! The vocabulary every Kolibrie engine shares
 
+/// FILTER conditions, evaluated the same way by the SPARQL engine and the reasoner
+pub mod condition;
 /// Quad indexes over several orderings, for answering patterns without scanning
 pub mod dataset_index;
 /// Interning RDF terms to `u32` ids, and back

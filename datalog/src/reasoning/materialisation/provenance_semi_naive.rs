@@ -15,7 +15,7 @@ use crate::reasoning::materialisation::provenance_infer_generic::{
     ProvenanceInferResult, ProvenanceInferenceStrategy,
 };
 use crate::reasoning::materialisation::replace_variables_with_bound_values;
-use crate::reasoning::rules::{evaluate_filters, join_premise_with_hash_join};
+use crate::reasoning::rules::{evaluate_filters, join_order, join_premise_with_hash_join};
 use crate::reasoning::Reasoner;
 use shared::dictionary::Dictionary;
 use shared::provenance::Provenance;
@@ -52,10 +52,7 @@ impl ProvenanceSemiNaiveStrategy {
             current_bindings =
                 join_premise_with_hash_join(&rule.premise[i], delta_facts, current_bindings, dict);
 
-            for j in 0..nr_premises {
-                if j == i {
-                    continue;
-                }
+            for j in join_order(&rule.premise, i).into_iter().skip(1) {
                 current_bindings = join_premise_with_hash_join(
                     &rule.premise[j],
                     all_facts,
@@ -338,8 +335,9 @@ fn run_negative_stratum_pass<P: Provenance>(
     shared::term_encoder::TermEncoder::with_terms(&terms, &mut |dict| {
         for rule in rules {
             let mut bindings: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
-            for prem in &rule.premise {
-                bindings = join_premise_with_hash_join(prem, &all_facts, bindings, &dict);
+            for j in join_order(&rule.premise, 0) {
+                bindings =
+                    join_premise_with_hash_join(&rule.premise[j], &all_facts, bindings, &dict);
                 if bindings.is_empty() {
                     break;
                 }

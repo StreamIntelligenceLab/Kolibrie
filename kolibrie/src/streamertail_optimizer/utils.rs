@@ -218,7 +218,8 @@ pub fn compile_term(
     }
 }
 
-fn resolve_sparql_lexical_value(
+/// Expands one lexical SPARQL constant to its stored form
+pub(crate) fn resolve_sparql_lexical_value(
     value: &str,
     prefixes: &HashMap<String, String>,
     database: &KolibrieDB,
@@ -619,7 +620,7 @@ fn convert_filter_to_condition(
     prefixes: &HashMap<String, String>,
     database: &KolibrieDB,
 ) -> Condition {
-    Condition::from_filter_with_resolver(filter, |value| {
+    super::types::condition_from_filter_with_resolver(filter, |value| {
         resolve_sparql_lexical_value(value, prefixes, database)
     })
 }

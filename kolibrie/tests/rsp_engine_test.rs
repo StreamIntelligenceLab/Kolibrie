@@ -164,7 +164,8 @@ fn rsp_ql_dstream_semantics() {
 }
 
 use kolibrie::rsp_engine::{
-    OperationMode, QueryExecutionMode, RSPBuilder, RSPEngine, ResultConsumer, SimpleR2R,
+    CrossWindowReasoningMode, OperationMode, QueryExecutionMode, RSPBuilder, RSPEngine,
+    ResultConsumer, SimpleR2R,
 };
 use shared::query::{Fallback, SyncPolicy};
 use shared::triple::Triple;
@@ -816,9 +817,9 @@ fn make_cross_window_query() -> &'static str {
 
 fn make_cross_window_rules() -> &'static str {
     r#"
-{ ?sensor <:wind1http://test/reading> ?value .
-  ?sensor <:wind2http://test/location> ?room }
-=> { ?sensor <:wind1http://test/hotspot> ?room }
+{ { ?sensor <http://test/reading> ?value } <urn:kolibrie:window> :wind1 .
+  { ?sensor <http://test/location> ?room } <urn:kolibrie:window> :wind2 }
+=> { { ?sensor <http://test/hotspot> ?room } <urn:kolibrie:window> :wind1 }
     "#
 }
 
@@ -1517,4 +1518,467 @@ fn rsp_overlapping_windows_share_one_occurrence_identity() {
         .add_probabilistic_to_stream("stream", later, 0.8, 3)
         .unwrap();
     assert_ne!(seed, later_seed);
+}
+
+/// Triples given to the builder are background data, joined like `add_static_ntriples` data
+#[test]
+fn builder_triples_join_as_static_data() {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let consumer = ResultConsumer {
+        function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+    };
+    let query = r#"
+        REGISTER RSTREAM <http://out/stream> AS
+        SELECT *
+        FROM NAMED WINDOW :w ON :stream1 [RANGE 1 STEP 1]
+        WHERE {
+            WINDOW :w { ?sensor a <http://test/Sensor> . }
+            ?sensor <http://test/locatedIn> ?room .
+        }
+    "#;
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+        .add_rsp_ql_query(query)
+        .add_triples("<http://test/s0> <http://test/locatedIn> <http://test/room1> .")
+        .add_consumer(consumer)
+        .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+            QueryExecutionMode::Volcano,
+        )))
+        .set_operation_mode(OperationMode::SingleThread)
+        .build()
+        .expect("builds");
+    for triple in engine.parse_data("<http://test/s0> a <http://test/Sensor> .") {
+        engine.add_to_stream("stream1", triple, 0);
+    }
+    engine.stop();
+    let rows = results.lock().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.iter().any(|(k, v)| k == "room" && v.contains("room1"))),
+        "{rows:?}"
+    );
+}
+
+/// A cross-window rule over static data no longer fires once that static fact is removed
+#[test]
+fn rsp_cross_window_forgets_a_removed_static_fact() {
+    for mode in [
+        CrossWindowReasoningMode::Naive,
+        CrossWindowReasoningMode::Incremental,
+    ] {
+        let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+        let sink = Arc::clone(&results);
+        let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+            .add_rsp_ql_query(
+                r#"REGISTER RSTREAM <http://out/stream> AS
+                SELECT ?sensor ?room
+                FROM NAMED WINDOW :wind1 ON :stream1 [RANGE 10 STEP 10]
+                WHERE { WINDOW :wind1 { ?sensor <http://test/hotspot> ?room . } }"#,
+            )
+            .add_cross_window_rules(
+                r#"{ { ?sensor <http://test/reading> ?value } <urn:kolibrie:window> :wind1 .
+                     ?sensor <http://test/locatedIn> ?room }
+                   => { { ?sensor <http://test/hotspot> ?room } <urn:kolibrie:window> :wind1 }"#,
+            )
+            .set_cross_window_reasoning_mode(mode)
+            .add_consumer(ResultConsumer {
+                function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+            })
+            .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+                QueryExecutionMode::Volcano,
+            )))
+            .set_operation_mode(OperationMode::SingleThread)
+            .build()
+            .expect("builds");
+        let located = "<http://test/s0> <http://test/locatedIn> <http://test/room1> .";
+        let reading = "<http://test/s0> <http://test/reading> \"25\" .";
+        engine.add_static_ntriples(located);
+
+        for triple in engine.parse_data(reading) {
+            engine.add_to_stream("stream1", triple, 1);
+        }
+        engine.advance_time(10);
+        assert!(
+            !results.lock().unwrap().is_empty(),
+            "{mode:?}: the hotspot is derived from the static location"
+        );
+
+        assert_eq!(engine.remove_static_ntriples(located), 1);
+        let before = results.lock().unwrap().len();
+        for triple in engine.parse_data(reading) {
+            engine.add_to_stream("stream1", triple, 11);
+        }
+        engine.advance_time(20);
+        let rows = results.lock().unwrap();
+        assert!(
+            rows[before..].is_empty(),
+            "{mode:?}: no hotspot once the location is gone, got {:?}",
+            &rows[before..]
+        );
+    }
+}
+
+fn cross_window_builder<'a>() -> RSPBuilder<'a, Triple, Vec<(String, String)>> {
+    RSPBuilder::new()
+        .add_rsp_ql_query(make_cross_window_query())
+        .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+            QueryExecutionMode::Volcano,
+        )))
+        .set_operation_mode(OperationMode::SingleThread)
+}
+
+/// `add_rules` runs rules over window-scoped predicates as cross-window reasoning
+#[test]
+fn rsp_add_rules_chooses_cross_window_reasoning_for_window_scoped_rules() {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = cross_window_builder()
+        .add_rules(make_cross_window_rules())
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+        })
+        .build()
+        .expect("builds");
+    for triple in engine.parse_data("<http://test/sensorA> <http://test/reading> \"25\" .") {
+        engine.add_to_stream("stream1", triple, 1);
+    }
+    for triple in
+        engine.parse_data("<http://test/sensorA> <http://test/location> <http://test/room1> .")
+    {
+        engine.add_to_stream("stream2", triple, 2);
+    }
+    engine.stop();
+    let results = results.lock().unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|row| row.iter().any(|(k, v)| k == "room" && v.contains("room1"))),
+        "{:?}",
+        *results
+    );
+}
+
+/// Cross-window rules next to rules over plain predicates are rejected, not half ignored
+#[test]
+fn rsp_cross_window_rules_reject_plain_rules_alongside() {
+    let plain =
+        "{ ?s <http://test/reading> ?v } => { ?s <http://test/active> <http://test/yes> } .";
+    let error = cross_window_builder()
+        .add_cross_window_rules(make_cross_window_rules())
+        .add_rules(plain)
+        .build()
+        .err()
+        .expect("mixed rule sets are an error");
+    assert!(error.contains("cannot be combined"), "{error}");
+}
+
+/// Rules joining a window name and a predicate in one IRI are rejected with how to rewrite them,
+/// whichever method they are given through
+#[test]
+fn rsp_run_together_window_predicates_are_an_error() {
+    let rule = "{ ?s <:wind1http://test/reading> ?v } => { ?s <:wind1http://test/hotspot> ?v }";
+    for builder in [
+        cross_window_builder().add_rules(rule),
+        cross_window_builder().add_cross_window_rules(rule),
+    ] {
+        let error = builder.build().err().expect("the old syntax is an error");
+        assert!(error.contains("<urn:kolibrie:window>"), "{error}");
+    }
+}
+
+/// A rule's conclusion outside any window is kept for other rules to read as static data
+#[test]
+fn rsp_cross_window_rules_chain_through_a_conclusion_outside_any_window() {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = cross_window_builder()
+        .add_rules(
+            r#"{ { ?s <http://test/reading> ?v } <urn:kolibrie:window> :wind1 }
+               => { ?s <http://test/active> <http://test/yes> } .
+               { ?s <http://test/active> <http://test/yes> .
+                 { ?s <http://test/location> ?room } <urn:kolibrie:window> :wind2 }
+               => { { ?s <http://test/hotspot> ?room } <urn:kolibrie:window> :wind1 }"#,
+        )
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+        })
+        .build()
+        .expect("builds");
+    for triple in engine.parse_data("<http://test/sensorA> <http://test/reading> \"25\" .") {
+        engine.add_to_stream("stream1", triple, 1);
+    }
+    for triple in
+        engine.parse_data("<http://test/sensorA> <http://test/location> <http://test/room1> .")
+    {
+        engine.add_to_stream("stream2", triple, 2);
+    }
+    engine.stop();
+    let rows = results.lock().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.iter().any(|(k, v)| k == "room" && v.contains("room1"))),
+        "{rows:?}"
+    );
+}
+
+/// Rows from two windows where the query's only WINDOW block reads `:w1`, with `rules` if any
+fn rows_with_an_unread_window(rules: Option<&str>) -> Vec<Vec<(String, String)>> {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let builder = RSPBuilder::new()
+        .add_rsp_ql_query(
+            r#"REGISTER RSTREAM <http://out/stream> AS
+            SELECT *
+            FROM NAMED WINDOW :w1 ON :stream1 [RANGE 10 STEP 10]
+            FROM NAMED WINDOW :w2 ON :stream2 [RANGE 10 STEP 10]
+            WHERE {
+                WINDOW :w1 { ?s <http://test/flag> ?f . }
+            }"#,
+        )
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+        })
+        .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+            QueryExecutionMode::Volcano,
+        )))
+        .set_operation_mode(OperationMode::SingleThread);
+    let builder = match rules {
+        Some(rules) => builder.add_rules(rules),
+        None => builder,
+    };
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = builder.build().expect("builds");
+    for triple in engine.parse_data("<http://test/a> <http://test/flag> <http://test/on> .") {
+        engine.add_to_stream("stream1", triple, 1);
+    }
+    for data in [
+        "<http://test/a> <http://test/reading> \"1\" .",
+        "<http://test/b> <http://test/reading> \"2\" .",
+        "<http://test/c> <http://test/reading> \"3\" .",
+    ] {
+        for triple in engine.parse_data(data) {
+            engine.add_to_stream("stream2", triple, 2);
+        }
+    }
+    engine.advance_time(10);
+    engine.stop();
+    let mut rows = results.lock().unwrap().clone();
+    for row in &mut rows {
+        row.sort();
+    }
+    rows.sort();
+    rows.dedup();
+    rows
+}
+
+/// A declared window no WINDOW block reads adds no rows to the query, instead of joining in
+/// every triple it holds
+#[test]
+fn rsp_a_window_the_query_does_not_read_adds_no_rows() {
+    assert_eq!(
+        rows_with_an_unread_window(None),
+        vec![vec![
+            ("f".to_string(), "http://test/on".to_string()),
+            ("s".to_string(), "http://test/a".to_string()),
+        ]]
+    );
+}
+
+/// A window only a cross-window rule reads feeds that rule, and adds no rows of its own
+#[test]
+fn rsp_a_window_only_rules_read_feeds_them_and_adds_no_rows() {
+    let rows = rows_with_an_unread_window(Some(
+        r#"{ { ?s <http://test/reading> ?v } <urn:kolibrie:window> :w2 }
+           => { { ?s <http://test/flag> <http://test/read> } <urn:kolibrie:window> :w1 }"#,
+    ));
+    let subjects: Vec<&str> = rows
+        .iter()
+        .flat_map(|row| {
+            row.iter()
+                .filter(|(k, _)| k == "s")
+                .map(|(_, v)| v.as_str())
+        })
+        .collect();
+    assert!(rows.iter().all(|row| row.len() == 2), "{rows:?}");
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(subjects.contains(&"http://test/c"), "{rows:?}");
+}
+
+/// Rows per report, and then of the flush at stop, from a cross-window query over two sliding
+/// windows and static data that changes halfway, so incremental reasoning can be held to what
+/// naive reasoning derives
+fn sliding_cross_window_reports(mode: CrossWindowReasoningMode) -> Vec<Vec<String>> {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+        .add_rsp_ql_query(
+            r#"REGISTER RSTREAM <http://out/stream> AS
+            SELECT *
+            FROM NAMED WINDOW :w1 ON :stream1 [RANGE 20 STEP 10]
+            FROM NAMED WINDOW :w2 ON :stream2 [RANGE 30 STEP 10]
+            WHERE {
+                WINDOW :w1 { ?s <http://test/alarm> ?b . }
+                WINDOW :w2 { ?s <http://test/at> ?r . }
+            }"#,
+        )
+        .add_rules(
+            r#"{ { ?s <http://test/reading> ?v } <urn:kolibrie:window> :w1 .
+                 { ?s <http://test/at> ?r } <urn:kolibrie:window> :w2 .
+                 ?r <http://test/inBuilding> ?b }
+               => { { ?s <http://test/alarm> ?b } <urn:kolibrie:window> :w1 }"#,
+        )
+        .add_triples(
+            "<http://test/r0> <http://test/inBuilding> <http://test/b0> .\n\
+             <http://test/r1> <http://test/inBuilding> <http://test/b1> .",
+        )
+        .set_cross_window_reasoning_mode(mode)
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+        })
+        .add_r2r(Box::new(SimpleR2R::with_execution_mode(
+            QueryExecutionMode::Volcano,
+        )))
+        .set_operation_mode(OperationMode::SingleThread)
+        .build()
+        .expect("builds");
+    let mut reports = Vec::new();
+    for tick in 0..8usize {
+        let start = tick * 10 + 1;
+        for sensor in 0..6usize {
+            if (sensor + tick) % 3 != 0 {
+                let reading = format!("<http://test/s{sensor}> <http://test/reading> \"{tick}\" .");
+                for triple in engine.parse_data(&reading) {
+                    engine.add_to_stream("stream1", triple, start + sensor);
+                }
+            }
+            if sensor % 2 == tick % 2 {
+                let at = format!(
+                    "<http://test/s{sensor}> <http://test/at> <http://test/r{}> .",
+                    (sensor + tick / 2) % 2
+                );
+                for triple in engine.parse_data(&at) {
+                    engine.add_to_stream("stream2", triple, start + sensor);
+                }
+            }
+        }
+        if tick == 4 {
+            engine.remove_static_ntriples(
+                "<http://test/r1> <http://test/inBuilding> <http://test/b1> .",
+            );
+            engine.add_static_ntriples(
+                "<http://test/r0> <http://test/inBuilding> <http://test/b2> .",
+            );
+        }
+        engine.advance_time(start + 9);
+        let mut rows: Vec<String> = results
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|mut row| {
+                row.sort();
+                format!("{row:?}")
+            })
+            .collect();
+        rows.sort();
+        reports.push(rows);
+    }
+    engine.stop();
+    let mut flushed: Vec<String> = results
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|mut row| {
+            row.sort();
+            format!("{row:?}")
+        })
+        .collect();
+    flushed.sort();
+    reports.push(flushed);
+    reports
+}
+
+/// Incremental cross-window reasoning reports the same rows as naive reasoning, report by report
+#[test]
+fn rsp_incremental_cross_window_reasoning_matches_naive_over_time() {
+    let naive = sliding_cross_window_reports(CrossWindowReasoningMode::Naive);
+    let incremental = sliding_cross_window_reports(CrossWindowReasoningMode::Incremental);
+    assert!(
+        naive.iter().filter(|rows| !rows.is_empty()).count() > 4,
+        "the scenario derives in most reports: {naive:?}"
+    );
+    assert!(
+        naive.iter().flatten().any(|row| row.contains("b2")),
+        "the static change shows: {naive:?}"
+    );
+    assert_eq!(naive, incremental);
+}
+
+/// A SPARQL rule with WINDOW blocks runs as cross-window reasoning: block triples read their
+/// window, a FILTER inside a block applies, plain triples read static data, and a CONSTRUCT
+/// WINDOW block puts the conclusion where the query reads it
+#[test]
+fn rsp_sparql_rule_window_blocks_reason_across_windows_and_static_data() {
+    let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let sink = Arc::clone(&results);
+    let mut engine: RSPEngine<Triple, Vec<(String, String)>> = cross_window_builder()
+        .add_sparql_rules(vec![r#"PREFIX t: <http://test/>
+            RULE :Hotspot :- CONSTRUCT { WINDOW :wind1 { ?sensor t:hotspot ?room . } }
+            WHERE {
+                WINDOW :wind1 { ?sensor t:reading ?value . FILTER(?value > 20) }
+                WINDOW :wind2 { ?sensor t:location ?room . }
+                ?room t:monitored t:yes .
+            }"#
+        .to_string()])
+        .add_triples(
+            "<http://test/room1> <http://test/monitored> <http://test/yes> .\n\
+             <http://test/room2> <http://test/monitored> <http://test/yes> .",
+        )
+        .add_consumer(ResultConsumer {
+            function: Arc::new(move |r: Vec<(String, String)>| sink.lock().unwrap().push(r)),
+        })
+        .build()
+        .expect("builds");
+    let integer = "<http://www.w3.org/2001/XMLSchema#integer>";
+    for (sensor, value, room) in [("A", 25, "room1"), ("B", 15, "room2"), ("C", 30, "room3")] {
+        let reading =
+            format!("<http://test/{sensor}> <http://test/reading> \"{value}\"^^{integer} .");
+        for triple in engine.parse_data(&reading) {
+            engine.add_to_stream("stream1", triple, 1);
+        }
+        let location =
+            format!("<http://test/{sensor}> <http://test/location> <http://test/{room}> .");
+        for triple in engine.parse_data(&location) {
+            engine.add_to_stream("stream2", triple, 2);
+        }
+    }
+    engine.stop();
+    let mut sensors: Vec<String> = results
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|row| {
+            row.iter()
+                .filter(|(k, _)| k == "sensor")
+                .map(|(_, v)| v.clone())
+        })
+        .collect();
+    sensors.sort();
+    sensors.dedup();
+    assert_eq!(
+        sensors,
+        ["http://test/A"],
+        "B fails the FILTER, C's room is not static data"
+    );
+}
+
+/// A SPARQL rule's WINDOW block naming no window of the query is a build error
+#[test]
+fn rsp_sparql_rule_window_block_must_name_a_query_window() {
+    let error = cross_window_builder()
+        .add_sparql_rules(vec![r#"RULE :R :- CONSTRUCT { ?s <http://test/q> ?o . }
+            WHERE { WINDOW :wind9 { ?s <http://test/p> ?o . } }"#
+            .to_string()])
+        .build()
+        .err()
+        .expect("an unknown window is an error");
+    assert!(error.contains(":wind1, :wind2"), "{error}");
 }

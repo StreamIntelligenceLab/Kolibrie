@@ -18,7 +18,7 @@ use log::{debug, error};
 use shared::query::{Fallback, SyncPolicy};
 use shared::rule::Rule;
 use shared::term_encoder::SharedTerms;
-use shared::terms::TextBindings;
+use shared::terms::{Term, TextBindings};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -30,15 +30,17 @@ use std::time::Instant;
 use std::{println as debug, println as error};
 
 use crate::database::KolibrieDB;
+use crate::execute_query::{execute_sparql_update, UpdateSummary};
 use crate::rule_execution::process_rule_definition;
-use crate::streamertail_optimizer::{ExecutionEngine, LogicalOperator, PhysicalOperator};
+use crate::streamertail_optimizer::{
+    Condition, DatabaseStats, ExecutionEngine, LogicalOperator, PhysicalOperator, Streamertail,
+};
 use datalog::cross_window_sds::{
-    all_component_iris, sds_with_expiry_to_external, Sds, WindowData, WindowedTriple,
+    strip_window_prefix, translate_datalog_back, translate_sds_to_datalog, Sds, WindowData,
+    WindowedTriple,
 };
-use datalog::parser_n3_logic::{parse_n3_rules_for_sds, WindowContext};
-use datalog::reasoning::materialisation::cross_window_incremental::{
-    incremental_sds_plus, SdsWithExpiry,
-};
+use datalog::parser_n3_logic::WindowContext;
+use datalog::reasoning::materialisation::cross_window_incremental::IncrementalSdsPlus;
 use datalog::reasoning::materialisation::cross_window_naive::naive_sds_plus;
 use shared::hybrid::{
     normalize_stream_iri, HybridError, HybridProbabilityResult, SeedId, SeedRegistry,
@@ -46,6 +48,9 @@ use shared::hybrid::{
 use shared::triple::Triple;
 
 pub mod builder;
+mod cross_window_rules;
+
+use cross_window_rules::{lower_n3, lower_sparql_rule, LoweredN3, RuleWindows};
 
 pub use crate::rsp::simple_r2r::QueryExecutionMode;
 pub use crate::rsp::simple_r2r::SimpleR2R;
@@ -95,6 +100,119 @@ pub struct RSPQueryPlan {
     pub window_plans: Vec<PhysicalOperator>,
     /// Plan for patterns outside any window, if the query has them
     pub static_data_plan: Option<PhysicalOperator>,
+    /// The logical form of that plan, re-planned against the static data as it changes
+    pub static_logical_plan: Option<LogicalOperator>,
+    /// The outer FILTERs and SELECT projection, applied once windows and static data are joined;
+    /// empty when they were compiled into the single window plan instead
+    pub output: OutputStage,
+}
+
+/// What the outer WHERE and the SELECT still ask of a solution after windows and static data
+/// are joined
+#[derive(Debug, Clone, Default)]
+pub struct OutputStage {
+    /// FILTERs over the joined solution, with SPARQL FILTER semantics
+    pub filters: Vec<Condition>,
+    /// The projected variables, without their `?`; `None` keeps every variable (`SELECT *`)
+    pub projection: Option<Vec<String>>,
+}
+
+impl OutputStage {
+    /// The row as the query projects it, or `None` where a FILTER rejects it
+    fn apply(&self, row: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
+        if !self.filters.is_empty() {
+            let solution: HashMap<String, String> = row.iter().cloned().collect();
+            if !self.filters.iter().all(|filter| filter.evaluate(&solution)) {
+                return None;
+            }
+        }
+        Some(match &self.projection {
+            Some(variables) => row
+                .into_iter()
+                .filter(|(name, _)| variables.iter().any(|v| v == name))
+                .collect(),
+            None => row,
+        })
+    }
+}
+
+/// The rules cross-window reasoning runs on each report
+#[derive(Debug, Default)]
+enum CrossWindowProgram {
+    /// No cross-window reasoning
+    #[default]
+    None,
+    /// Datalog rules over window-annotated predicates, maintained as the reasoning mode says
+    Datalog(Vec<Rule>),
+    /// N3 rules over window-annotated predicates, with constructs such as negation or
+    /// aggregation that expiration-time reasoning cannot maintain, so the N3 reasoner derives
+    /// them again from scratch on every report
+    N3(n3::syntax::Document),
+}
+
+impl CrossWindowProgram {
+    fn rule_count(&self) -> usize {
+        match self {
+            CrossWindowProgram::None => 0,
+            CrossWindowProgram::Datalog(rules) => rules.len(),
+            CrossWindowProgram::N3(document) => document.statements.len(),
+        }
+    }
+}
+
+/// The incremental SDS+ state, with the static store generation it was derived from
+#[derive(Debug, Default)]
+struct CrossWindowState {
+    sds_plus: Option<IncrementalSdsPlus>,
+    static_generation: Option<u64>,
+}
+
+/// Each window's latest content with per-triple timestamps, and the latest instant any of them
+/// describes, which is when cross-window reasoning judges expiry
+#[derive(Clone, Debug, Default)]
+struct LatestWindowContents {
+    by_window: HashMap<String, Vec<(Triple, u64)>>,
+    valid_at: u64,
+}
+
+impl LatestWindowContents {
+    fn record(&mut self, result: &WindowResult) {
+        self.by_window
+            .insert(result.window_iri.clone(), result.raw_triples.clone());
+        self.valid_at = self.valid_at.max(result.valid_at);
+    }
+}
+
+/// The static plan's solutions and the plan that produced them, as of one static store
+/// generation
+#[derive(Debug)]
+struct StaticSolutions {
+    generation: u64,
+    stats: Arc<DatabaseStats>,
+    plan: PhysicalOperator,
+    bindings: Arc<TextBindings>,
+}
+
+type StaticCache = Arc<Mutex<Option<StaticSolutions>>>;
+
+/// The static plan and output stage the join path applies, cloned once per coordinator
+#[derive(Debug, Clone)]
+struct JoinStage {
+    static_data_plan: Option<PhysicalOperator>,
+    static_logical_plan: Option<LogicalOperator>,
+    static_cache: StaticCache,
+    output: OutputStage,
+}
+
+impl JoinStage {
+    fn of(plan: &RSPQueryPlan, static_cache: &StaticCache) -> Self {
+        Self {
+            static_data_plan: plan.static_data_plan.clone(),
+            static_logical_plan: plan.static_logical_plan.clone(),
+            static_cache: Arc::clone(static_cache),
+            output: plan.output.clone(),
+        }
+    }
 }
 
 /// Result from a single window execution
@@ -109,9 +227,13 @@ pub struct WindowResult {
     pub timestamp: usize,
     /// The window's content with per-triple timestamps, for cross-window reasoning
     pub raw_triples: Vec<(Triple, u64)>,
+    /// The latest instant that content describes, for cross-window reasoning
+    pub valid_at: u64,
 }
 
-const CROSS_WINDOW_STATIC_IRI: &str = "urn:kolibrie:static:";
+/// The component cross-window reasoning keeps static data under, and the conclusions outside
+/// any window
+pub(crate) const CROSS_WINDOW_STATIC_IRI: &str = "urn:kolibrie:static:";
 
 /// The callback the output stream is delivered to
 pub struct ResultConsumer<I> {
@@ -133,7 +255,6 @@ macro_rules! create_window_processor {
      $r2r_store:expr, $has_joins:expr, $cross_window_enabled:expr,
      $window_result_sender:expr, $r2s_consumer_func:expr,
      $seed_registry:expr, $latest_hybrid_results:expr) => {{
-        let mut prev_window_triples: Vec<I> = Vec::new();
         move |content: ContentContainer<I>| {
             debug!(
                 "Processing window {} with query: {:?} using {:?} execution",
@@ -162,6 +283,7 @@ macro_rules! create_window_processor {
                     results: TextBindings::new(),
                     timestamp: ts,
                     raw_triples,
+                    valid_at: content.valid_at() as u64,
                 };
 
                 if let Err(e) = $window_result_sender.send(window_res) {
@@ -183,14 +305,9 @@ macro_rules! create_window_processor {
                 }
             }
 
-            for t in &prev_window_triples {
-                store.remove(t);
-            }
-            prev_window_triples.clear();
-
-            for t in content.into_iter() {
-                prev_window_triples.push(t.clone());
-                store.add(t);
+            let window_triples: Vec<I> = content.into_iter().collect();
+            for t in &window_triples {
+                store.add(t.clone());
             }
 
             store.materialize();
@@ -205,6 +322,10 @@ macro_rules! create_window_processor {
             let results = store.execute_query(&$query);
             debug!("Got # results {} for window {}", results.len(), $window_iri);
 
+            // Windows share the store, so each takes its content out before releasing it
+            for t in &window_triples {
+                store.remove(t);
+            }
             drop(store);
 
             if $has_joins {
@@ -223,6 +344,7 @@ macro_rules! create_window_processor {
                     results: mapped_results,
                     timestamp: ts,
                     raw_triples: Vec::new(),
+                    valid_at: ts as u64,
                 };
 
                 if let Err(e) = $window_result_sender.send(window_res) {
@@ -284,17 +406,17 @@ where
     sync_policy: SyncPolicy,
     /// Separate store for static background triples (never touched by window processors)
     static_db: Arc<Mutex<KolibrieDB>>,
+    static_cache: StaticCache,
     /// R2S operator for stream-type filtering (RSTREAM/ISTREAM/DSTREAM)
     r2s_operator: Arc<Mutex<Relation2StreamOperator<O>>>,
     /// Opt-in cross-window SDS+ reasoning state
     cross_window_enabled: bool,
-    cross_window_rules: Arc<Vec<Rule>>,
+    cross_window_rules: Arc<CrossWindowProgram>,
     cross_window_context: Option<WindowContext>,
-    cross_window_sds_plus: Arc<Mutex<SdsWithExpiry>>,
-    cross_window_latest_contents: Arc<Mutex<HashMap<String, Vec<(Triple, u64)>>>>,
+    cross_window_sds_plus: Arc<Mutex<CrossWindowState>>,
+    cross_window_latest_contents: Arc<Mutex<LatestWindowContents>>,
     /// The term space the cross-window reasoner shares with the R2R store
     cross_window_dictionary: Option<SharedTerms>,
-    cross_window_output_iris: Arc<Vec<String>>,
     cross_window_reasoning_mode: CrossWindowReasoningMode,
     hybrid_seed_registry: Arc<Mutex<SeedRegistry>>,
     latest_hybrid_results: Arc<Mutex<HashMap<String, HashMap<Triple, HybridProbabilityResult>>>>,
@@ -313,7 +435,7 @@ where
             .field("operation_mode", &self.operation_mode)
             .field("sync_policy", &self.sync_policy)
             .field("cross_window_enabled", &self.cross_window_enabled)
-            .field("cross_window_rules", &self.cross_window_rules.len())
+            .field("cross_window_rules", &self.cross_window_rules.rule_count())
             .field(
                 "cross_window_reasoning_mode",
                 &self.cross_window_reasoning_mode,
@@ -342,7 +464,8 @@ where
         reasoning_rules: Vec<Rule>,
         sparql_rules: Vec<String>,
         cross_window_rules: Option<&str>,
-        cross_window_reasoning_mode: CrossWindowReasoningMode,
+        cross_window_sparql_rules: Vec<String>,
+        cross_window_reasoning_mode: Option<CrossWindowReasoningMode>,
     ) -> Result<RSPEngine<I, O>, String> {
         let mut store = r2r;
 
@@ -369,43 +492,72 @@ where
         }
         let static_db = Arc::new(Mutex::new(static_sdb));
 
-        let mut parsed_cross_window_rules = Vec::new();
+        let mut cross_window_program = CrossWindowProgram::None;
         let mut cross_window_context = None;
-        let mut cross_window_output_iris = Vec::new();
-        if let Some(n3_rules) = cross_window_rules {
+        if cross_window_rules.is_some() || !cross_window_sparql_rules.is_empty() {
             let dict = shared_dict.as_ref().ok_or_else(|| {
                 "Cross-window SDS+ reasoning requires a SimpleR2R shared dictionary".to_string()
             })?;
-            let mut reasoner = datalog::reasoning::Reasoner::new();
-            reasoner.adopt_terms(dict.clone());
-            let window_widths: HashMap<String, u64> = query_config
-                .windows
-                .iter()
-                .map(|w| (w.window_iri.clone(), w.width as u64))
-                .collect();
-            let (rules, context) =
-                parse_n3_rules_for_sds(n3_rules, &mut reasoner, window_widths)
-                    .map_err(|e| format!("Failed to parse cross-window N3 rules: {}", e))?;
-            let window_iris: HashSet<String> = query_config
-                .windows
-                .iter()
-                .map(|w| w.window_iri.clone())
-                .collect();
-            cross_window_output_iris = context
-                .all_component_iris
-                .iter()
-                .filter(|iri| {
-                    !window_iris.contains(*iri) && iri.as_str() != CROSS_WINDOW_STATIC_IRI
-                })
-                .cloned()
-                .collect();
-            parsed_cross_window_rules = rules;
-            cross_window_context = Some(context);
+            let windows = RuleWindows::new(
+                query_config
+                    .windows
+                    .iter()
+                    .map(|w| w.window_iri.clone())
+                    .collect(),
+                query_config.database.prefixes.clone(),
+            );
+            let mut rules = Vec::new();
+            match cross_window_rules
+                .map(|n3| lower_n3(n3, &windows, dict))
+                .transpose()?
+            {
+                Some(LoweredN3::FromScratch { document, reason }) => {
+                    if !cross_window_sparql_rules.is_empty() {
+                        return Err(format!(
+                            "cross-window N3 rules using {reason} cannot be combined with \
+                             cross-window SPARQL rules: the N3 reasoner that derives them does \
+                             not run SPARQL rules"
+                        ));
+                    }
+                    if cross_window_reasoning_mode == Some(CrossWindowReasoningMode::Incremental) {
+                        return Err(format!(
+                            "cross-window rules use {reason}, which incremental \
+                             (expiration-time) reasoning cannot maintain; leave the reasoning \
+                             mode unset, or set CrossWindowReasoningMode::Naive, to derive \
+                             them again on every report"
+                        ));
+                    }
+                    cross_window_program = CrossWindowProgram::N3(document);
+                }
+                Some(LoweredN3::Datalog(lowered)) => rules = lowered,
+                None => {}
+            }
+            if matches!(cross_window_program, CrossWindowProgram::None) {
+                for rule in &cross_window_sparql_rules {
+                    rules.push(lower_sparql_rule(rule, &windows, dict)?);
+                }
+                cross_window_context = Some(window_context(&rules, dict, &query_config.windows));
+                if !rules.is_empty() {
+                    cross_window_program = CrossWindowProgram::Datalog(rules);
+                }
+            }
         }
+        // N3 rules are derived from scratch whatever the mode; plain Datalog defaults to
+        // incremental reasoning
+        let cross_window_reasoning_mode = match cross_window_program {
+            CrossWindowProgram::N3(_) => CrossWindowReasoningMode::Naive,
+            _ => cross_window_reasoning_mode.unwrap_or(CrossWindowReasoningMode::Incremental),
+        };
 
-        match store.load_triples(triples, syntax) {
-            Err(parsing_error) => error!("Unable to load ABox: {:?}", parsing_error.to_string()),
-            _ => (),
+        if !triples.trim().is_empty() {
+            let mut db = static_db.lock().unwrap();
+            match syntax.as_str() {
+                "ntriples" => db.parse_ntriples_and_add(triples),
+                "turtle" => db.parse_turtle(triples),
+                "n3" => db.parse_n3(triples),
+                "rdfxml" => db.parse_rdf(triples),
+                other => return Err(format!("unsupported background data syntax '{other}'")),
+            }
         }
 
         match store.load_rules(rules) {
@@ -466,7 +618,7 @@ where
 
         let stream_type = query_config.stream_type.clone();
         let r2s_operator = Arc::new(Mutex::new(Relation2StreamOperator::new(stream_type, 0)));
-        let cross_window_enabled = !parsed_cross_window_rules.is_empty();
+        let cross_window_enabled = cross_window_program.rule_count() > 0;
         if cross_window_enabled
             && store
                 .as_any_mut()
@@ -494,14 +646,14 @@ where
             single_thread_last_materialized: Arc::new(Mutex::new(HashMap::new())),
             sync_policy,
             static_db,
+            static_cache: Arc::new(Mutex::new(None)),
             r2s_operator,
             cross_window_enabled,
-            cross_window_rules: Arc::new(parsed_cross_window_rules),
+            cross_window_rules: Arc::new(cross_window_program),
             cross_window_context,
-            cross_window_sds_plus: Arc::new(Mutex::new(HashMap::new())),
-            cross_window_latest_contents: Arc::new(Mutex::new(HashMap::new())),
+            cross_window_sds_plus: Arc::new(Mutex::new(CrossWindowState::default())),
+            cross_window_latest_contents: Arc::new(Mutex::new(LatestWindowContents::default())),
             cross_window_dictionary: shared_dict,
-            cross_window_output_iris: Arc::new(cross_window_output_iris),
             cross_window_reasoning_mode,
             hybrid_seed_registry: Arc::new(Mutex::new(SeedRegistry::new())),
             latest_hybrid_results: Arc::new(Mutex::new(HashMap::new())),
@@ -559,7 +711,7 @@ where
                 })
             };
 
-            let mut processor = create_window_processor!(
+            let processor = create_window_processor!(
                 window_iri,
                 query,
                 query_execution_mode,
@@ -598,7 +750,7 @@ where
         let receiver = self.window_result_receiver.clone();
         let consumer = self.r2s_consumer.function.clone();
         let num_windows = self.windows.len();
-        let static_data_plan = self.rsp_query_plan.static_data_plan.clone();
+        let join_stage = JoinStage::of(&self.rsp_query_plan, &self.static_cache);
         let static_db = self.static_db.clone();
         let sync_policy = self.sync_policy.clone();
         let r2s_operator = Arc::clone(&self.r2s_operator);
@@ -607,7 +759,6 @@ where
         let cross_window_sds_plus = Arc::clone(&self.cross_window_sds_plus);
         let cross_window_latest_contents = Arc::clone(&self.cross_window_latest_contents);
         let cross_window_dictionary = self.cross_window_dictionary.clone();
-        let cross_window_output_iris = Arc::clone(&self.cross_window_output_iris);
         let cross_window_reasoning_mode = self.cross_window_reasoning_mode;
         let window_configs = self.window_configs.clone();
         let window_plans = self.rsp_query_plan.window_plans.clone();
@@ -643,7 +794,7 @@ where
                                                     emit_cross_window_results(
                                                         &window_configs,
                                                         &window_plans,
-                                                        &static_data_plan,
+                                                        &join_stage,
                                                         &static_db,
                                                         &r2s_operator,
                                                         max_ts,
@@ -652,14 +803,13 @@ where
                                                         &cross_window_sds_plus,
                                                         &cross_window_latest_contents,
                                                         dict,
-                                                        &cross_window_output_iris,
                                                         cross_window_reasoning_mode,
                                                     );
                                                 }
                                             } else {
                                                 emit_results(
                                                     &last_materialized,
-                                                    &static_data_plan,
+                                                    &join_stage,
                                                     &static_db,
                                                     &r2s_operator,
                                                     max_ts,
@@ -698,10 +848,10 @@ where
 
                     max_ts = max_ts.max(window_result.timestamp);
                     if cross_window_enabled {
-                        cross_window_latest_contents.lock().unwrap().insert(
-                            window_result.window_iri.clone(),
-                            window_result.raw_triples.clone(),
-                        );
+                        cross_window_latest_contents
+                            .lock()
+                            .unwrap()
+                            .record(&window_result);
                     }
                     last_materialized.insert(
                         window_result.window_iri.clone(),
@@ -715,10 +865,7 @@ where
                     while let Ok(wr) = receiver.try_recv() {
                         max_ts = max_ts.max(wr.timestamp);
                         if cross_window_enabled {
-                            cross_window_latest_contents
-                                .lock()
-                                .unwrap()
-                                .insert(wr.window_iri.clone(), wr.raw_triples.clone());
+                            cross_window_latest_contents.lock().unwrap().record(&wr);
                         }
                         last_materialized.insert(wr.window_iri.clone(), wr.results.clone());
                         cycle_triggered.insert(wr.window_iri.clone());
@@ -730,7 +877,7 @@ where
                                 emit_cross_window_results(
                                     &window_configs,
                                     &window_plans,
-                                    &static_data_plan,
+                                    &join_stage,
                                     &static_db,
                                     &r2s_operator,
                                     max_ts,
@@ -739,14 +886,13 @@ where
                                     &cross_window_sds_plus,
                                     &cross_window_latest_contents,
                                     dict,
-                                    &cross_window_output_iris,
                                     cross_window_reasoning_mode,
                                 );
                             }
                         } else {
                             emit_results(
                                 &last_materialized,
-                                &static_data_plan,
+                                &join_stage,
                                 &static_db,
                                 &r2s_operator,
                                 max_ts,
@@ -765,7 +911,7 @@ where
                                             emit_cross_window_results(
                                                 &window_configs,
                                                 &window_plans,
-                                                &static_data_plan,
+                                                &join_stage,
                                                 &static_db,
                                                 &r2s_operator,
                                                 max_ts,
@@ -774,14 +920,13 @@ where
                                                 &cross_window_sds_plus,
                                                 &cross_window_latest_contents,
                                                 dict,
-                                                &cross_window_output_iris,
                                                 cross_window_reasoning_mode,
                                             );
                                         }
                                     } else {
                                         emit_results(
                                             &last_materialized,
-                                            &static_data_plan,
+                                            &join_stage,
                                             &static_db,
                                             &r2s_operator,
                                             max_ts,
@@ -812,7 +957,7 @@ where
                         emit_cross_window_results(
                             &window_configs,
                             &window_plans,
-                            &static_data_plan,
+                            &join_stage,
                             &static_db,
                             &r2s_operator,
                             max_ts,
@@ -821,14 +966,13 @@ where
                             &cross_window_sds_plus,
                             &cross_window_latest_contents,
                             dict,
-                            &cross_window_output_iris,
                             cross_window_reasoning_mode,
                         );
                     }
                 } else {
                     emit_results(
                         &last_materialized,
-                        &static_data_plan,
+                        &join_stage,
                         &static_db,
                         &r2s_operator,
                         max_ts,
@@ -876,6 +1020,21 @@ where
         }
     }
 
+    /// Moves every window's clock to `ts` without adding an item, so windows that close by `ts`
+    /// report now instead of when a later item arrives; arriving items still move the clock too
+    pub fn advance_time(&mut self, ts: usize) {
+        for window in &mut self.windows {
+            window.advance_time(ts);
+        }
+        if matches!(self.operation_mode, OperationMode::SingleThread)
+            && (self.cross_window_enabled
+                || self.windows.len() > 1
+                || self.rsp_query_plan.static_data_plan.is_some())
+        {
+            self.process_single_thread_window_results();
+        }
+    }
+
     /// Evaluates and publishes whatever the windows currently hold, for
     /// [`OperationMode::SingleThread`]
     pub fn process_single_thread_window_results(&mut self)
@@ -892,10 +1051,10 @@ where
         while let Ok(window_result) = self.window_result_receiver.try_recv() {
             max_ts = max_ts.max(window_result.timestamp);
             if self.cross_window_enabled {
-                self.cross_window_latest_contents.lock().unwrap().insert(
-                    window_result.window_iri.clone(),
-                    window_result.raw_triples.clone(),
-                );
+                self.cross_window_latest_contents
+                    .lock()
+                    .unwrap()
+                    .record(&window_result);
             }
             let rows = last_mat
                 .entry(window_result.window_iri.clone())
@@ -913,13 +1072,13 @@ where
                 "SingleThread: all {} windows materialized, emitting",
                 num_windows
             );
-            let static_data_plan = self.rsp_query_plan.static_data_plan.clone();
+            let join_stage = JoinStage::of(&self.rsp_query_plan, &self.static_cache);
             if self.cross_window_enabled {
                 if let Some(dict) = &self.cross_window_dictionary {
                     emit_cross_window_results(
                         &self.window_configs,
                         &self.rsp_query_plan.window_plans,
-                        &static_data_plan,
+                        &join_stage,
                         &self.static_db,
                         &self.r2s_operator,
                         max_ts,
@@ -928,14 +1087,13 @@ where
                         &self.cross_window_sds_plus,
                         &self.cross_window_latest_contents,
                         dict,
-                        &self.cross_window_output_iris,
                         self.cross_window_reasoning_mode,
                     );
                 }
             } else {
                 emit_results(
                     &*last_mat,
-                    &static_data_plan,
+                    &join_stage,
                     &self.static_db,
                     &self.r2s_operator,
                     max_ts,
@@ -995,12 +1153,46 @@ where
         self.r2r.lock().unwrap().parse_data(data)
     }
 
-    /// Pre-populate the static background store with N-Triples data
+    /// Parses N-Triples and adds them to the static background data, also while the engine runs
     pub fn add_static_ntriples(&mut self, data: &str) {
+        self.static_db.lock().unwrap().parse_ntriples_and_add(data);
+    }
+
+    /// Parses N-Triples and removes them from the static background data, returning how many
+    /// were present; a blank node is local to its document, so a triple with one matches nothing
+    pub fn remove_static_ntriples(&mut self, data: &str) -> usize {
         let mut db = self.static_db.lock().unwrap();
-        db.parse_ntriples_and_add(data);
-        db.get_or_build_stats();
-        db.build_all_indexes();
+        let triples =
+            db.parse_and_encode_ntriples_in_scope(data, shared::rdf_term::next_document_scope());
+        triples
+            .iter()
+            .filter(|triple| db.delete_triple(triple))
+            .count()
+    }
+
+    /// Adds triples encoded in the engine's term space, as [`Self::parse_data`] returns them, to
+    /// the static background data
+    pub fn add_static_triples(&mut self, triples: &[Triple]) {
+        let mut db = self.static_db.lock().unwrap();
+        for triple in triples {
+            db.add_triple(triple.clone());
+        }
+    }
+
+    /// Removes triples encoded in the engine's term space from the static background data,
+    /// returning how many were present
+    pub fn remove_static_triples(&mut self, triples: &[Triple]) -> usize {
+        let mut db = self.static_db.lock().unwrap();
+        triples
+            .iter()
+            .filter(|triple| db.delete_triple(triple))
+            .count()
+    }
+
+    /// Runs a SPARQL Update (`INSERT DATA`, `DELETE DATA`, `DELETE ... INSERT ... WHERE`, ...)
+    /// against the static background data
+    pub fn update_static(&mut self, sparql_update: &str) -> Result<UpdateSummary, String> {
+        execute_sparql_update(sparql_update, &mut self.static_db.lock().unwrap())
     }
 
     /// Get information about configured windows
@@ -1091,7 +1283,7 @@ where
 /// `consumer` for each output binding
 fn emit_results<O>(
     last_materialized: &HashMap<String, TextBindings>,
-    static_data_plan: &Option<PhysicalOperator>,
+    join_stage: &JoinStage,
     static_db: &Arc<Mutex<KolibrieDB>>,
     r2s: &Arc<Mutex<Relation2StreamOperator<O>>>,
     ts: usize,
@@ -1101,8 +1293,13 @@ fn emit_results<O>(
 {
     let joined = join_window_results(last_materialized);
 
-    let final_results = if let Some(ref plan) = static_data_plan {
-        let static_bindings = execute_plan_as_bindings(static_db, plan);
+    let final_results = if let Some(ref plan) = join_stage.static_data_plan {
+        let static_bindings = static_plan_bindings(
+            static_db,
+            plan,
+            join_stage.static_logical_plan.as_ref(),
+            &join_stage.static_cache,
+        );
         debug!("emit_results: static bindings = {}", static_bindings.len());
         joined.join(&static_bindings)
     } else {
@@ -1114,13 +1311,13 @@ fn emit_results<O>(
         final_results.len()
     );
     let outputs: Vec<O> = (0..final_results.len())
-        .map(|row| {
+        .filter_map(|row| {
             let mut kv: Vec<(String, String)> = final_results
                 .pairs(row)
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect();
             kv.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            kv.into()
+            join_stage.output.apply(kv).map(Into::into)
         })
         .collect();
     let filtered = r2s.lock().unwrap().eval(outputs, ts);
@@ -1142,14 +1339,75 @@ fn join_window_results(window_buffers: &HashMap<String, TextBindings>) -> TextBi
     joined
 }
 
-/// Execute a physical plan against the static-data `KolibrieDB` and return the results as a
-/// list of variable-binding maps
-fn execute_plan_as_bindings(
+/// The static plan's solutions, recomputed only when the static store has changed, with the plan
+/// re-chosen whenever the store's planning statistics have been refreshed
+fn static_plan_bindings(
     static_db: &Arc<Mutex<KolibrieDB>>,
-    plan: &PhysicalOperator,
-) -> TextBindings {
+    initial_plan: &PhysicalOperator,
+    logical_plan: Option<&LogicalOperator>,
+    cache: &StaticCache,
+) -> Arc<TextBindings> {
     let mut db = static_db.lock().unwrap();
-    TextBindings::from_maps(&ExecutionEngine::execute(plan, &mut *db))
+    let generation = db.dataset_index.generation();
+    let mut cache = cache.lock().unwrap();
+    if let Some(cached) = cache.as_ref() {
+        if cached.generation == generation {
+            return Arc::clone(&cached.bindings);
+        }
+    }
+    let stats = db.get_or_build_planning_stats();
+    let plan = match (cache.take(), logical_plan) {
+        (Some(cached), _) if Arc::ptr_eq(&cached.stats, &stats) => cached.plan,
+        (_, Some(logical)) => {
+            Streamertail::with_cached_stats(Arc::clone(&stats)).find_best_plan(logical)
+        }
+        (_, None) => initial_plan.clone(),
+    };
+    let bindings = Arc::new(TextBindings::from_maps(&ExecutionEngine::execute(
+        &plan, &mut *db,
+    )));
+    *cache = Some(StaticSolutions {
+        generation,
+        stats,
+        plan,
+        bindings: Arc::clone(&bindings),
+    });
+    bindings
+}
+
+/// Which window each window-scoped predicate of `rules` reads or writes
+fn window_context(rules: &[Rule], dict: &SharedTerms, windows: &[RSPWindow]) -> WindowContext {
+    let mut all_component_iris: Vec<String> = windows
+        .iter()
+        .map(|window| window.window_iri.clone())
+        .chain([CROSS_WINDOW_STATIC_IRI.to_string()])
+        .collect();
+    all_component_iris.sort_by_key(|iri| std::cmp::Reverse(iri.len()));
+    let mut predicate_to_window = HashMap::new();
+    for (_, predicate, _) in rules
+        .iter()
+        .flat_map(|rule| rule.premise.iter().chain(&rule.conclusion))
+    {
+        let Term::Constant(id) = predicate else {
+            continue;
+        };
+        let Some(text) = dict.decode(*id) else {
+            continue;
+        };
+        if let Some((window, _)) = strip_window_prefix(&text, &all_component_iris) {
+            if window != CROSS_WINDOW_STATIC_IRI {
+                predicate_to_window.insert(*id, window.to_string());
+            }
+        }
+    }
+    WindowContext {
+        predicate_to_window,
+        window_widths: windows
+            .iter()
+            .map(|window| (window.window_iri.clone(), window.width as u64))
+            .collect(),
+        all_component_iris,
+    }
 }
 
 fn build_cross_window_sds(
@@ -1157,7 +1415,6 @@ fn build_cross_window_sds(
     latest_contents: &HashMap<String, Vec<(Triple, u64)>>,
     static_db: &Arc<Mutex<KolibrieDB>>,
     dict: &SharedTerms,
-    output_iris: &[String],
 ) -> Sds {
     let mut sds = Sds::new();
 
@@ -1186,14 +1443,11 @@ fn build_cross_window_sds(
                 window.window_iri.clone(),
                 WindowData {
                     alpha: window.width as u64,
+                    slide: window.slide as u64,
                     triples,
                 },
             );
         }
-    }
-
-    for iri in output_iris {
-        sds.output_iris.insert(iri.clone());
     }
 
     let static_triples = {
@@ -1216,6 +1470,88 @@ fn build_cross_window_sds(
     }
 
     sds
+}
+
+/// Brings the incremental SDS+ to `current_time` and returns each window's facts, by window IRI;
+/// a static change can end a fact before its expiry, so the SDS+ is derived again from scratch then
+fn advance_sds_plus(
+    state: &mut CrossWindowState,
+    window_configs: &[RSPWindow],
+    latest_contents: &HashMap<String, Vec<(Triple, u64)>>,
+    static_db: &Arc<Mutex<KolibrieDB>>,
+    dict: &SharedTerms,
+    rules: &[Rule],
+    current_time: u64,
+) -> HashMap<String, Vec<Triple>> {
+    let static_generation = static_db.lock().unwrap().dataset_index.generation();
+    if state.sds_plus.is_none() || state.static_generation != Some(static_generation) {
+        let mut components: Vec<String> = window_configs
+            .iter()
+            .map(|window| window.window_iri.clone())
+            .collect();
+        components.push(CROSS_WINDOW_STATIC_IRI.to_string());
+        let mut sds_plus = IncrementalSdsPlus::new(rules, dict, components);
+        let static_component = window_configs.len();
+        for triple in static_db
+            .lock()
+            .unwrap()
+            .query_default_triples(None, None, None)
+        {
+            sds_plus.insert(static_component, &triple, u64::MAX);
+        }
+        state.sds_plus = Some(sds_plus);
+        state.static_generation = Some(static_generation);
+    }
+    let sds_plus = state.sds_plus.as_mut().expect("the SDS+ was created above");
+    for (component, window) in window_configs.iter().enumerate() {
+        let spec = WindowData {
+            alpha: window.width as u64,
+            slide: window.slide as u64,
+            triples: Vec::new(),
+        };
+        for (triple, event_time) in latest_contents
+            .get(&window.window_iri)
+            .into_iter()
+            .flatten()
+        {
+            let expiry = spec.expiry(*event_time);
+            if expiry > current_time {
+                sds_plus.insert(component, triple, expiry);
+            }
+        }
+    }
+    sds_plus.advance(current_time);
+    let mut facts = sds_plus.component_facts();
+    window_configs
+        .iter()
+        .enumerate()
+        .map(|(component, window)| {
+            (
+                window.window_iri.clone(),
+                facts.remove(&component).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// Each window's facts, derived from scratch at `current_time` by the N3 reasoner from the
+/// window contents and static data in `sds`; a run that stops, at an inference fuse or a limit,
+/// derives nothing, and the windows are reported as they are
+fn n3_sds_plus(
+    document: &n3::syntax::Document,
+    sds: &Sds,
+    dict: &SharedTerms,
+    current_time: u64,
+) -> HashMap<String, Vec<Triple>> {
+    let mut db = KolibrieDB::new();
+    db.adopt_terms(dict.clone());
+    for (triple, _expiry) in translate_sds_to_datalog(sds, dict, current_time) {
+        db.add_triple(triple);
+    }
+    if let Err(stopped) = db.materialize_n3_document(document) {
+        error!("Cross-window N3 reasoning derived nothing at {current_time}: {stopped}");
+    }
+    translate_datalog_back(&db.query_default_triples(None, None, None), dict, sds)
 }
 
 fn execute_window_plans_on_external_buckets(
@@ -1246,39 +1582,42 @@ fn execute_window_plans_on_external_buckets(
 fn emit_cross_window_results<O>(
     window_configs: &[RSPWindow],
     window_plans: &[PhysicalOperator],
-    static_data_plan: &Option<PhysicalOperator>,
+    join_stage: &JoinStage,
     static_db: &Arc<Mutex<KolibrieDB>>,
     r2s: &Arc<Mutex<Relation2StreamOperator<O>>>,
     ts: usize,
     consumer: &Arc<dyn Fn(O) -> () + Send + Sync>,
-    rules: &[Rule],
-    previous_sds_plus: &Arc<Mutex<SdsWithExpiry>>,
-    latest_contents: &Arc<Mutex<HashMap<String, Vec<(Triple, u64)>>>>,
+    program: &CrossWindowProgram,
+    previous_sds_plus: &Arc<Mutex<CrossWindowState>>,
+    latest_contents: &Arc<Mutex<LatestWindowContents>>,
     dict: &SharedTerms,
-    output_iris: &[String],
     mode: CrossWindowReasoningMode,
 ) where
     O: 'static + Clone + Hash + Eq + From<Vec<(String, String)>>,
 {
     let latest = latest_contents.lock().unwrap().clone();
-    let sds = build_cross_window_sds(window_configs, &latest, static_db, dict, output_iris);
-
-    let external_buckets = match mode {
-        CrossWindowReasoningMode::Incremental => {
-            let new_sds_plus = {
-                let old = previous_sds_plus.lock().unwrap().clone();
-                incremental_sds_plus(rules, &sds, &old, dict, ts as u64)
-            };
-
-            {
-                let mut old = previous_sds_plus.lock().unwrap();
-                *old = new_sds_plus.clone();
-            }
-
-            let component_iris = all_component_iris(&sds);
-            sds_with_expiry_to_external(&new_sds_plus, dict, &component_iris)
+    let external_buckets = match (program, mode) {
+        (CrossWindowProgram::None, _) => return,
+        (CrossWindowProgram::N3(document), _) => {
+            let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
+            n3_sds_plus(document, &sds, dict, latest.valid_at)
         }
-        CrossWindowReasoningMode::Naive => naive_sds_plus(rules, &sds, dict, ts as u64),
+        (CrossWindowProgram::Datalog(rules), CrossWindowReasoningMode::Incremental) => {
+            let mut state = previous_sds_plus.lock().unwrap();
+            advance_sds_plus(
+                &mut state,
+                window_configs,
+                &latest.by_window,
+                static_db,
+                dict,
+                rules,
+                latest.valid_at,
+            )
+        }
+        (CrossWindowProgram::Datalog(rules), CrossWindowReasoningMode::Naive) => {
+            let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
+            naive_sds_plus(rules, &sds, dict, latest.valid_at)
+        }
     };
 
     let materialized = execute_window_plans_on_external_buckets(
@@ -1288,12 +1627,88 @@ fn emit_cross_window_results<O>(
         dict,
     );
 
-    emit_results(
-        &materialized,
-        static_data_plan,
-        static_db,
-        r2s,
-        ts,
-        consumer,
-    );
+    emit_results(&materialized, join_stage, static_db, r2s, ts, consumer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::streamertail_optimizer::build_logical_plan;
+
+    #[test]
+    fn static_solutions_are_reused_until_the_store_changes() {
+        let mut db = KolibrieDB::new();
+        db.parse_ntriples_and_add("<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> .");
+        let prefixes = db.prefixes.clone();
+        let logical = build_logical_plan(
+            Vec::new(),
+            vec![("?s", "<http://ex.org/p>", "?o")],
+            Vec::new(),
+            &prefixes,
+            &mut db,
+            &[],
+            None,
+        );
+        let plan = Streamertail::new(&db).find_best_plan(&logical);
+        let static_db = Arc::new(Mutex::new(db));
+        let cache: StaticCache = Arc::new(Mutex::new(None));
+
+        let first = static_plan_bindings(&static_db, &plan, Some(&logical), &cache);
+        let again = static_plan_bindings(&static_db, &plan, Some(&logical), &cache);
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "an unchanged store reuses the solutions"
+        );
+        assert_eq!(first.len(), 1);
+
+        static_db
+            .lock()
+            .unwrap()
+            .parse_ntriples_and_add("<http://ex.org/c> <http://ex.org/p> <http://ex.org/d> .");
+        let changed = static_plan_bindings(&static_db, &plan, Some(&logical), &cache);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!(changed.len(), 2);
+    }
+
+    #[test]
+    fn the_static_plan_is_rechosen_for_the_data_that_arrives() {
+        let mut empty = KolibrieDB::new();
+        let prefixes = empty.prefixes.clone();
+        let logical = build_logical_plan(
+            Vec::new(),
+            vec![
+                ("?s", "<http://ex.org/kind>", "<http://ex.org/Stop>"),
+                ("?s", "<http://ex.org/name>", "\"Gent\""),
+            ],
+            Vec::new(),
+            &prefixes,
+            &mut empty,
+            &[],
+            None,
+        );
+        let planned_empty = Streamertail::new(&empty).find_best_plan(&logical);
+        let static_db = Arc::new(Mutex::new(empty));
+        let cache: StaticCache = Arc::new(Mutex::new(None));
+
+        let mut data = String::from("<http://ex.org/s0> <http://ex.org/name> \"Gent\" .\n");
+        for i in 0..2000 {
+            data.push_str(&format!(
+                "<http://ex.org/s{i}> <http://ex.org/kind> <http://ex.org/Stop> .\n"
+            ));
+        }
+        static_db.lock().unwrap().parse_ntriples_and_add(&data);
+        let solutions = static_plan_bindings(&static_db, &planned_empty, Some(&logical), &cache);
+        assert_eq!(solutions.len(), 1);
+
+        let stats = static_db.lock().unwrap().get_or_build_planning_stats();
+        let expected = Streamertail::with_cached_stats(stats).find_best_plan(&logical);
+        let cached = cache.lock().unwrap();
+        let used = &cached.as_ref().expect("cached").plan;
+        assert_ne!(
+            format!("{planned_empty:?}"),
+            format!("{expected:?}"),
+            "statistics change the plan, so reusing the empty-store plan would be visible"
+        );
+        assert_eq!(format!("{used:?}"), format!("{expected:?}"));
+    }
 }

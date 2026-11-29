@@ -2,7 +2,7 @@
 
 use crate::reasoning::materialisation::infer_generic::{InferenceStrategy, SolutionMapping};
 use crate::reasoning::materialisation::replace_variables_with_bound_values;
-use crate::reasoning::rules::{evaluate_filters, join_premise_with_hash_join};
+use crate::reasoning::rules::{evaluate_filters, join_order, join_premise_with_hash_join};
 use crate::reasoning::{convert_string_binding_to_u32, Reasoner};
 use shared::dictionary::Dictionary;
 use shared::rule::Rule;
@@ -31,10 +31,7 @@ impl SemiNaiveStrategy {
             current_bindings =
                 join_premise_with_hash_join(&rule.premise[i], &delta_facts, current_bindings, dict);
 
-            for j in 0..nr_premises {
-                if j == i {
-                    continue;
-                }
+            for j in join_order(&rule.premise, i).into_iter().skip(1) {
                 current_bindings = join_premise_with_hash_join(
                     &rule.premise[j],
                     &all_facts,

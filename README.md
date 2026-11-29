@@ -803,6 +803,209 @@ let people = execute(
 .into_rows();
 ```
 
+### RDF Stream Processing
+
+Kolibrie offers two ways to evaluate the same rules over data that keeps changing.
+
+#### A long-lived store for periodic snapshots
+
+When each update replaces part of a state, such as the current delay of every train,
+keep one store, apply each change as a SPARQL Update, and run one `SELECT` with a
+`UNION` branch per rule. Indexes are maintained on every insert and delete, so only
+the changed triples cost anything.
+
+```rust
+for change in [
+    "PREFIX ex: <http://example.org/> DELETE WHERE { ex:ic512 ex:delay ?old }",
+    "PREFIX ex: <http://example.org/> INSERT DATA { ex:ic512 ex:delay 12 . ex:j1 ex:connection ex:ic512 }",
+] {
+    execute_sparql_update(change, &mut db).expect("the update should run");
+}
+
+let alerts = execute(
+    r#"
+    PREFIX ex: <http://example.org/>
+    SELECT ?journey ?train WHERE {
+        { ?journey ex:connection ?train . ?train ex:delay ?d . FILTER(?d >= 10) }
+        UNION
+        { ?journey ex:uses ?train . ?train ex:status ex:Cancelled }
+    }
+    "#,
+    &mut db,
+)
+.expect("the query should run");
+assert_eq!(alerts.len(), 1);
+```
+
+#### Continuous queries over windows
+
+The RSP engine registers an RSP-QL query once and evaluates it over time-based
+windows as items arrive. A `WINDOW` block takes any group graph pattern, including
+`FILTER` and `UNION`; patterns outside it are matched against static background data,
+which can be added, removed or updated while the engine runs. A window reports when an
+item arrives after it closes, or as soon as `advance_time` says its time has passed.
+
+```rust
+use kolibrie::rsp_engine::{OperationMode, QueryExecutionMode, RSPBuilder};
+use kolibrie::rsp_engine::{RSPEngine, ResultConsumer, SimpleR2R};
+use shared::triple::Triple;
+use std::sync::Arc;
+
+let query = r#"
+    PREFIX ex: <http://example.org/>
+    REGISTER ISTREAM <http://example.org/alerts> AS
+    SELECT ?journey ?train
+    FROM NAMED WINDOW :w ON :trains [RANGE 30 STEP 30]
+    WHERE {
+        WINDOW :w { ?train ex:delay ?d . FILTER(?d >= 10) }
+        ?journey ex:connection ?train .
+    }
+"#;
+let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+    .add_rsp_ql_query(query)
+    .add_consumer(ResultConsumer {
+        function: Arc::new(|row: Vec<(String, String)>| println!("{row:?}")),
+    })
+    .add_r2r(Box::new(SimpleR2R::with_execution_mode(QueryExecutionMode::Volcano)))
+    .set_operation_mode(OperationMode::SingleThread)
+    .build()
+    .expect("the query should register");
+
+engine.add_static_ntriples(
+    "<http://example.org/j1> <http://example.org/connection> <http://example.org/ic512> .",
+);
+for triple in engine.parse_data(r#"<http://example.org/ic512> <http://example.org/delay> "12" ."#) {
+    engine.add_to_stream("trains", triple, 15);
+}
+engine.advance_time(30);
+
+engine
+    .update_static(r#"
+        PREFIX ex: <http://example.org/>
+        DELETE DATA { ex:j1 ex:connection ex:ic512 }
+    "#)
+    .expect("the update should run");
+engine.stop();
+```
+
+`ISTREAM` reports only solutions that were not in the previous window, compared on
+the projected variables; `RSTREAM` reports every solution and `DSTREAM` the ones that
+disappeared. `remove_static_ntriples`, `add_static_triples` and
+`remove_static_triples` change static data without SPARQL.
+
+#### Reasoning over windows
+
+`add_rules` takes N3 rules. Rules made of plain triples run on each window's content
+on its own. Such rules can also be written in SPARQL and given to `add_sparql_rules`,
+which takes one rule per string and allows `FILTER`:
+
+```sparql
+PREFIX ex: <http://example.org/>
+RULE :Late :- CONSTRUCT { ?train ex:late ex:yes . }
+WHERE { ?train ex:delay ?d . FILTER(?d >= 10) }
+```
+
+A rule that needs facts from several windows, or from a window and static data, puts
+each window's triples in a quoted graph naming that window:
+
+```rust
+use kolibrie::rsp_engine::{OperationMode, QueryExecutionMode, RSPBuilder};
+use kolibrie::rsp_engine::{RSPEngine, ResultConsumer, SimpleR2R};
+use shared::triple::Triple;
+use std::sync::Arc;
+
+let query = r#"
+    PREFIX ex: <http://example.org/>
+    REGISTER RSTREAM <http://example.org/risks> AS
+    SELECT ?journey ?train ?platform
+    FROM NAMED WINDOW :delays ON :trains [RANGE 30 STEP 30]
+    FROM NAMED WINDOW :platforms ON :stations [RANGE 60 STEP 30]
+    WHERE {
+        WINDOW :delays { ?journey ex:atRisk ?train . }
+        WINDOW :platforms { ?train ex:platform ?platform . }
+    }
+"#;
+let rules = r#"
+    { { ?train ex:delay ?d } <urn:kolibrie:window> :delays .
+      { ?train ex:platform ?p } <urn:kolibrie:window> :platforms .
+      ?journey ex:connection ?train }
+    => { { ?journey ex:atRisk ?train } <urn:kolibrie:window> :delays } .
+"#;
+let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+    .add_rsp_ql_query(query)
+    .add_rules(rules)
+    .add_triples("<http://example.org/j1> <http://example.org/connection> <http://example.org/ic512> .")
+    .add_consumer(ResultConsumer {
+        function: Arc::new(|row: Vec<(String, String)>| println!("{row:?}")),
+    })
+    .add_r2r(Box::new(SimpleR2R::with_execution_mode(QueryExecutionMode::Volcano)))
+    .set_operation_mode(OperationMode::SingleThread)
+    .build()
+    .expect("the rules should load");
+
+for triple in engine.parse_data(r#"<http://example.org/ic512> <http://example.org/delay> "12" ."#) {
+    engine.add_to_stream("trains", triple, 10);
+}
+for triple in engine.parse_data(r#"<http://example.org/ic512> <http://example.org/platform> "4" ."#) {
+    engine.add_to_stream("stations", triple, 12);
+}
+engine.advance_time(30);
+engine.stop();
+```
+
+- `{ … } <urn:kolibrie:window> :delays` puts the graph's triples in the query's window
+  `:delays`. Window names and prefixed names resolve with the query's prefixes, so the
+  rules above need no `@prefix` of their own.
+- A premise triple outside any window graph, like `?journey ex:connection ?train`,
+  matches static data. A conclusion outside one is a fact other rules can read, but no
+  window query sees it.
+- A derived fact lasts as long as the facts it was derived from: it is dropped when its
+  premises leave their windows, or when the static data it used is removed.
+- `set_cross_window_reasoning_mode` picks `Incremental` (the default), which keeps
+  derived facts between reports, or `Naive`, which derives everything again each time.
+
+Negation and aggregation cannot be kept between reports: a fact derived because
+something is absent stops holding when it arrives. Rules using them, or any other N3
+built-in, are derived again from scratch on every report by the N3 reasoner. The
+scope of `log:notIncludes` or `log:collectAllIn` names the window it reads, and a
+window graph inside the clause works too:
+
+```n3
+@prefix log: <http://www.w3.org/2000/10/swap/log#> .
+@prefix math: <http://www.w3.org/2000/10/swap/math#> .
+
+# a delayed train with no platform in :platforms
+{ { ?train ex:delay ?d } <urn:kolibrie:window> :delays .
+  :platforms log:notIncludes { ?train ex:platform ?p } }
+=> { { ?train ex:noPlatform true } <urn:kolibrie:window> :delays } .
+
+# the total delay of the trains in :delays
+{ ( ?d { ?train ex:delay ?d } ?ds ) log:collectAllIn :delays .
+  ?ds math:sum ?total }
+=> { { ex:network ex:totalDelay ?total } <urn:kolibrie:window> :delays } .
+```
+
+A clause triple outside any window graph reads static data. The `math:` built-ins
+take numeric literals, such as `"12"^^xsd:integer`, not plain ones like `"12"`. Asking
+for `Incremental` reasoning with such rules is a build error.
+
+The same rule can be written in SPARQL and given to `add_sparql_rules`. A `WINDOW`
+block in `WHERE` reads that window, one in `CONSTRUCT` puts the conclusion there, and
+triples outside any block are static data, as in the N3 form. Blocks take triples and
+`FILTER`s:
+
+```sparql
+PREFIX ex: <http://example.org/>
+RULE :AtRisk :- CONSTRUCT { WINDOW :delays { ?journey ex:atRisk ?train . } }
+WHERE {
+    WINDOW :delays { ?train ex:delay ?d . FILTER(?d >= 10) }
+    WINDOW :platforms { ?train ex:platform ?p . }
+    ?journey ex:connection ?train .
+}
+```
+
+Cross-window rules cannot be combined with per-window rules in one engine.
+
 ### Machine Learning Integration
 
 **All machine learning examples can be found [here](https://github.com/StreamIntelligenceLab/Kolibrie/tree/main/kolibrie/examples/sparql_syntax/combination)**.

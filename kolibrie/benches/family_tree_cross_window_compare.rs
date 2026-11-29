@@ -125,6 +125,7 @@ fn build_two_stream_sds(
         PARENT_OF_SDS_STREAM_IRI.to_string(),
         WindowData {
             alpha: WINDOW_ALPHA,
+            slide: 1,
             triples: parent_facts,
         },
     );
@@ -132,6 +133,7 @@ fn build_two_stream_sds(
         FAMILY_SDS_STREAM_IRI.to_string(),
         WindowData {
             alpha: WINDOW_ALPHA,
+            slide: 1,
             triples: other_facts,
         },
     );

@@ -263,6 +263,29 @@ fn a_message_log_becomes_ordered_envelopes_with_payload_graphs() {
 }
 
 #[test]
+fn a_message_log_names_its_stream_and_envelopes_under_a_kolibrie_urn() {
+    let log = "VERSION \"1.2-messages\"\nPREFIX : <http://example.org/t#>\n:a :p 1 .\n";
+    let document = n3::parse_message_log(log, None).expect("parses");
+    let iris: Vec<&str> = document
+        .statements
+        .iter()
+        .flat_map(|s| [&s.subject, &s.object])
+        .filter_map(|node| match node {
+            Node::Iri(iri) if iri.starts_with("urn:") => Some(iri.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        iris.contains(&"urn:kolibrie:rdf-message-stream:1"),
+        "{iris:?}"
+    );
+    assert!(
+        iris.contains(&"urn:kolibrie:rdf-message-stream:1:envelope:1"),
+        "{iris:?}"
+    );
+}
+
+#[test]
 fn quantifiers_bind_iris_to_variables_and_blank_nodes() {
     let statements = parse(&format!(
         "{PREFIX}@forAll :x .\n@forSome :y .\n:x :loves :y ."

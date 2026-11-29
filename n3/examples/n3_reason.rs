@@ -8,22 +8,22 @@
  * you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Reasons over N3 files and prints what the run outputs, as eyeron does:
+//! Reasons over N3 files and prints what the run outputs:
 //! `n3_reason [--max-backward-depth N] [--proof | --canonical] [--no-base] [--timing] <file>…`
 //!
 //! The output is the derived facts, or the query answers when there are `log:query`
 //! statements, as N3; when the run outputs `log:outputString` texts, it is those texts instead.
 //! `.trig` files are read as TriG.
 //!
-//! - `--proof` prints a proof of the output that `eyeron --check-proof` can verify
+//! - `--proof` prints a `pe:` proof of the output that a proof checker can verify
 //! - `--canonical` prints the output one statement per line, sorted, with blank nodes named by
 //!   their place in the graph, so two runs' outputs can be compared line by line
-//! - `--no-base` reads the files without a base IRI, as eyeron's own example runner does
+//! - `--no-base` reads the files without a base IRI
 //! - `--timing` writes `reasoning_ms=…` to stderr: loading and reasoning, not reading the files
 //!
 //! Exit codes: 0 output printed, 1 any other error, 2 bad arguments, 3 the program uses a
-//! feature this crate reports as unsupported, 65 an inference fuse fired (eyeron's code; the
-//! first line of the output then says so).
+//! feature this crate reports as unsupported, 65 an inference fuse fired (the first line of
+//! the output then says so).
 
 use n3::canon::canonical_lines;
 use n3::{parse_input, N3Error, N3Reasoner};

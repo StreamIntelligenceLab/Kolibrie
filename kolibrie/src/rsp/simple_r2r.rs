@@ -45,6 +45,7 @@ pub struct SimpleR2R {
     /// Reasoning rules applied to each window's content
     pub rules: Vec<Rule>,
     derived_triples: Vec<Triple>,
+    holders: HashMap<Triple, usize>,
     document: u64,
     hybrid_config: Option<HybridConfig>,
     live_seed_snapshot: SeedSnapshot,
@@ -73,6 +74,7 @@ impl SimpleR2R {
             execution_mode: QueryExecutionMode::Standard,
             rules: Vec::new(),
             derived_triples: Vec::new(),
+            holders: HashMap::new(),
             document: shared::rdf_term::next_document_scope(),
             hybrid_config: None,
             live_seed_snapshot: SeedSnapshot::default(),
@@ -88,6 +90,7 @@ impl SimpleR2R {
             execution_mode,
             rules: Vec::new(),
             derived_triples: Vec::new(),
+            holders: HashMap::new(),
             document: shared::rdf_term::next_document_scope(),
             hybrid_config: None,
             live_seed_snapshot: SeedSnapshot::default(),
@@ -176,16 +179,29 @@ impl R2ROperator<Triple, Vec<PhysicalOperator>, Vec<(String, String)>> for Simpl
     }
 
     fn add(&mut self, data: Triple) {
-        self.item.add_triple(data);
+        let holders = self.holders.entry(data.clone()).or_insert(0);
+        *holders += 1;
+        if *holders == 1 {
+            self.item.add_triple(data);
+        }
     }
 
     fn remove(&mut self, data: &Triple) {
-        self.item.delete_triple(data);
+        match self.holders.get_mut(data) {
+            Some(holders) if *holders > 1 => *holders -= 1,
+            Some(_) => {
+                self.holders.remove(data);
+                self.item.delete_triple(data);
+            }
+            None => {}
+        }
     }
 
     fn materialize(&mut self) -> Vec<Triple> {
         for t in &self.derived_triples {
-            self.item.delete_triple(t);
+            if !self.holders.contains_key(t) {
+                self.item.delete_triple(t);
+            }
         }
         self.derived_triples.clear();
 
@@ -253,5 +269,40 @@ impl R2ROperator<Triple, Vec<PhysicalOperator>, Vec<(String, String)>> for Simpl
     fn parse_data(&mut self, data: &str) -> Vec<Triple> {
         self.item
             .parse_and_encode_ntriples_in_scope(data, self.document)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_triple_held_by_two_windows_survives_one_removing_it() {
+        let mut r2r = SimpleR2R::new();
+        let triple =
+            r2r.parse_data("<http://ex.org/s> <http://ex.org/p> <http://ex.org/o> .")[0].clone();
+        r2r.add(triple.clone()); // window A
+        r2r.add(triple.clone()); // window B
+        r2r.remove(&triple); // window A moves on
+        assert_eq!(r2r.item.quad_count(), 1, "window B still holds the triple");
+        r2r.remove(&triple); // window B moves on
+        assert_eq!(r2r.item.quad_count(), 0);
+    }
+
+    #[test]
+    fn a_window_triple_survives_clearing_an_earlier_derivation_of_it() {
+        let mut r2r = SimpleR2R::new();
+        r2r.load_rules("{ ?s <http://ex.org/p> ?o } => { ?s <http://ex.org/q> ?o }")
+            .unwrap();
+        let premise =
+            r2r.parse_data("<http://ex.org/s> <http://ex.org/p> <http://ex.org/o> .")[0].clone();
+        let derived =
+            r2r.parse_data("<http://ex.org/s> <http://ex.org/q> <http://ex.org/o> .")[0].clone();
+        r2r.add(premise.clone()); // window A derives `derived`
+        r2r.materialize();
+        r2r.remove(&premise);
+        r2r.add(derived.clone()); // window B holds `derived` as content
+        r2r.materialize();
+        assert_eq!(r2r.item.quad_count(), 1, "window B's triple is still there");
     }
 }

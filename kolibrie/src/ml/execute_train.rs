@@ -518,7 +518,7 @@ mod tests {
     }
     use super::*;
     use shared::query::{LossFn, OptimizerKind};
-    use shared::rule::FilterCondition;
+    use shared::rule::Condition;
     use shared::terms::Term;
 
     fn make_clause(
@@ -666,7 +666,7 @@ mod tests {
                 (sample.clone(), right_pred, right_value),
             ],
             negative_premise: vec![],
-            filters: Vec::<FilterCondition>::new(),
+            filters: Vec::<Condition>::new(),
             conclusion: vec![(sample, ok_pred, yes_value)],
         });
 

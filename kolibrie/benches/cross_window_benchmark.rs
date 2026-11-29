@@ -61,6 +61,7 @@ fn make_sds(n: usize, update_ratio_percent: usize) -> Sds {
         TRAFFIC_IRI.to_string(),
         WindowData {
             alpha: 60,
+            slide: 1,
             triples: traffic_triples,
         },
     );
@@ -92,6 +93,7 @@ fn make_sds(n: usize, update_ratio_percent: usize) -> Sds {
         PARKING_IRI.to_string(),
         WindowData {
             alpha: 120,
+            slide: 1,
             triples: parking_triples,
         },
     );

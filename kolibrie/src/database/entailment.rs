@@ -33,7 +33,17 @@ impl KolibrieDB {
     /// `<=` and `log:query`, whose conclusions a store cannot hold, and [`N3Error::Fuse`] or
     /// [`N3Error::Limit`] when reasoning stops; the store is unchanged then
     pub fn materialize_n3(&mut self, n3_document: &str) -> Result<usize, N3Error> {
-        let document = n3::parse_document(n3_document, None)?;
+        self.materialize_n3_document(&n3::parse_document(n3_document, None)?)
+    }
+
+    /// [`Self::materialize_n3`] for a document already parsed
+    ///
+    /// # Errors
+    /// As [`Self::materialize_n3`], apart from parse errors
+    pub fn materialize_n3_document(
+        &mut self,
+        document: &n3::syntax::Document,
+    ) -> Result<usize, N3Error> {
         // Held throughout, so no other user of the dictionary sees it taken out
         let mut terms = self.dictionary.write();
         let mut store = TermStore::new();
@@ -42,7 +52,7 @@ impl KolibrieDB {
         // The reasoner works in the store's own index, so no triple is copied
         let adopted = reasoner.adopt_facts(std::mem::take(&mut self.dataset_index));
         let stored = reasoner.fact_count();
-        let entailed = adopted.and_then(|()| entail(&mut reasoner, &document));
+        let entailed = adopted.and_then(|()| entail(&mut reasoner, document));
         let new = reasoner.facts_since(stored);
         let triples = entailed.map(|()| Storable::new(&mut reasoner.store).triples(&new));
         let mut index = reasoner.take_facts();
@@ -54,8 +64,8 @@ impl KolibrieDB {
         }
         self.dataset_index = index;
         let triples = triples?;
-        for (prefix, iri) in document.prefixes {
-            self.prefixes.insert(prefix, iri);
+        for (prefix, iri) in &document.prefixes {
+            self.prefixes.insert(prefix.clone(), iri.clone());
         }
         Ok(triples
             .iter()

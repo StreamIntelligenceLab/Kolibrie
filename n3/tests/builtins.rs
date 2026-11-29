@@ -42,7 +42,7 @@ fn integer_arithmetic_is_exact_past_sixty_four_bits() {
 }
 
 #[test]
-fn results_take_the_datatype_eyeron_gives_them() {
+fn arithmetic_results_take_the_datatype_their_operands_imply() {
     assert_eq!(
         derive(
             "{ (7 2) math:quotient ?q . (6 2) math:quotient ?w . (1.5 2.5) math:sum ?d . (1e2 1) math:sum ?e } => { :r :q ?q ; :w ?w ; :d ?d ; :e ?e } ."

@@ -23,7 +23,8 @@ pub use execution::{DatasetView, ExecutionContext, ExecutionEngine};
 pub use operators::{LogicalOperator, PhysicalOperator};
 pub use optimizer::Streamertail;
 pub use types::{
-    Condition, ConditionArithmetic, ConditionExpression, IdResult, SubqueryProjection, SubquerySpec,
+    condition_from_filter, condition_from_filter_with_resolver, Condition, ConditionArithmetic,
+    ConditionExpression, IdResult, SubqueryProjection, SubquerySpec,
 };
 #[allow(deprecated)]
 pub use utils::estimate_operator_selectivity;

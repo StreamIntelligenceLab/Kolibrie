@@ -8,7 +8,7 @@
  * you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Proofs in eyeron's `pe:` vocabulary, checked for the shape eyeron's checker reads
+//! Proofs in the `pe:` proof vocabulary, checked for the shape a `pe:` proof checker reads
 
 use n3::{parse_document, parse_input, N3Reasoner};
 
