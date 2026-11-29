@@ -964,6 +964,31 @@ engine.stop();
 - `set_cross_window_reasoning_mode` picks `Incremental` (the default), which keeps
   derived facts between reports, or `Naive`, which derives everything again each time.
 
+Negation and aggregation cannot be kept between reports: a fact derived because
+something is absent stops holding when it arrives. Rules using them, or any other N3
+built-in, are derived again from scratch on every report by the N3 reasoner. The
+scope of `log:notIncludes` or `log:collectAllIn` names the window it reads, and a
+window graph inside the clause works too:
+
+```n3
+@prefix log: <http://www.w3.org/2000/10/swap/log#> .
+@prefix math: <http://www.w3.org/2000/10/swap/math#> .
+
+# a delayed train with no platform in :platforms
+{ { ?train ex:delay ?d } <urn:kolibrie:window> :delays .
+  :platforms log:notIncludes { ?train ex:platform ?p } }
+=> { { ?train ex:noPlatform true } <urn:kolibrie:window> :delays } .
+
+# the total delay of the trains in :delays
+{ ( ?d { ?train ex:delay ?d } ?ds ) log:collectAllIn :delays .
+  ?ds math:sum ?total }
+=> { { ex:network ex:totalDelay ?total } <urn:kolibrie:window> :delays } .
+```
+
+A clause triple outside any window graph reads static data. The `math:` built-ins
+take numeric literals, such as `"12"^^xsd:integer`, not plain ones like `"12"`. Asking
+for `Incremental` reasoning with such rules is a build error.
+
 The same rule can be written in SPARQL and given to `add_sparql_rules`. A `WINDOW`
 block in `WHERE` reads that window, one in `CONSTRUCT` puts the conclusion there, and
 triples outside any block are static data, as in the N3 form. Blocks take triples and

@@ -134,7 +134,7 @@ pub struct RSPBuilder<'a, I, O> {
     reasoning_rules: Vec<Rule>,
     sparql_rules: Vec<String>,
     cross_window_rules: Option<&'a str>,
-    cross_window_reasoning_mode: CrossWindowReasoningMode,
+    cross_window_reasoning_mode: Option<CrossWindowReasoningMode>,
 }
 
 impl<I, O> Debug for RSPBuilder<'_, I, O> {
@@ -179,7 +179,7 @@ where
             reasoning_rules: Vec::new(),
             sparql_rules: Vec::new(),
             cross_window_rules: None,
-            cross_window_reasoning_mode: CrossWindowReasoningMode::Incremental,
+            cross_window_reasoning_mode: None,
         }
     }
 
@@ -212,12 +212,15 @@ where
         self
     }
 
-    /// Select the cross-window SDS+ materializer used by the RSP engine
+    /// Select the cross-window SDS+ materializer used by the RSP engine; left unset, rules that
+    /// are plain joins are reasoned incrementally, and rules with negation, aggregation or any
+    /// other N3 built-in are derived again from scratch on every report, which
+    /// [`CrossWindowReasoningMode::Incremental`] cannot do, so `build` refuses that combination
     pub fn set_cross_window_reasoning_mode(
         mut self,
         mode: CrossWindowReasoningMode,
     ) -> RSPBuilder<'a, I, O> {
-        self.cross_window_reasoning_mode = mode;
+        self.cross_window_reasoning_mode = Some(mode);
         self
     }
 

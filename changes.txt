@@ -7,12 +7,15 @@ Added
 - SPARQL rules reason across windows: a `WINDOW :w { … }` block in `WHERE` reads window `:w`, one in `CONSTRUCT` puts the conclusion there, and triples outside any block are static data; `CombinedRule` gains `conclusion_window_blocks`
 - Cross-window rules name a triple's window with a quoted graph, `{ ?s :p ?o } <urn:kolibrie:window> :w1`, resolved with the query's prefixes; a triple outside any window graph is static data in a premise, and in a conclusion a fact for other rules to read
 - `IncrementalSdsPlus` keeps a materialised streaming dataset as encoded facts across ticks
+- Cross-window N3 rules can use negation (`log:notIncludes`), aggregation (`log:collectAllIn`) and the other N3 built-ins: the N3 reasoner derives them again from scratch on every report, with the scope naming the window a clause reads, or a window graph inside the clause; asking for `CrossWindowReasoningMode::Incremental` with such rules is a build error
+- `KolibrieDB::materialize_n3_document` materializes an N3 document already parsed
 Changed
 - Cross-window rules no longer read a window joined to a predicate in one IRI, `<:w1http://ex/p>`, or static data as `<urn:kolibrie:static:http://ex/p>`; such rules are an error saying how to write them with `<urn:kolibrie:window>`
 - `WindowBlock::patterns` is replaced by `WindowBlock::pattern`, the block's group graph pattern
 - An N3 RDF Message Log names its stream and envelopes under `urn:kolibrie:rdf-message-stream:1` instead of `urn:eyeron:rdf-message-stream:1`
 - `Rule::filters` holds `shared::condition::Condition`, the type SPARQL FILTERs use, instead of `shared::rule::FilterCondition`, which is removed; `Condition::from_filter` is now `streamertail_optimizer::condition_from_filter`
 - Adding to an RSP window no longer copies the content of every open window, so filling large windows is much faster
+- `RSPBuilder::set_cross_window_reasoning_mode` left unset lets the engine choose: incremental reasoning for rules that are plain joins, reasoning from scratch for the rest
 - `RSPEngine::add_static_ntriples` no longer rebuilds every index and the statistics on each call, so adding static data in small batches is much faster
 - RSP queries that join windows with static data reuse the static solutions until the static data changes, and join with a hash join, so each report is much faster
 - The static patterns of an RSP query are planned from the static data's statistics and planned again as they change, instead of once without any data

@@ -13,7 +13,7 @@
 use super::CROSS_WINDOW_STATIC_IRI;
 use crate::parser::{convert_triple_pattern, parse_combined_query, rule_filter_condition};
 use datalog::cross_window_sds::annotate_predicate;
-use n3::syntax::{Node, Statement, LOG_IMPLIES};
+use n3::syntax::{Document, Node, Statement, LOG, LOG_IMPLIED_BY, LOG_IMPLIES, LOG_QUERY};
 use shared::query::{FilterExpression, GroupGraphPattern, LexicalTriplePattern, WindowBlock};
 use shared::rdf_term::spell_literal;
 use shared::rule::{check_rule_safety, Rule};
@@ -63,6 +63,11 @@ impl RuleWindows {
             .map(|window| window.window_iri.to_string())
             .collect();
         Self::new(names, parsed.prefixes)
+    }
+
+    /// Whether `iri` is what one of the query's window names resolves to
+    fn is_window(&self, iri: &str) -> bool {
+        self.by_iri.contains_key(iri)
     }
 
     /// The query's name for the window `iri` resolves to
@@ -142,8 +147,8 @@ fn rule_graphs(statement: &Statement) -> Option<(&[Statement], &[Statement])> {
     }
 }
 
-/// Whether N3 `text` holds a rule with a quoted graph naming a window; an error when it uses the
-/// removed run-together predicates
+/// Whether N3 `text` holds a rule reading a window, through a quoted graph naming one or a
+/// scoped built-in whose scope is one; an error when it uses the removed run-together predicates
 pub(crate) fn n3_reads_windows(text: &str, windows: &RuleWindows) -> Result<bool, String> {
     if text.trim().is_empty() {
         return Ok(false);
@@ -153,26 +158,281 @@ pub(crate) fn n3_reads_windows(text: &str, windows: &RuleWindows) -> Result<bool
     };
     let mut reads_windows = false;
     for (body, head) in statements.iter().filter_map(rule_graphs) {
-        for statement in body.iter().chain(head) {
-            if let Node::Iri(predicate) = &statement.predicate {
-                windows.reject_run_together(predicate)?;
+        reads_windows |= graph_reads_windows(body, windows)?;
+        reads_windows |= graph_reads_windows(head, windows)?;
+    }
+    Ok(reads_windows)
+}
+
+fn graph_reads_windows(statements: &[Statement], windows: &RuleWindows) -> Result<bool, String> {
+    let mut reads_windows = false;
+    for statement in statements {
+        if let Node::Iri(predicate) = &statement.predicate {
+            windows.reject_run_together(predicate)?;
+            if let Some(op) = ScopedClause::of(predicate) {
+                reads_windows |=
+                    matches!(op.scope(statement), Node::Iri(iri) if windows.is_window(iri));
             }
-            reads_windows |= is_window_statement(statement);
+        }
+        reads_windows |= is_window_statement(statement);
+        for node in [&statement.subject, &statement.object] {
+            reads_windows |= node_reads_windows(node, windows)?;
         }
     }
     Ok(reads_windows)
 }
 
+fn node_reads_windows(node: &Node, windows: &RuleWindows) -> Result<bool, String> {
+    match node {
+        Node::Formula(statements) => graph_reads_windows(statements, windows),
+        Node::List(items) => {
+            let mut reads_windows = false;
+            for item in items {
+                reads_windows |= node_reads_windows(item, windows)?;
+            }
+            Ok(reads_windows)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Cross-window N3 rules, lowered for the reasoning that can evaluate them
+pub(crate) enum LoweredN3 {
+    /// Plain Datalog, which expiration-time reasoning can maintain across reports
+    Datalog(Vec<Rule>),
+    /// Rules with N3 built-ins, such as negation or aggregation, which the N3 reasoner derives
+    /// again from scratch on every report
+    FromScratch {
+        /// The rules over window-annotated predicates
+        document: Document,
+        /// The first construct that needs reasoning from scratch, for error messages
+        reason: String,
+    },
+}
+
+/// Lowers N3 cross-window rules to Datalog when they are plain joins, and otherwise to an N3
+/// document over window-annotated predicates
+pub(crate) fn lower_n3(
+    text: &str,
+    windows: &RuleWindows,
+    dict: &SharedTerms,
+) -> Result<LoweredN3, String> {
+    let statements = parse_n3(text, windows)?;
+    let Some(reason) = statements
+        .iter()
+        .filter_map(rule_graphs)
+        .find_map(|(body, head)| from_scratch_reason(body).or_else(|| from_scratch_reason(head)))
+    else {
+        return lower_n3_statements(&statements, windows, dict).map(LoweredN3::Datalog);
+    };
+    let mut rules = Vec::new();
+    for statement in &statements {
+        let (body, head) = rule_graphs(statement).ok_or_else(|| {
+            "cross-window N3 rules hold only { … } => { … } rules, not facts".to_string()
+        })?;
+        rules.push(Statement {
+            subject: Node::Formula(rewrite_graph(body, CROSS_WINDOW_STATIC_IRI, windows)?),
+            predicate: Node::Iri(LOG_IMPLIES.to_string()),
+            object: Node::Formula(rewrite_graph(head, CROSS_WINDOW_STATIC_IRI, windows)?),
+        });
+    }
+    Ok(LoweredN3::FromScratch {
+        document: Document {
+            statements: rules,
+            prefixes: Vec::new(),
+        },
+        reason,
+    })
+}
+
+/// What in a rule graph Datalog cannot express, so its rule is derived from scratch
+fn from_scratch_reason(statements: &[Statement]) -> Option<String> {
+    for statement in statements {
+        if is_window_statement(statement) {
+            if let Node::Formula(inner) = &statement.subject {
+                if let Some(reason) = from_scratch_reason(inner) {
+                    return Some(reason);
+                }
+            }
+            continue;
+        }
+        if let Node::Iri(predicate) = &statement.predicate {
+            if predicate.starts_with(N3_BUILTIN_NAMESPACE) {
+                return Some(match predicate.strip_prefix(LOG) {
+                    Some("notIncludes") => "negation, log:notIncludes".to_string(),
+                    Some("collectAllIn") => "aggregation, log:collectAllIn".to_string(),
+                    _ => format!("the N3 built-in <{predicate}>"),
+                });
+            }
+        }
+        for node in [&statement.subject, &statement.object] {
+            let kind = match node {
+                Node::Blank(_) => "a blank node",
+                Node::List(_) => "a list",
+                Node::Formula(_) => "a quoted formula",
+                _ => continue,
+            };
+            return Some(kind.to_string());
+        }
+    }
+    None
+}
+
+/// A `log:` built-in that matches a clause against a scope, and where its arguments are
+#[derive(Clone, Copy)]
+enum ScopedClause {
+    /// `scope log:includes clause` and `scope log:notIncludes clause`
+    Includes,
+    /// `( template clause result ) log:collectAllIn scope`
+    CollectAllIn,
+    /// `( condition goal ) log:forAllIn scope`
+    ForAllIn,
+}
+
+impl ScopedClause {
+    fn of(predicate: &str) -> Option<Self> {
+        match predicate.strip_prefix(LOG)? {
+            "includes" | "notIncludes" => Some(ScopedClause::Includes),
+            "collectAllIn" => Some(ScopedClause::CollectAllIn),
+            "forAllIn" => Some(ScopedClause::ForAllIn),
+            _ => None,
+        }
+    }
+
+    fn scope(self, statement: &Statement) -> &Node {
+        match self {
+            ScopedClause::Includes => &statement.subject,
+            ScopedClause::CollectAllIn | ScopedClause::ForAllIn => &statement.object,
+        }
+    }
+}
+
+/// A rule graph with each triple's predicate annotated with the component it reads: its window
+/// for a triple in a window graph, and `component` for any other
+fn rewrite_graph(
+    statements: &[Statement],
+    component: &str,
+    windows: &RuleWindows,
+) -> Result<Vec<Statement>, String> {
+    let mut rewritten = Vec::new();
+    for statement in statements {
+        if !is_window_statement(statement) {
+            rewritten.push(rewrite_statement(statement, component, windows)?);
+            continue;
+        }
+        let (Node::Formula(inner), Node::Iri(window)) = (&statement.subject, &statement.object)
+        else {
+            return Err(format!(
+                "<{WINDOW_PREDICATE}> takes a quoted graph and a window name, as in \
+                 {{ ?s <predicate> ?o }} <{WINDOW_PREDICATE}> :window"
+            ));
+        };
+        let window = windows.window(window)?;
+        for triple in inner {
+            if is_window_statement(triple) {
+                return Err(format!(
+                    "a window's graph cannot hold another <{WINDOW_PREDICATE}> graph"
+                ));
+            }
+            rewritten.push(rewrite_statement(triple, window, windows)?);
+        }
+    }
+    Ok(rewritten)
+}
+
+/// A triple read in `component`; a scoped built-in reads its clause in the window its scope
+/// names, and a built-in that reads no graph is left as written
+fn rewrite_statement(
+    statement: &Statement,
+    component: &str,
+    windows: &RuleWindows,
+) -> Result<Statement, String> {
+    let Node::Iri(predicate) = &statement.predicate else {
+        return Err(format!(
+            "a cross-window rule's predicate must be an IRI, not {:?}",
+            statement.predicate
+        ));
+    };
+    windows.reject_run_together(predicate)?;
+    if !predicate.starts_with(N3_BUILTIN_NAMESPACE) {
+        return Ok(Statement {
+            subject: statement.subject.clone(),
+            predicate: Node::Iri(annotate_predicate(component, predicate)),
+            object: statement.object.clone(),
+        });
+    }
+    if [LOG_IMPLIES, LOG_IMPLIED_BY, LOG_QUERY].contains(&predicate.as_str()) {
+        return Err(format!(
+            "<{predicate}> inside a cross-window rule: cross-window rules are forward rules, \
+             {{ … }} => {{ … }}, at the top of the document"
+        ));
+    }
+    let Some(op) = ScopedClause::of(predicate) else {
+        return Ok(statement.clone());
+    };
+    // A quoted formula as the scope is the graph matched, so its clause stays as written
+    let clause_component = match op.scope(statement) {
+        Node::Formula(_) => return Ok(statement.clone()),
+        Node::Iri(iri) => {
+            if !windows.is_window(iri) {
+                return Err(format!(
+                    "<{iri}> as the scope of <{predicate}> names no window of the query; the \
+                     scope is a window, a variable for the rule's own facts, or a quoted formula"
+                ));
+            }
+            windows.window(iri)?
+        }
+        _ => component,
+    };
+    let clause = |node: &Node| -> Result<Node, String> {
+        match node {
+            Node::Formula(clause) => Ok(Node::Formula(rewrite_graph(
+                clause,
+                clause_component,
+                windows,
+            )?)),
+            other => Ok(other.clone()),
+        }
+    };
+    let mut rewritten = statement.clone();
+    match op {
+        ScopedClause::Includes => rewritten.object = clause(&statement.object)?,
+        ScopedClause::CollectAllIn | ScopedClause::ForAllIn => {
+            if let Node::List(items) = &statement.subject {
+                let clauses = match op {
+                    ScopedClause::CollectAllIn => 1..2,
+                    _ => 0..items.len(),
+                };
+                let mut items = items.clone();
+                for item in &mut items[clauses] {
+                    *item = clause(item)?;
+                }
+                rewritten.subject = Node::List(items);
+            }
+        }
+    }
+    Ok(rewritten)
+}
+
 /// Lowers N3 cross-window rules: triples in a graph `{ … } <urn:kolibrie:window> :w` are in
 /// window `:w`, and any other triple is static data, or a fact derived for other rules only
+#[cfg(test)]
 pub(crate) fn lower_n3_rules(
     text: &str,
     windows: &RuleWindows,
     dict: &SharedTerms,
 ) -> Result<Vec<Rule>, String> {
+    lower_n3_statements(&parse_n3(text, windows)?, windows, dict)
+}
+
+fn lower_n3_statements(
+    statements: &[Statement],
+    windows: &RuleWindows,
+    dict: &SharedTerms,
+) -> Result<Vec<Rule>, String> {
     let mut rules = Vec::new();
-    for statement in parse_n3(text, windows)? {
-        let (body, head) = rule_graphs(&statement).ok_or_else(|| {
+    for statement in statements {
+        let (body, head) = rule_graphs(statement).ok_or_else(|| {
             "cross-window N3 rules hold only { … } => { … } rules, not facts".to_string()
         })?;
         let rule = Rule {
@@ -574,5 +834,113 @@ mod tests {
     fn rules_without_window_graphs_are_per_window_rules() {
         let rules = "{ ?s <http://ex/p> ?o } => { ?s <http://ex/q> ?o }";
         assert!(!n3_reads_windows(rules, &windows()).unwrap());
+    }
+
+    const LOG_PREFIX: &str = "@prefix log: <http://www.w3.org/2000/10/swap/log#> .\n";
+
+    /// The predicates of a rewritten rule graph, with the clause of a scoped built-in inline
+    fn predicates(statements: &[Statement]) -> Vec<String> {
+        let mut found = Vec::new();
+        for statement in statements {
+            if let Node::Iri(predicate) = &statement.predicate {
+                found.push(predicate.clone());
+            }
+            for node in [&statement.subject, &statement.object] {
+                match node {
+                    Node::Formula(inner) => found.extend(predicates(inner)),
+                    Node::List(items) => {
+                        for item in items {
+                            if let Node::Formula(inner) = item {
+                                found.extend(predicates(inner));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    fn rewritten(rules: &str) -> (Vec<String>, Vec<String>, String) {
+        let lowered = lower_n3(
+            &format!("{LOG_PREFIX}{rules}"),
+            &windows(),
+            &SharedTerms::new(),
+        )
+        .unwrap();
+        let LoweredN3::FromScratch { document, reason } = lowered else {
+            panic!("{rules} lowers to Datalog")
+        };
+        let (body, head) = rule_graphs(&document.statements[0]).unwrap();
+        (predicates(body), predicates(head), reason)
+    }
+
+    #[test]
+    fn a_negation_reads_the_window_its_scope_names() {
+        let (body, head, reason) = rewritten(
+            "{ { ?t <http://ex/used> ?j } <urn:kolibrie:window> :w1 .
+               :w2 log:notIncludes { ?t <http://ex/read> ?r } .
+               ?t <http://ex/line> ?l }
+             => { { ?t <http://ex/stale> true } <urn:kolibrie:window> :w1 . ?t <http://ex/seen> true }",
+        );
+        assert_eq!(
+            body,
+            [
+                ":w1http://ex/used",
+                "http://www.w3.org/2000/10/swap/log#notIncludes",
+                ":w2http://ex/read",
+                "urn:kolibrie:static:http://ex/line"
+            ]
+        );
+        assert_eq!(
+            head,
+            [":w1http://ex/stale", "urn:kolibrie:static:http://ex/seen"]
+        );
+        assert!(reason.contains("negation"), "{reason}");
+    }
+
+    #[test]
+    fn a_window_graph_in_a_clause_reads_that_window_and_other_clause_triples_are_static() {
+        let (body, _, _) = rewritten(
+            "{ { ?t <http://ex/used> ?j } <urn:kolibrie:window> :w1 .
+               ?scope log:notIncludes { { ?t <http://ex/read> ?r } <urn:kolibrie:window> :w2 .
+                                        ?t <http://ex/exempt> true } }
+             => { { ?t <http://ex/stale> true } <urn:kolibrie:window> :w1 }",
+        );
+        assert_eq!(
+            body,
+            [
+                ":w1http://ex/used",
+                "http://www.w3.org/2000/10/swap/log#notIncludes",
+                ":w2http://ex/read",
+                "urn:kolibrie:static:http://ex/exempt"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_aggregation_reads_the_window_its_scope_names() {
+        let (body, _, reason) = rewritten(
+            "{ ( ?d { ?x <http://ex/delay> ?d } ?ds ) log:collectAllIn :w2 }
+             => { { <http://ex/all> <http://ex/delays> ?ds } <urn:kolibrie:window> :w1 }",
+        );
+        assert_eq!(
+            body,
+            [
+                "http://www.w3.org/2000/10/swap/log#collectAllIn",
+                ":w2http://ex/delay"
+            ]
+        );
+        assert!(reason.contains("aggregation"), "{reason}");
+    }
+
+    #[test]
+    fn a_window_read_only_as_a_scope_makes_the_rules_cross_window() {
+        let rules = format!(
+            "{LOG_PREFIX}{{ ?t <http://ex/used> ?j . :w2 log:notIncludes {{ ?t <http://ex/read> ?r }} }}
+             => {{ ?t <http://ex/stale> true }}"
+        );
+        assert!(n3_reads_windows(&rules, &windows()).unwrap());
     }
 }
