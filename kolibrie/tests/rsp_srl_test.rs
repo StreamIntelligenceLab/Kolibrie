@@ -20,6 +20,7 @@ use shared::triple::Triple;
 use std::sync::{Arc, Mutex};
 
 type Row = Vec<(String, String)>;
+type Built = Result<(RSPEngine<Triple, Row>, Arc<Mutex<Vec<Row>>>), String>;
 
 /// Trains used by a journey in `:used`, and readings of trains in the longer `:reads`
 const STALE_QUERY: &str = r#"REGISTER RSTREAM <http://out/stream> AS
@@ -40,7 +41,7 @@ fn build_with(
     query: &str,
     srl: &str,
     configure: impl FnOnce(RSPBuilder<'_, Triple, Row>) -> RSPBuilder<'_, Triple, Row>,
-) -> Result<(RSPEngine<Triple, Row>, Arc<Mutex<Vec<Row>>>), String> {
+) -> Built {
     let results = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&results);
     let builder = RSPBuilder::new()
@@ -56,11 +57,7 @@ fn build_with(
     Ok((configure(builder).build()?, results))
 }
 
-fn build(
-    query: &str,
-    srl: &str,
-    mode: Option<CrossWindowReasoningMode>,
-) -> Result<(RSPEngine<Triple, Row>, Arc<Mutex<Vec<Row>>>), String> {
+fn build(query: &str, srl: &str, mode: Option<CrossWindowReasoningMode>) -> Built {
     build_with(query, srl, |builder| match mode {
         Some(mode) => builder.set_cross_window_reasoning_mode(mode),
         None => builder,
