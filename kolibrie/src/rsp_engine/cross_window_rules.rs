@@ -13,8 +13,9 @@
 use super::CROSS_WINDOW_STATIC_IRI;
 use crate::parser::{convert_triple_pattern, parse_combined_query, rule_filter_condition};
 use datalog::cross_window_sds::annotate_predicate;
+use n3::srl::analyze::{chain_strata, stratify};
 use n3::srl::windows::place_in_windows;
-use n3::srl::RuleSet;
+use n3::srl::{RuleSet, Stratification};
 use n3::syntax::srl::Element;
 use n3::syntax::{Document, Node, Statement, LOG, LOG_IMPLIED_BY, LOG_IMPLIES, LOG_QUERY};
 use n3::N3Error;
@@ -986,6 +987,7 @@ pub(crate) enum LoweredSrl {
 /// `:w`, and any other triple is static data, or a fact derived for other rules only
 pub(crate) fn lower_srl(
     set: &RuleSet,
+    stratification: Stratification,
     windows: &RuleWindows,
     dict: &SharedTerms,
 ) -> Result<LoweredSrl, String> {
@@ -1001,6 +1003,12 @@ pub(crate) fn lower_srl(
             };
             Ok(annotate_predicate(component, predicate))
         })
+        .map_err(|error| format!("SPARQL 1.2 RL rules: {error}"))?;
+        // Refused here rather than on every report; windows tell triples apart as predicates do
+        match stratification {
+            Stratification::Spec => stratify(&rules).map(|_| ()),
+            Stratification::Chains => chain_strata(&rules).map(|_| ()),
+        }
         .map_err(|error| format!("SPARQL 1.2 RL rules: {error}"))?;
         return Ok(LoweredSrl::FromScratch { rules, reason });
     }

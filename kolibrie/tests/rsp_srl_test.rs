@@ -259,6 +259,22 @@ fn incremental_mode_refuses_what_it_cannot_maintain() {
     }
 }
 
+/// A rule set that does not stratify is refused when the engine is built, not on every report
+#[test]
+fn a_cross_window_rule_set_that_does_not_stratify_is_refused() {
+    let rules = r#"
+RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE {
+  WINDOW :used { ?t <http://test/used> ?j NOT { ?t <http://test/stale> ?x } } }"#;
+    let error = build(STALE_QUERY, rules, None).expect_err("the negation reads its own conclusion");
+    assert!(error.contains("not stratifiable"), "{error}");
+    // The same predicate in another window is another relation, so the rule set stratifies
+    let other_window = rules.replace(
+        "NOT { ?t <http://test/stale> ?x }",
+        "NOT { WINDOW :reads { ?t <http://test/stale> ?x } }",
+    );
+    build(STALE_QUERY, &other_window, None).expect("the negation reads another window");
+}
+
 /// A window name the query does not have is an error, not a silent read of the static data
 #[test]
 fn a_window_the_query_lacks_is_an_error() {

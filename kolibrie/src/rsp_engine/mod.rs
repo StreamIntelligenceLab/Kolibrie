@@ -546,7 +546,8 @@ where
             let others = cross_window_rules.is_some() || !cross_window_sparql_rules.is_empty();
             match cross_window_srl
                 .map(|(set, stratification)| {
-                    lower_srl(&set, &windows, dict).map(|lowered| (lowered, stratification))
+                    lower_srl(&set, stratification, &windows, dict)
+                        .map(|lowered| (lowered, stratification))
                 })
                 .transpose()?
             {
