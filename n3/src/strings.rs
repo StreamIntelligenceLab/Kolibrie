@@ -143,7 +143,7 @@ impl TextOp {
 }
 
 /// Runs `apply` with the compiled pattern, or returns `None` when it does not compile
-fn with_regex<T>(pattern: &str, apply: impl FnOnce(&Regex) -> T) -> Option<T> {
+pub(crate) fn with_regex<T>(pattern: &str, apply: impl FnOnce(&Regex) -> T) -> Option<T> {
     let compiled = REGEX_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(found) = cache.get(pattern) {
@@ -161,7 +161,7 @@ fn with_regex<T>(pattern: &str, apply: impl FnOnce(&Regex) -> T) -> Option<T> {
 
 /// Rewrites an XPath-style replacement for the regex crate: `\$` is a literal dollar sign and
 /// `\\` a literal backslash
-fn rust_replacement(replacement: &str) -> String {
+pub(crate) fn rust_replacement(replacement: &str) -> String {
     let mut out = String::with_capacity(replacement.len());
     let mut chars = replacement.chars().peekable();
     while let Some(c) = chars.next() {
@@ -234,7 +234,7 @@ pub(crate) fn sha1_hex(data: &[u8]) -> String {
 
 /// A UUID-shaped string from the first 16 bytes of the text's SHA-1, with version 5 and the
 /// RFC 4122 variant set; no namespace is mixed in
-fn uuid_of(text: &str) -> String {
+pub(crate) fn uuid_of(text: &str) -> String {
     let hex = sha1_hex(text.as_bytes());
     let mut bytes = [0u8; 16];
     for (i, byte) in bytes.iter_mut().enumerate() {

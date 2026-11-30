@@ -141,7 +141,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 /// An instant as `xsd:dateTime` text in UTC, with milliseconds
-fn format_utc(seconds: i64, millis: u32) -> String {
+pub(crate) fn format_utc(seconds: i64, millis: u32) -> String {
     let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
     let of_day = seconds.rem_euclid(86_400);
     format!(

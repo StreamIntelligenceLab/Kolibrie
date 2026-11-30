@@ -11,9 +11,11 @@
 //! Recursive-descent parser from N3 text to a [`Document`]
 
 use crate::error::N3Error;
-use crate::lexer::{tokenize, Token, TokenKind};
+use crate::lexer::{tokenize_with, Mode, Token, TokenKind};
 use crate::syntax::*;
 use std::collections::{HashMap, HashSet};
+
+pub mod srl;
 
 /// Parses an N3 document, resolving relative IRIs against `base`
 ///
@@ -44,6 +46,9 @@ struct Reading {
     trig: bool,
     /// `<< s p o >>` as the quoted triple, as RDF-star reads it, instead of an RDF 1.2 reifier
     quoted_triples: bool,
+    /// SPARQL's triple syntax, as SPARQL 1.2 RL writes it: no predefined prefixes or formulas,
+    /// lists as `rdf:first`/`rdf:rest` triples, `~` reifiers and property paths
+    sparql: bool,
 }
 
 /// Parses TriG: N3 statements plus named graphs `g { … }` and `GRAPH g { … }`, each read as
@@ -210,7 +215,12 @@ fn parse_with(
     reading: Reading,
     label_prefix: &str,
 ) -> Result<Document, N3Error> {
-    let mut tokens = tokenize(text)?;
+    let mode = if reading.sparql {
+        Mode::Sparql
+    } else {
+        Mode::N3
+    };
+    let mut tokens = tokenize_with(text, mode)?;
     if !label_prefix.is_empty() {
         for token in &mut tokens {
             if let TokenKind::Blank(label) = &mut token.kind {
@@ -218,33 +228,7 @@ fn parse_with(
             }
         }
     }
-    let source_labels = tokens
-        .iter()
-        .filter_map(|token| match &token.kind {
-            TokenKind::Blank(label) | TokenKind::Var(label) => Some(label.clone()),
-            _ => None,
-        })
-        .collect();
-    let mut parser = Parser {
-        trig: reading.trig,
-        quoted_triples: reading.quoted_triples,
-        tokens,
-        pos: 0,
-        prefixes: WELL_KNOWN_PREFIXES
-            .iter()
-            .map(|(prefix, iri)| (prefix.to_string(), iri.to_string()))
-            .collect(),
-        document: Document::default(),
-        base: base.map(str::to_string),
-        scope: shared::rdf_term::next_document_scope(),
-        fresh: 0,
-        formulas: 0,
-        blank_scopes: vec![HashMap::new()],
-        quantifiers: vec![HashMap::new()],
-        quantified: 0,
-        local_names: false,
-        source_labels,
-    };
+    let mut parser = Parser::new(tokens, base, reading);
     parser.parse()?;
     Ok(parser.document)
 }
@@ -266,6 +250,13 @@ const WELL_KNOWN_PREFIXES: [(&str, &str); 10] = [
 struct Parser {
     trig: bool,
     quoted_triples: bool,
+    sparql: bool,
+    /// Whether a SPARQL verb may be a property path, as only in a rule body
+    paths: bool,
+    /// Whether the SPARQL reading also takes Turtle's `@prefix` and `@base`
+    at_directives: bool,
+    /// The blank node labels read since the SPARQL rule parser last took them
+    labels: Vec<String>,
     tokens: Vec<Token>,
     pos: usize,
     prefixes: HashMap<String, String>,
@@ -293,6 +284,45 @@ fn is_word_ignore_case(kind: &TokenKind, word: &str) -> bool {
 }
 
 impl Parser {
+    fn new(tokens: Vec<Token>, base: Option<&str>, reading: Reading) -> Self {
+        let source_labels = tokens
+            .iter()
+            .filter_map(|token| match &token.kind {
+                TokenKind::Blank(label) | TokenKind::Var(label) => Some(label.clone()),
+                _ => None,
+            })
+            .collect();
+        let prefixes = if reading.sparql {
+            HashMap::new()
+        } else {
+            WELL_KNOWN_PREFIXES
+                .iter()
+                .map(|(prefix, iri)| (prefix.to_string(), iri.to_string()))
+                .collect()
+        };
+        Parser {
+            trig: reading.trig,
+            quoted_triples: reading.quoted_triples,
+            sparql: reading.sparql,
+            paths: false,
+            at_directives: false,
+            labels: Vec::new(),
+            tokens,
+            pos: 0,
+            prefixes,
+            document: Document::default(),
+            base: base.map(str::to_string),
+            scope: shared::rdf_term::next_document_scope(),
+            fresh: 0,
+            formulas: 0,
+            blank_scopes: vec![HashMap::new()],
+            quantifiers: vec![HashMap::new()],
+            quantified: 0,
+            local_names: false,
+            source_labels,
+        }
+    }
+
     fn peek(&self) -> &TokenKind {
         &self.tokens[self.pos].kind
     }
@@ -390,6 +420,12 @@ impl Parser {
     /// Handles a prefix, base or quantifier directive; false if the next token starts none
     fn parse_directive(&mut self) -> Result<bool, N3Error> {
         let kind = self.peek().clone();
+        if self.sparql
+            && matches!(&kind, TokenKind::AtKeyword(word)
+                if !self.at_directives || !matches!(word.as_str(), "prefix" | "base" | "version"))
+        {
+            return Ok(false);
+        }
         match &kind {
             TokenKind::AtKeyword(word) if word == "prefix" => {
                 self.advance();
@@ -529,6 +565,9 @@ impl Parser {
     }
 
     fn parse_triples(&mut self, out: &mut Vec<Statement>) -> Result<(), N3Error> {
+        if self.sparql {
+            return self.parse_sparql_triples(out);
+        }
         let bracketed = *self.peek() == TokenKind::LBracket;
         let bare_true = is_word(self.peek(), "true");
         let subject = self.parse_path(out)?;
@@ -543,6 +582,9 @@ impl Parser {
         subject: &Node,
         out: &mut Vec<Statement>,
     ) -> Result<(), N3Error> {
+        if self.sparql {
+            return self.parse_sparql_predicate_object_list(subject, out);
+        }
         loop {
             let (verb, inverse) = self.parse_verb(out)?;
             loop {
@@ -623,6 +665,9 @@ impl Parser {
 
     fn parse_path(&mut self, out: &mut Vec<Statement>) -> Result<Node, N3Error> {
         let mut current = self.parse_term(out)?;
+        if self.sparql {
+            return Ok(current);
+        }
         loop {
             let forward = match self.peek() {
                 TokenKind::Bang => true,
@@ -677,6 +722,9 @@ impl Parser {
     }
 
     fn scoped_blank(&mut self, label: &str) -> Node {
+        if self.sparql {
+            self.labels.push(label.to_string());
+        }
         let depth = self.blank_scopes.len();
         if let Some(existing) = self.blank_scopes[depth - 1].get(label) {
             return Node::Blank(existing.clone());
@@ -693,6 +741,9 @@ impl Parser {
     }
 
     fn parse_term(&mut self, out: &mut Vec<Statement>) -> Result<Node, N3Error> {
+        if self.sparql {
+            return self.parse_sparql_term(out);
+        }
         let offset = self.offset();
         match self.advance() {
             TokenKind::Iri(iri) => {
@@ -829,6 +880,12 @@ impl Parser {
             };
             return Ok(format!("{namespace}{local}"));
         }
+        if self.sparql {
+            return Err(N3Error::at(
+                format!("'{name}' is neither a keyword nor a prefixed name"),
+                offset,
+            ));
+        }
         match self.prefixes.get("") {
             Some(namespace) => Ok(format!("{namespace}{name}")),
             None => Err(N3Error::at(
@@ -841,6 +898,12 @@ impl Parser {
     fn finish_literal(&mut self, lexical: String) -> Result<Node, N3Error> {
         match self.peek().clone() {
             TokenKind::Lang(tag) => {
+                if self.sparql && !srl::is_lang_dir(&tag) {
+                    return Err(N3Error::at(
+                        format!("malformed language tag '@{tag}'"),
+                        self.offset(),
+                    ));
+                }
                 self.advance();
                 Ok(Node::Literal {
                     lexical,

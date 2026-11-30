@@ -28,7 +28,7 @@ pub(crate) struct Numeric {
 }
 
 /// Reads a number lexical form, including the special float values
-fn parse_lexical(lexical: &str) -> Option<f64> {
+pub(crate) fn parse_lexical(lexical: &str) -> Option<f64> {
     match lexical {
         "INF" | "+INF" => Some(f64::INFINITY),
         "-INF" => Some(f64::NEG_INFINITY),

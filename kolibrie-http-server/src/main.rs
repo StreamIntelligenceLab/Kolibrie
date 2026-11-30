@@ -81,6 +81,12 @@ struct QueryRequest {
     rdf: Option<String>,
     #[serde(default)]
     n3logic: Option<String>,
+    /// A SPARQL 1.2 RL rule set, materialised into the data before the queries run
+    #[serde(default)]
+    srl: Option<String>,
+    /// `chains` for chain stratification; the specification's algorithm otherwise
+    #[serde(default)]
+    srl_strategy: Option<String>,
     #[serde(default)]
     rule: Option<String>,
     #[serde(default)]
@@ -206,6 +212,25 @@ struct DmtlStaticRequest {
     queries: Option<String>,
     #[serde(default)]
     syntax: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SrlReasonRequest {
+    rules: String,
+    #[serde(default)]
+    data: String,
+    #[serde(default)]
+    strategy: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SrlReasonResponse {
+    /// The inference graph as N-Triples 1.2
+    triples: String,
+    count: usize,
+    /// Rule numbers, from 1, per stratum; for chain stratification, per rank
+    strata: Vec<Vec<usize>>,
+    execution_time_ms: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -765,6 +790,13 @@ fn handle_request(
         };
     }
 
+    if method == "POST" && path == "/srl/reason" {
+        return match request_body(&request.body) {
+            Some(body) => handle_srl_reason(body),
+            None => json_error_response("Request body is not valid UTF-8"),
+        };
+    }
+
     if method == "OPTIONS" {
         return cors_response();
     }
@@ -1170,6 +1202,21 @@ fn execute_sparql_with_policy(
         }
     }
 
+    if let Some(text) = request.srl.as_deref().filter(|t| !t.trim().is_empty()) {
+        let stratification = srl_stratification(request.srl_strategy.as_deref());
+        let materialised = n3::srl::parse_ruleset(text, None)
+            .and_then(|set| database.materialize_srl_rules(&set, stratification));
+        match materialised {
+            Ok(added) => {
+                println!("SPARQL 1.2 RL inferred {added} triple(s)");
+                database.invalidate_stats_cache();
+                database.get_or_build_stats();
+                database.build_all_indexes();
+            }
+            Err(error) => return json_error_response(&format!("SPARQL 1.2 RL: {error}")),
+        }
+    }
+
     for (idx, rule_def) in rules.iter().enumerate() {
         let rule_def = strip_hash_comments(rule_def);
         if !rule_def.trim().is_empty() {
@@ -1381,6 +1428,51 @@ fn execute_rsp_query(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::strip_hash_comments;
+
+    #[test]
+    fn srl_reason_returns_the_inference_graph_and_strata() {
+        let body = serde_json::json!({
+            "rules": "PREFIX : <http://example/>\n\
+                      RULE { ?x :q 1 } WHERE { ?x :p ?y NOT { ?x :r ?y } }\n\
+                      RULE { ?x :r ?y } WHERE { ?x :s ?y }",
+            "data": "PREFIX : <http://example/>\n:a :p 1 ; :s 2 . :b :p 3 ; :s 3 ."
+        })
+        .to_string();
+        let response = super::handle_srl_reason(&body);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let json: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+        assert_eq!(json["strata"], serde_json::json!([[2], [1]]));
+        assert_eq!(json["count"], 3);
+        assert!(json["triples"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<http://example/a> <http://example/q>"));
+    }
+
+    #[test]
+    fn srl_reason_reports_an_unstratifiable_rule_set() {
+        let body = serde_json::json!({
+            "rules": "PREFIX : <http://example/> RULE { ?s :p 1 } WHERE { ?s :d 0 NOT { ?s :p 1 } }"
+        })
+        .to_string();
+        let response = super::handle_srl_reason(&body);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("not stratifiable"), "{response}");
+    }
+
+    #[test]
+    fn a_query_sees_a_materialised_srl_rule_set() {
+        let body = serde_json::json!({
+            "sparql": "PREFIX : <http://example/> SELECT ?x WHERE { ?x :q :yes }",
+            "rdf": "@prefix : <http://example/> .\n:a :p :z .",
+            "format": "turtle",
+            "srl": "PREFIX : <http://example/> RULE { ?x :q :yes } WHERE { ?x :p :z }"
+        })
+        .to_string();
+        let response = super::execute_sparql_with_context(&body);
+        assert!(response.contains("http://example/a"), "{response}");
+    }
 
     #[test]
     fn rsp_policy_rejection_precedes_session_creation() {
@@ -2001,6 +2093,62 @@ fn tokenize_ntriples_line(line: &str) -> Option<[String; 3]> {
         Some([tokens[0].clone(), tokens[1].clone(), tokens[2].clone()])
     } else {
         None
+    }
+}
+
+fn srl_stratification(strategy: Option<&str>) -> n3::srl::Stratification {
+    match strategy {
+        Some("chains") => n3::srl::Stratification::Chains,
+        _ => n3::srl::Stratification::Spec,
+    }
+}
+
+/// Evaluates a SPARQL 1.2 RL rule set over Turtle data and returns its inference graph
+fn handle_srl_reason(body: &str) -> String {
+    let req: SrlReasonRequest = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => return json_error_response(&format!("Invalid JSON: {}", e)),
+    };
+    let stratification = srl_stratification(req.strategy.as_deref());
+    let started = std::time::Instant::now();
+    let reasoned = (|| {
+        let set = n3::srl::parse_ruleset(&req.rules, None)?;
+        let strata: Vec<Vec<usize>> = match stratification {
+            n3::srl::Stratification::Spec => n3::srl::analyze::stratify(&set)?
+                .into_iter()
+                .map(|s| s.once.into_iter().chain(s.general).map(|i| i + 1).collect())
+                .collect(),
+            n3::srl::Stratification::Chains => {
+                let ranks = n3::srl::analyze::chain_strata(&set)?;
+                let top = ranks.iter().copied().max().unwrap_or(0);
+                (0..=top)
+                    .map(|r| {
+                        (0..ranks.len())
+                            .filter(|&i| ranks[i] == r)
+                            .map(|i| i + 1)
+                            .collect()
+                    })
+                    .filter(|rank: &Vec<usize>| !rank.is_empty())
+                    .collect()
+            }
+        };
+        let mut reasoner = n3::srl::SrlReasoner::new();
+        reasoner.load(&n3::srl::parse_turtle(&req.data, None)?)?;
+        reasoner.infer_with(&set, stratification)?;
+        let inferred = reasoner.inferred_statements();
+        Ok::<_, n3::N3Error>((n3::srl::output::ntriples(&inferred), inferred.len(), strata))
+    })();
+    match reasoned {
+        Ok((triples, count, strata)) => {
+            let response = SrlReasonResponse {
+                triples,
+                count,
+                strata,
+                execution_time_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+            json_response(&serde_json::to_string(&response).unwrap_or_default())
+        }
+        Err(error) => json_error_response(&error.to_string()),
     }
 }
 

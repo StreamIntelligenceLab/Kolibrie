@@ -8,11 +8,14 @@
  * you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Materialising what N3 rules entail, so that queries over the store see it
+//! Materialising what N3 or SPARQL 1.2 RL rules entail, so that queries over the store see it
 
 use super::KolibrieDB;
+use n3::srl::{RuleSet, SrlReasoner, Stratification};
 use n3::terms::{Compound, TermStore};
 use n3::{N3Error, N3Reasoner};
+use shared::dataset_index::DatasetIndex;
+use shared::quoted_triple_store::{is_quoted_triple_id, QuotedTripleStore};
 use shared::rdf_term;
 use shared::triple::Triple;
 use std::collections::HashMap;
@@ -72,6 +75,117 @@ impl KolibrieDB {
             .filter(|triple| self.insert_triple(triple))
             .count())
     }
+
+    /// Adds to the default graph what a SPARQL 1.2 RL rule set infers from the stored default
+    /// graph, its DATA blocks included, returning how many triples were new
+    ///
+    /// # Errors
+    /// Returns the parse error for a malformed rule set, [`N3Error::NotWellFormed`] or
+    /// [`N3Error::Unstratifiable`] for one the specification gives no outcome, and
+    /// [`N3Error::Unsupported`] or [`N3Error::Limit`] when evaluation stops; the store is
+    /// unchanged then
+    pub fn materialize_srl(&mut self, rule_set: &str) -> Result<usize, N3Error> {
+        let set = n3::srl::parse_ruleset(rule_set, None)?;
+        self.materialize_srl_rules(&set, Stratification::Spec)
+    }
+
+    /// [`Self::materialize_srl`] for a rule set already parsed, stratified as `stratification`
+    /// says
+    ///
+    /// # Errors
+    /// As [`Self::materialize_srl`], apart from parse errors
+    pub fn materialize_srl_rules(
+        &mut self,
+        set: &RuleSet,
+        stratification: Stratification,
+    ) -> Result<usize, N3Error> {
+        let mut terms = self.dictionary.write();
+        let mut store = TermStore::new();
+        store.dictionary = std::mem::take(&mut *terms);
+        let mut quoted = self
+            .quoted_triple_store
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut index = std::mem::take(&mut self.dataset_index);
+        // The reasoner reads triple terms as its own formulas, put back as stored afterwards
+        let restored = triple_terms_as_formulas(&mut index, &mut store, &quoted);
+        let mut reasoner = SrlReasoner::with_store(store);
+        reasoner.adopt_facts(index);
+        let ran = reasoner.infer_with(set, stratification).map(|_| ());
+        let new = reasoner.inferred().to_vec();
+        let triples = ran.map(|()| {
+            Storable::new(&mut reasoner.store)
+                .with_triple_terms(&mut quoted)
+                .triples(&new)
+        });
+        let mut index = reasoner.take_facts();
+        *terms = std::mem::take(&mut reasoner.store.dictionary);
+        drop(terms);
+        drop(quoted);
+        for triple in &new {
+            index.delete_triple(triple);
+        }
+        for (stored, read) in restored {
+            index.delete_triple(&read);
+            index.insert_triple(&stored);
+        }
+        self.dataset_index = index;
+        let triples = triples?;
+        for (prefix, iri) in &set.prefixes {
+            self.prefixes.insert(prefix.clone(), iri.clone());
+        }
+        Ok(triples
+            .iter()
+            .filter(|triple| self.insert_triple(triple))
+            .count())
+    }
+}
+
+/// Rewrites every default-graph triple holding a stored triple term to hold the reasoner's
+/// formula for it, returning each stored triple with its rewrite
+fn triple_terms_as_formulas(
+    index: &mut DatasetIndex,
+    store: &mut TermStore,
+    quoted: &QuotedTripleStore,
+) -> Vec<(Triple, Triple)> {
+    if quoted.is_empty() {
+        return Vec::new();
+    }
+    fn formula(id: u32, store: &mut TermStore, quoted: &QuotedTripleStore) -> u32 {
+        match quoted.decode(id) {
+            Some((s, p, o)) if is_quoted_triple_id(id) => {
+                let triple = Triple {
+                    subject: formula(s, store, quoted),
+                    predicate: formula(p, store, quoted),
+                    object: formula(o, store, quoted),
+                };
+                store.formula(vec![triple])
+            }
+            _ => id,
+        }
+    }
+    let holding: Vec<Triple> = index
+        .query(None, None, None)
+        .into_iter()
+        .filter(|t| {
+            [t.subject, t.predicate, t.object]
+                .into_iter()
+                .any(is_quoted_triple_id)
+        })
+        .collect();
+    holding
+        .into_iter()
+        .map(|stored| {
+            let read = Triple {
+                subject: formula(stored.subject, store, quoted),
+                predicate: formula(stored.predicate, store, quoted),
+                object: formula(stored.object, store, quoted),
+            };
+            index.delete_triple(&stored);
+            index.insert_triple(&read);
+            (stored, read)
+        })
+        .collect()
 }
 
 /// Loads the document and saturates, refusing rules a store cannot honour
@@ -102,6 +216,8 @@ fn refuse_unstorable(reasoner: &N3Reasoner) -> Result<(), N3Error> {
 /// Rewrites reasoner facts into triples the store can hold
 struct Storable<'a> {
     store: &'a mut TermStore,
+    /// Where a one-triple formula is stored as a triple term; without it such a fact is left out
+    triple_terms: Option<&'a mut QuotedTripleStore>,
     scope: u64,
     rewritten: HashMap<u32, u32>,
     lists: usize,
@@ -112,11 +228,18 @@ impl<'a> Storable<'a> {
     fn new(store: &'a mut TermStore) -> Self {
         Storable {
             store,
+            triple_terms: None,
             scope: rdf_term::next_document_scope(),
             rewritten: HashMap::new(),
             lists: 0,
             out: Vec::new(),
         }
+    }
+
+    /// Stores one-triple formulas as triple terms in `quoted`, as SPARQL 1.2 RL means them
+    fn with_triple_terms(mut self, quoted: &'a mut QuotedTripleStore) -> Self {
+        self.triple_terms = Some(quoted);
+        self
     }
 
     /// `facts` with lists as `rdf:first`/`rdf:rest` chains, each chain before its first use,
@@ -151,6 +274,15 @@ impl<'a> Storable<'a> {
             Some(Compound::List(items)) => {
                 let items = items.clone();
                 self.list(&items)?
+            }
+            Some(Compound::Formula(triples))
+                if triples.len() == 1 && self.triple_terms.is_some() =>
+            {
+                let triple = triples[0].clone();
+                let [subject, predicate, object] =
+                    [triple.subject, triple.predicate, triple.object].map(|id| self.term(id));
+                let quoted = self.triple_terms.as_deref_mut()?;
+                quoted.encode(subject?, predicate?, object?)
             }
             Some(Compound::Formula(_) | Compound::Var(_) | Compound::Logic(_)) => return None,
         };

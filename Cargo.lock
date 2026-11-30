@@ -1245,6 +1245,7 @@ dependencies = [
  "datalog",
  "datalogmtl",
  "kolibrie",
+ "n3",
  "serde",
  "serde_json",
  "shared",
@@ -1256,6 +1257,7 @@ version = "0.3.2"
 dependencies = [
  "datalog",
  "kolibrie",
+ "n3",
  "pyo3",
  "shared",
 ]

@@ -24,6 +24,7 @@ pub mod reasoner;
 mod rows;
 pub mod rules;
 pub mod scoped;
+pub mod srl;
 pub mod strings;
 pub mod syntax;
 pub mod terms;

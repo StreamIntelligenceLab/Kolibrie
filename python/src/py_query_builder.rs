@@ -188,6 +188,26 @@ impl PyKolibrieDB {
             .collect())
     }
 
+    /// Adds what a SPARQL 1.2 RL rule set infers to the default graph and returns how many
+    /// triples were new; `strategy` is `"spec"` (the default) or `"chains"`
+    #[pyo3(signature = (rule_set, strategy = "spec"))]
+    fn materialize_srl(&self, rule_set: &str, strategy: &str) -> PyResult<usize> {
+        let stratification = match strategy {
+            "spec" => n3::srl::Stratification::Spec,
+            "chains" => n3::srl::Stratification::Chains,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown strategy {other:?}: use \"spec\" or \"chains\""
+                )))
+            }
+        };
+        let set = n3::srl::parse_ruleset(rule_set, None)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let mut db = locked(&self.db, "database")?;
+        db.materialize_srl_rules(&set, stratification)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
     /// Execute INSERT/DELETE DATA or a template-based INSERT/DELETE WHERE
     fn update(&self, update: &str) -> PyResult<()> {
         let mut db = locked(&self.db, "database")?;

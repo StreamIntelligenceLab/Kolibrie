@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-/// An error from reading or reasoning over N3
+/// An error from reading or reasoning over N3 or SPARQL 1.2 RL
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum N3Error {
     /// The text is not N3 this parser accepts
@@ -29,6 +29,12 @@ pub enum N3Error {
     /// An inference fuse fired: a forbidden premise held, or a premise that let a rule fire was
     /// contradicted by what came after
     Fuse(String),
+    /// A SPARQL 1.2 RL rule breaks a well-formedness condition, such as using a variable out of
+    /// scope
+    NotWellFormed(String),
+    /// A SPARQL 1.2 RL rule set has a recursive dependency through negation, aggregation or a
+    /// rule that runs once
+    Unstratifiable(String),
 }
 
 impl N3Error {
@@ -68,6 +74,8 @@ impl fmt::Display for N3Error {
             N3Error::Unsupported(feature) => write!(f, "unsupported: {feature}"),
             N3Error::Limit(budget) => write!(f, "limit reached: {budget}"),
             N3Error::Fuse(reason) => write!(f, "inference fuse: {reason}"),
+            N3Error::NotWellFormed(reason) => write!(f, "not well-formed: {reason}"),
+            N3Error::Unstratifiable(reason) => write!(f, "not stratifiable: {reason}"),
         }
     }
 }

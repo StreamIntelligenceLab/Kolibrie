@@ -1438,6 +1438,9 @@ WHERE {
                 <button class="rule-subtab" id="ruleSubtabN3Logic" onclick="switchRuleSubtab('n3logic')">
                   <i class="fas fa-code"></i> N3 Logic
                 </button>
+                <button class="rule-subtab" id="ruleSubtabSrl" onclick="switchRuleSubtab('srl')">
+                  <i class="fas fa-layer-group"></i> SPARQL RL
+                </button>
               </div>
 
               <!-- ── RULES sub-panel ── -->
@@ -1479,6 +1482,34 @@ WHERE {
 
 # Extra triples injected alongside your main RDF data
 # ex:Room101 ex:building ex:BuildingA .
+</textarea>
+              </div>
+
+              <!-- ── SPARQL 1.2 RL sub-panel ── -->
+              <div class="rule-subpanel" id="ruleSubpanelSrl">
+                <div class="n3logic-info-badge">
+                  <i class="fas fa-circle-info"></i>
+                  <span>
+                    Write a <strong style="color:#db589c;">SPARQL 1.2 RL</strong> rule set here:
+                    <code>RULE { head } WHERE { body }</code> with <code>FILTER</code>, <code>NOT</code>,
+                    <code>SET</code>, <code>GROUP</code> and <code>DATA</code> blocks. It is stratified and its
+                    inferences are added to your RDF data before the queries run.
+                  </span>
+                </div>
+                <textarea id="srl-editor">PREFIX ex: <http://example.org#>
+
+# Uncomment to infer from the data in the RDF Data tab, for example:
+# RULE { ?room ex:status ex:Hot } WHERE {
+#   ?reading ex:room ?room ; ex:temperature ?t
+#   FILTER(?t > 80)
+# }
+# RULE { ?room ex:status ex:Normal } WHERE {
+#   ?reading ex:room ?room
+#   NOT { ?room ex:status ex:Hot }
+# }
+# RULE { ex:summary ex:hotRooms ?n } WHERE {
+#   GROUP { ?room ex:status ex:Hot } [ ?n := COUNT(*) ]
+# }
 </textarea>
               </div>
 
@@ -1890,6 +1921,11 @@ WHERE {
         <code>@prefix ex: &lt;http://example.org#&gt; .<br>ex:Room101 ex:building ex:BuildingA .</code>
         <p>These triples are automatically merged with the data in your RDF Data tab before rules and queries are executed. This is useful when you want to pair specific background knowledge directly with a rule set.</p>
 
+        <h3>SPARQL 1.2 RL (in Rules tab)</h3>
+        <p>The <strong>SPARQL RL</strong> sub-tab takes a SPARQL 1.2 Rules Language rule set:</p>
+        <code>RULE { ?x ex:status ex:Hot } WHERE { ?x ex:temperature ?t FILTER(?t &gt; 80) }</code>
+        <p>Bodies may use <code>FILTER</code>, <code>NOT { … }</code>, <code>SET(?v := …)</code> and <code>GROUP BY … { … } [ ?n := COUNT(*) ]</code>. The rule set is checked, stratified and evaluated, and what it infers is added to the RDF data before the queries run.</p>
+
         <h3>Sharing</h3>
         <p>Click "Share" to generate a URL containing your queries, data, and rules. The URL can be shared with others.</p>
 
@@ -1983,6 +2019,7 @@ WHERE {
     let rdfEditor;
     let ruleEditors = [];
     let n3logicEditor;          // single N3 Logic editor (shared across rule sets)
+    let srlEditor;              // single SPARQL 1.2 RL editor
     let rspSparqlEditor;
     let rspContentEditor;       // CodeMirror editor for N-Triples stream event content
     let rspEvents = [];         // Push log entries (for display only)
@@ -2052,6 +2089,16 @@ WHERE {
       // Initialize N3 Logic editor (inside Rules > N3 Logic sub-panel)
       n3logicEditor = CodeMirror.fromTextArea(document.getElementById('n3logic-editor'), {
         mode: 'text/turtle',
+        theme: 'dracula',
+        lineNumbers: true,
+        lineWrapping: true,
+        indentUnit: 2,
+        tabSize: 2,
+      });
+
+      // Initialize SPARQL 1.2 RL editor (inside Rules > SPARQL RL sub-panel)
+      srlEditor = CodeMirror.fromTextArea(document.getElementById('srl-editor'), {
+        mode: 'application/sparql-query',
         theme: 'dracula',
         lineNumbers: true,
         lineWrapping: true,
@@ -2138,7 +2185,7 @@ WHERE {
       }
     }
 
-    // Switch between rule sub-tabs: 'rules' or 'n3logic'
+    // Switch between rule sub-tabs: 'rules', 'n3logic' or 'srl'
     function switchRuleSubtab(subtab) {
       currentRuleSubtab = subtab;
 
@@ -2146,9 +2193,13 @@ WHERE {
       document.getElementById('ruleSubtabN3Logic').classList.toggle('active', subtab === 'n3logic');
       document.getElementById('ruleSubpanelRules').classList.toggle('active', subtab === 'rules');
       document.getElementById('ruleSubpanelN3Logic').classList.toggle('active', subtab === 'n3logic');
+      document.getElementById('ruleSubtabSrl').classList.toggle('active', subtab === 'srl');
+      document.getElementById('ruleSubpanelSrl').classList.toggle('active', subtab === 'srl');
 
       if (subtab === 'rules') {
         ruleEditors.forEach(e => e.refresh());
+      } else if (subtab === 'srl') {
+        if (srlEditor) srlEditor.refresh();
       } else {
         if (n3logicEditor) n3logicEditor.refresh();
       }
@@ -2171,6 +2222,7 @@ WHERE {
       } else if (tabName === 'rules') {
         ruleEditors.forEach(e => e.refresh());
         if (n3logicEditor) n3logicEditor.refresh();
+        if (srlEditor) srlEditor.refresh();
       }
     }
 
@@ -2381,6 +2433,7 @@ WHERE {
         const queries = queryEditors.map(e => e.getValue()).filter(q => q.trim());
         const rdf = rdfEditor.getValue();
         const n3logic = n3logicEditor ? n3logicEditor.getValue() : '';
+        const srl = srlEditor ? srlEditor.getValue() : '';
         
         // Collect all rules from all rule editors
         const allRules = [];
@@ -2393,6 +2446,7 @@ WHERE {
           queries: queries,
           rdf: rdf,
           n3logic: n3logic,
+          srl: srl,
           rules: allRules,
           format: selectedFormat
         };
@@ -2639,6 +2693,9 @@ WHERE {
 
       // ONLY collect N3 Logic data from the N3 Logic sub-panel
       const n3logicData = n3logicEditor ? n3logicEditor.getValue().trim() : '';
+      // SPARQL 1.2 RL rule set, sent only when it holds more than comments and prefixes
+      const srlText = srlEditor ? srlEditor.getValue() : '';
+      const srlData = /^\s*(RULE|DATA)\b/im.test(srlText) ? srlText : '';
 
       if (queries.length === 0) {
         addTerminalMessage('⚠ No queries provided', 'error');
@@ -2646,7 +2703,7 @@ WHERE {
       }
 
       const ruleCount = allRules.length;
-      const n3logicNote = n3logicData ? ' + N3 Logic' : '';
+      const n3logicNote = (n3logicData ? ' + N3 Logic' : '') + (srlData ? ' + SPARQL RL' : '');
       addTerminalMessage(`▶ Executing ${queries.length} query(ies) with ${ruleCount} SPARQL rule(s)${n3logicNote}...`, 'info');
       const startTime = performance.now();
 
@@ -2658,6 +2715,8 @@ WHERE {
           rules: allRules.length > 0 ? allRules : undefined,
           // N3 logic ONLY (from N3 Logic sub-tab)
           n3logic: n3logicData || undefined,
+          // SPARQL 1.2 RL rule set (from SPARQL RL sub-tab)
+          srl: srlData || undefined,
           format: format
         };
 
@@ -3247,6 +3306,10 @@ WHERE {
           if (state.n3logic && n3logicEditor) {
             n3logicEditor.setValue(state.n3logic);
           }
+
+          if (state.srl && srlEditor) {
+            srlEditor.setValue(state.srl);
+          }
           
           if (state.rules && state.rules.length > 0) {
             // Join all rules with double newlines for clarity
@@ -3278,6 +3341,7 @@ WHERE {
       rdfEditor.refresh();
       ruleEditors.forEach(e => e.refresh());
       if (n3logicEditor) n3logicEditor.refresh();
+      if (srlEditor) srlEditor.refresh();
       if (rspSparqlEditor) rspSparqlEditor.refresh();
       if (rspContentEditor) rspContentEditor.refresh();
       if (dmtlRulesEditor) dmtlRulesEditor.refresh();
@@ -3340,6 +3404,11 @@ WHERE {
 • Switch to the "N3 Logic" sub-tab inside the Rules panel
 • Write N3 logic inference rules — they are applied before SPARQL rules and queries
 • Supports @prefix declarations and { premise } => { conclusion } syntax
+
+<strong>SPARQL RL (in Rules tab):</strong>
+• Switch to the "SPARQL RL" sub-tab inside the Rules panel
+• Write a SPARQL 1.2 RL rule set: RULE { head } WHERE { body }, with FILTER, NOT, SET, GROUP and DATA
+• Its inferences are added to the RDF data before queries run
 
 <strong>About:</strong>
 • Powered by Kolibrie SPARQL engine (Rust backend)
