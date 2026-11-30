@@ -11,14 +11,17 @@
 //! Evaluates a stratified SPARQL 1.2 RL rule set over Kolibrie's term store and dataset index
 
 use super::analyze::{chain_strata, stratify, Stratification, Stratum};
-use super::expr::{ebv, evaluate, sort_order, Context};
+use super::expr::{ebv, evaluate, sort_order, Context, Solution};
 use super::value::{Arith, Num};
 use super::vars::{expr_vars, statement_vars};
 use super::wellformed;
 use crate::error::N3Error;
-use crate::matcher::{atom_constants, shape_of, Delta, DeltaGroups, MatchContext, Sequence};
+use crate::matcher::{
+    atom_constants, shape_of, Delta, DeltaGroups, MatchContext, Sequence, Vocabulary,
+};
 use crate::reasoner::{instantiate, Limits};
-use crate::rules::{compile_atoms, Atom};
+use crate::rows::{RowJoin, RowPlan};
+use crate::rules::{compile_atoms, Atom, N3Rule};
 use crate::syntax::srl::{Aggregate, AggregateFunction, Element, Expr, RuleSet};
 use crate::syntax::{Document, Node, Statement};
 use crate::terms::TermStore;
@@ -49,11 +52,32 @@ enum Step {
 }
 
 /// A rule compiled against the term store
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Compiled {
     ground: bool,
     steps: Vec<Step>,
     head: Vec<Atom>,
+    /// The rule as a join over rows of ids, when its body is triple patterns and filters
+    rows: Option<Rows>,
+}
+
+/// A rule of triple patterns and filters, compiled for joins over rows of ids
+#[derive(Debug)]
+struct Rows {
+    plan: RowPlan,
+    filters: Vec<Expr>,
+}
+
+/// One row of a row join, read as a solution
+struct RowSolution<'a> {
+    plan: &'a RowPlan,
+    row: &'a [u32],
+}
+
+impl Solution for RowSolution<'_> {
+    fn value(&self, name: &str) -> Option<u32> {
+        self.plan.column(name).map(|i| self.row[i])
+    }
 }
 
 /// Where a semi-naive round seeds a rule: one top-level atom, matched against the new facts
@@ -84,6 +108,9 @@ impl Graph {
     }
 }
 
+/// The witnesses of head blank nodes, by rule index and solution
+type Skolems = HashMap<(usize, Vec<(String, u32)>), HashMap<String, u32>>;
+
 /// Evaluates SPARQL 1.2 RL rule sets over a base graph, keeping what they infer apart from it
 #[derive(Debug, Default)]
 pub struct SrlReasoner {
@@ -98,7 +125,7 @@ pub struct SrlReasoner {
     fresh: usize,
     /// The witnesses each firing gave its head blank nodes, by rule and solution, when blank
     /// nodes are Skolem terms of their firing
-    skolems: Option<HashMap<(usize, Vec<(String, u32)>), HashMap<String, u32>>>,
+    skolems: Option<Skolems>,
     /// Budgets for [`SrlReasoner::infer`]
     pub limits: Limits,
 }
@@ -299,6 +326,9 @@ impl SrlReasoner {
     ) -> Result<(), N3Error> {
         let mut since = self.evaluation.order.len();
         for &index in starting {
+            if self.fire_rows(&rules[index], None, run)? {
+                continue;
+            }
             let solutions = self.solutions(&rules[index], None, run);
             self.fire(index, &rules[index], solutions, run)?;
         }
@@ -327,18 +357,74 @@ impl SrlReasoner {
             };
             for &index in general {
                 let rule = &rules[index];
+                if self.fire_rows(rule, Some(delta), run)? {
+                    continue;
+                }
+                // A solution found twice gives the same triples, unless its blank nodes are
+                // Skolem terms minted per firing, so only then are solutions deduplicated
+                let dedup = self.skolems.is_some();
                 let mut seen: HashSet<Vec<(String, u32)>> = HashSet::new();
                 let mut solutions = Vec::new();
                 for (step, atom, _) in seeds_of(rule, index) {
                     let seed = Seed { step, atom, delta };
                     for binding in self.solutions(rule, Some(seed), run) {
-                        if seen.insert(key(&binding)) {
+                        if !dedup || seen.insert(key(&binding)) {
                             solutions.push(binding);
                         }
                     }
                 }
                 self.fire(index, rule, solutions, run)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Evaluates a rule as a row join, on the new facts when `delta` is given; false when the
+    /// rule has no row plan
+    fn fire_rows(
+        &mut self,
+        rule: &Compiled,
+        delta: Option<Delta<'_>>,
+        run: &Run,
+    ) -> Result<bool, N3Error> {
+        let Some(rows) = &rule.rows else {
+            return Ok(false);
+        };
+        let join = RowJoin {
+            facts: &self.evaluation.index,
+            sequence: &self.evaluation.sequence,
+        };
+        let solutions = match delta {
+            Some(delta) => join.solutions(&rows.plan, delta, false),
+            None => join.solutions(&rows.plan, Delta::Facts(&[]), true),
+        };
+        let mut out = Vec::new();
+        for row in solutions {
+            let solution = RowSolution {
+                plan: &rows.plan,
+                row: &row,
+            };
+            let kept = rows.filters.iter().all(|filter| {
+                self.value(filter, &solution, run)
+                    .is_some_and(|v| ebv(&v) == Ok(true))
+            });
+            if kept {
+                out.extend(rows.plan.conclusion(&row));
+            }
+        }
+        self.commit(out)?;
+        Ok(true)
+    }
+
+    /// Adds new triples to the evaluation graph and the inference graph
+    fn commit(&mut self, triples: Vec<Triple>) -> Result<(), N3Error> {
+        for triple in triples {
+            if self.evaluation.insert(triple.clone()) {
+                self.inferred.push(triple);
+            }
+        }
+        if self.evaluation.order.len() > self.limits.max_facts {
+            return Err(N3Error::Limit(format!("{} facts", self.limits.max_facts)));
         }
         Ok(())
     }
@@ -387,15 +473,7 @@ impl SrlReasoner {
                 memo.insert(firing, witnesses);
             }
         }
-        for triple in out {
-            if self.evaluation.insert(triple.clone()) {
-                self.inferred.push(triple);
-            }
-        }
-        if self.evaluation.order.len() > self.limits.max_facts {
-            return Err(N3Error::Limit(format!("{} facts", self.limits.max_facts)));
-        }
-        Ok(())
+        self.commit(out)
     }
 
     /// The solutions of a rule body, every one when `seed` is absent
@@ -469,7 +547,7 @@ impl SrlReasoner {
     }
 
     /// Evaluates an expression, `None` on an error
-    fn value(&mut self, expr: &Expr, binding: &Binding, run: &Run) -> Option<Node> {
+    fn value(&mut self, expr: &Expr, binding: &dyn Solution, run: &Run) -> Option<Node> {
         let mut context = Context {
             store: &self.store,
             base: run.base.as_deref(),
@@ -606,10 +684,12 @@ impl SrlReasoner {
         let mut bound = BTreeSet::new();
         body_vars(&rule.body, &mut bound);
         let head = compile_atoms(&mut self.store, &rule.head, true, Some(&bound));
+        let rows = (!rule.ground).then(|| row_plan(&steps, &head)).flatten();
         Compiled {
             ground: rule.ground,
             steps,
             head,
+            rows,
         }
     }
 
@@ -634,6 +714,31 @@ impl SrlReasoner {
             })
             .collect()
     }
+}
+
+/// The row plan of a body of triple patterns and filters, which pure filters let join as one
+fn row_plan(steps: &[Step], head: &[Atom]) -> Option<Rows> {
+    let mut body = Vec::new();
+    let mut filters = Vec::new();
+    for step in steps {
+        match step {
+            Step::Match(atoms) => body.extend(atoms.iter().cloned()),
+            Step::Filter(expr) => filters.push(expr.clone()),
+            _ => return None,
+        }
+    }
+    let rule = N3Rule {
+        body,
+        head: head.to_vec(),
+        has_existentials: head.iter().any(Atom::has_exists),
+        deferred: false,
+        fuse: false,
+        unquote: None,
+        universal: Vec::new(),
+    };
+    // SPARQL 1.2 RL lists are plain triples, so rdf:first and rdf:rest are not special here
+    let plan = RowPlan::compile(&rule, &Vocabulary::default())?;
+    Some(Rows { plan, filters })
 }
 
 /// What one evaluation run shares: the base IRI, its instant and its blank node scope

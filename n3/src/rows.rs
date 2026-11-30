@@ -32,6 +32,8 @@ enum Slot {
 #[derive(Debug)]
 pub(crate) struct RowPlan {
     width: usize,
+    /// Each column's variable name
+    names: Vec<String>,
     body: Vec<[Slot; 3]>,
     /// Each conclusion atom, `None` where it names a variable no premise binds
     head: Vec<Option<[Slot; 3]>>,
@@ -73,7 +75,18 @@ impl RowPlan {
                 .all(|slot| !matches!(slot, Slot::Var(i) if *i >= width));
             head.push(within.then_some(compiled));
         }
-        Some(RowPlan { width, body, head })
+        names.truncate(width);
+        Some(RowPlan {
+            width,
+            names,
+            body,
+            head,
+        })
+    }
+
+    /// The column holding a variable, if a premise binds it
+    pub(crate) fn column(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| n == name)
     }
 
     /// The conclusion triples one solution gives, in the order the conclusion writes them

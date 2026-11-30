@@ -55,10 +55,22 @@ impl Context<'_> {
     }
 }
 
+/// A solution an expression reads its variables from
+pub(crate) trait Solution {
+    /// The id the variable is bound to, if any
+    fn value(&self, name: &str) -> Option<u32>;
+}
+
+impl Solution for Binding {
+    fn value(&self, name: &str) -> Option<u32> {
+        self.get(name).copied()
+    }
+}
+
 /// Evaluates an expression under a solution
-pub(crate) fn evaluate(expr: &Expr, binding: &Binding, cx: &mut Context<'_>) -> Value {
+pub(crate) fn evaluate(expr: &Expr, binding: &dyn Solution, cx: &mut Context<'_>) -> Value {
     match expr {
-        Expr::Var(name) => binding.get(name).map(|&id| cx.store.node(id)).ok_or(Error),
+        Expr::Var(name) => binding.value(name).map(|id| cx.store.node(id)).ok_or(Error),
         Expr::Const(node) => Ok(node.clone()),
         Expr::Or(a, b) => {
             let left = evaluate(a, binding, cx).and_then(|v| ebv(&v));
@@ -339,7 +351,7 @@ fn compatible(first: Option<&str>, second: Option<&str>) -> bool {
     second.is_none() || first.map(str::to_ascii_lowercase) == second.map(str::to_ascii_lowercase)
 }
 
-fn builtin(name: &str, arguments: &[Expr], binding: &Binding, cx: &mut Context<'_>) -> Value {
+fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Context<'_>) -> Value {
     // Functional forms read only the arguments they need, so an error elsewhere is no error
     match name {
         "IF" => {
