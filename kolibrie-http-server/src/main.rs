@@ -153,6 +153,13 @@ struct RspRegisterRequest {
     n3logic: Option<String>,
     #[serde(default)]
     sparql_rules: Option<Vec<String>>,
+    /// A SPARQL 1.2 RL rule set: with `WINDOW` blocks it reasons across windows, otherwise over
+    /// each window's content
+    #[serde(default)]
+    srl: Option<String>,
+    /// `chains` for chain stratification of `srl`; the specification's algorithm otherwise
+    #[serde(default)]
+    srl_strategy: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -865,20 +872,24 @@ fn rsp_register(body: &str, sessions: &Sessions) -> String {
         .map(|rule| strip_hash_comments(&rule))
         .collect::<Vec<_>>();
 
+    let srl = req.srl.as_deref().filter(|text| !text.trim().is_empty());
+    let mut builder = RSPBuilder::new()
+        .add_rsp_ql_query(&cleaned_query)
+        .set_operation_mode(OperationMode::SingleThread)
+        .add_consumer(result_consumer)
+        .add_r2r(r2r)
+        .add_rules(n3logic)
+        .add_sparql_rules(sparql_rules)
+        .set_srl_stratification(srl_stratification(req.srl_strategy.as_deref()));
+    if let Some(srl) = srl {
+        builder = builder.add_srl_rules(srl);
+    }
     let mut engine: kolibrie::rsp_engine::RSPEngine<Triple, Vec<(String, String)>> =
-        match RSPBuilder::new()
-            .add_rsp_ql_query(&cleaned_query)
-            .set_operation_mode(OperationMode::SingleThread)
-            .add_consumer(result_consumer)
-            .add_r2r(r2r)
-            .add_rules(n3logic)
-            .add_sparql_rules(sparql_rules)
-            .build()
-        {
+        match builder.build() {
             Ok(e) => e,
-            Err(_e) => {
+            Err(error) => {
                 eprintln!("HTTP_OPERATION_FAILED");
-                return json_error_response("RSP_BUILD_FAILED");
+                return json_error_response(&format!("RSP_BUILD_FAILED: {error}"));
             }
         };
 
@@ -1472,6 +1483,55 @@ mod tests {
         .to_string();
         let response = super::execute_sparql_with_context(&body);
         assert!(response.contains("http://example/a"), "{response}");
+    }
+
+    fn register(body: serde_json::Value) -> (String, usize) {
+        let sessions: super::Sessions =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let response = super::rsp_register(&body.to_string(), &sessions);
+        let count = sessions.lock().unwrap().len();
+        (response, count)
+    }
+
+    const STALE_QUERY: &str = "REGISTER RSTREAM <urn:out> AS SELECT * \
+        FROM NAMED WINDOW :used ON :stream1 [RANGE 10 STEP 10] \
+        FROM NAMED WINDOW :reads ON :stream2 [RANGE 20 STEP 10] \
+        WHERE { WINDOW :used { ?t <http://test/stale> ?flag } }";
+
+    #[test]
+    fn rsp_register_takes_a_cross_window_srl_rule_set() {
+        let srl = "RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE { \
+                   WINDOW :used { ?t <http://test/used> ?j } \
+                   NOT { WINDOW :reads { ?t <http://test/read> ?r } } }";
+        let (response, sessions) = register(serde_json::json!({"query": STALE_QUERY, "srl": srl}));
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(sessions, 1);
+    }
+
+    #[test]
+    fn rsp_register_reports_why_an_srl_rule_set_is_refused() {
+        let srl = "RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE { \
+                   WINDOW :used { ?t <http://test/used> ?j NOT { ?t <http://test/stale> ?x } } }";
+        let (response, sessions) = register(serde_json::json!({"query": STALE_QUERY, "srl": srl}));
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("not stratifiable"), "{response}");
+        assert_eq!(sessions, 0);
+    }
+
+    #[test]
+    fn rsp_register_chooses_chain_stratification() {
+        let query = "REGISTER RSTREAM <urn:out> AS SELECT * \
+            FROM NAMED WINDOW :used ON :stream1 [RANGE 10 STEP 10] \
+            WHERE { WINDOW :used { ?t <http://test/stale> ?flag } }";
+        let srl = "RULE { ?t ?p ?o } WHERE { ?t <http://test/copyOf> ?u . ?u ?p ?o } \
+                   RULE { ?t <http://test/stale> <http://test/yes> } WHERE { \
+                   ?t <http://test/used> ?j NOT { ?t <http://test/read> ?r } }";
+        let (spec, _) = register(serde_json::json!({"query": query, "srl": srl}));
+        assert!(spec.contains("not stratifiable"), "{spec}");
+        let (chains, sessions) =
+            register(serde_json::json!({"query": query, "srl": srl, "srl_strategy": "chains"}));
+        assert!(chains.starts_with("HTTP/1.1 200"), "{chains}");
+        assert_eq!(sessions, 1);
     }
 
     #[test]

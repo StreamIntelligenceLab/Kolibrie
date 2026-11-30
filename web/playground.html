@@ -2895,6 +2895,9 @@ WHERE {
       const staticRdf = rdfEditor ? rdfEditor.getValue().trim() : '';
       const staticFormat = selectedFormat;
       const n3logic = n3logicEditor ? n3logicEditor.getValue().trim() : '';
+      // SPARQL 1.2 RL rule set, sent only when it holds more than comments and prefixes
+      const srlText = srlEditor ? srlEditor.getValue() : '';
+      const srl = /^\s*(RULE|DATA)\b/im.test(srlText) ? srlText : '';
       const allRules = ruleEditors
         ? ruleEditors.flatMap(e => parseMultipleRules(e.getValue())).filter(r => r.trim())
         : [];
@@ -2909,6 +2912,7 @@ WHERE {
             static_format: staticFormat,
             n3logic: n3logic || undefined,
             sparql_rules: allRules.length > 0 ? allRules : undefined,
+            srl: srl || undefined,
           }),
         });
 
