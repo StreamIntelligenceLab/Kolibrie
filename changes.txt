@@ -10,6 +10,7 @@ Added
 - `n3::srl::parse_ruleset_with_windows` reads rule sets with `WINDOW` blocks, and `KolibrieDB::materialize_srl_triples` returns the triples a rule set added
 Changed
 - `/rsp/register` and `/rsp-query` say why the engine could not be built, after `RSP_BUILD_FAILED:`
+- `/rsp-query` returns every report of a query across windows, as `/rsp/push` does, instead of only the last
 - An `N3Error` can also be `NotWellFormed` or `Unstratifiable`, for SPARQL 1.2 RL rule sets the specification gives no outcome
 
 0.3.2

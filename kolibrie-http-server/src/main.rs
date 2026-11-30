@@ -1398,15 +1398,22 @@ fn execute_rsp_query(body: &str) -> String {
     let mut events = request.events;
     events.sort_by_key(|e| e.timestamp);
 
-    for event in &events {
+    // Results are taken after the items of each timestamp, as /rsp/push takes them after each
+    // push, so every report a window closes is returned, not only the last
+    for (index, event) in events.iter().enumerate() {
         let ntriples = strip_hash_comments(&event.ntriples);
-        if ntriples.trim().is_empty() {
-            continue;
+        if !ntriples.trim().is_empty() {
+            let triples = engine.parse_data(&ntriples);
+            println!("RSP_PUSH triple_count={}", triples.len());
+            for triple in triples {
+                engine.add_to_stream(&event.stream, triple, event.timestamp);
+            }
         }
-        let triples = engine.parse_data(&ntriples);
-        println!("RSP_PUSH triple_count={}", triples.len());
-        for triple in triples {
-            engine.add_to_stream(&event.stream, triple, event.timestamp);
+        let last_of_its_time = events
+            .get(index + 1)
+            .is_none_or(|next| next.timestamp != event.timestamp);
+        if last_of_its_time {
+            engine.process_single_thread_window_results();
         }
     }
 
@@ -1549,6 +1556,28 @@ mod tests {
     }
 
     #[test]
+    fn rsp_query_returns_the_rows_of_every_window() {
+        let query = "REGISTER RSTREAM <urn:out> AS SELECT * \
+            FROM NAMED WINDOW :w ON :stream1 [RANGE 10 STEP 10] \
+            WHERE { WINDOW :w { ?s <http://test/p> ?o } }";
+        let events = [(1, "a"), (12, "b"), (25, "c")].map(|(ts, s)| {
+            serde_json::json!({
+                "stream": "stream1",
+                "timestamp": ts,
+                "ntriples": format!("<http://test/{s}> <http://test/p> <http://test/o> ."),
+            })
+        });
+        let body = serde_json::json!({"query": query, "events": events});
+        let response = super::execute_rsp_query(&body.to_string());
+        for subject in ["a", "b", "c"] {
+            assert!(
+                response.contains(&format!("http://test/{subject}\"")),
+                "{subject}: {response}"
+            );
+        }
+    }
+
+    #[test]
     fn rsp_query_reasons_with_a_cross_window_srl_rule_set() {
         let srl = "RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE { \
                    WINDOW :used { ?t <http://test/used> ?j } \
@@ -1589,10 +1618,12 @@ mod tests {
         let body = serde_json::json!({"query": STALE_QUERY, "events": events, "srl": srl});
         let response = super::execute_rsp_query(&body.to_string());
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        // /rsp-query reports once, at the end: in the last window t9 is used and never read,
-        // while t5 is read in :reads
-        assert!(response.contains("http://test/t9"), "{response}");
-        assert!(!response.contains("http://test/t5"), "{response}");
+        // Every report is returned: t2 is stale in the first, t9 in the last, while t1 and t5
+        // are read in :reads
+        assert!(response.contains("http://test/t2\""), "{response}");
+        assert!(response.contains("http://test/t9\""), "{response}");
+        assert!(!response.contains("http://test/t1\""), "{response}");
+        assert!(!response.contains("http://test/t5\""), "{response}");
         let refused = serde_json::json!({
             "query": STALE_QUERY,
             "srl": srl.replace("WINDOW :reads", "WINDOW :nowhere"),
