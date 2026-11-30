@@ -12,7 +12,7 @@
 
 use crate::matcher::{Delta, Sequence, Vocabulary};
 use crate::rules::{Atom, N3Rule, PTerm};
-use shared::dataset_index::DatasetIndex;
+use shared::dataset_index::{DatasetIndex, GraphId};
 use shared::id_hash::TermBuildHasher;
 use shared::triple::Triple;
 use std::collections::HashSet;
@@ -133,17 +133,28 @@ fn slots(atom: &Atom, names: &mut Vec<String>) -> Option<[Slot; 3]> {
 pub(crate) struct RowJoin<'a> {
     pub(crate) facts: &'a DatasetIndex,
     pub(crate) sequence: &'a Sequence,
+    /// Whether each lookup's facts are joined in the order they were added, which the N3
+    /// reasoner's collection built-ins depend on; otherwise in the index's own order
+    pub(crate) ordered: bool,
 }
 
 impl RowJoin<'_> {
     /// Every solution of `plan` that uses at least one delta fact, or all of them when `full`,
-    /// each once, in the order the general join finds them
+    /// in the order the general join finds them: each once when the join is ordered
     pub(crate) fn solutions(&self, plan: &RowPlan, delta: Delta<'_>, full: bool) -> Vec<Vec<u32>> {
         let starts: Vec<Option<usize>> = if full {
             vec![None]
         } else {
             (0..plan.body.len()).map(Some).collect()
         };
+        // One join finds each row once; only rows found from two seeds need removing, and an
+        // unordered join leaves them, since a repeated row only concludes what is already known
+        if starts.len() == 1 || !self.ordered {
+            return starts
+                .into_iter()
+                .flat_map(|start| self.solve(plan, start.map(|i| (i, delta))))
+                .collect();
+        }
         let mut seen: HashSet<Vec<u32>, TermBuildHasher> = HashSet::default();
         let mut out = Vec::new();
         for start in starts {
@@ -203,7 +214,16 @@ impl RowJoin<'_> {
                 Slot::Const(id) => Some(id),
                 Slot::Var(i) => (row[i] != UNBOUND).then_some(row[i]),
             };
-            let mut candidates = index.query(key(atom[0]), key(atom[1]), key(atom[2]));
+            let (s, p, o) = (key(atom[0]), key(atom[1]), key(atom[2]));
+            if !self.ordered {
+                index.for_each_match(GraphId::Default, s, p, o, |fact| {
+                    if let Some(extended) = matched(atom, &fact, &row) {
+                        out.push(extended);
+                    }
+                });
+                continue;
+            }
+            let mut candidates = index.query(s, p, o);
             if candidates.len() > 1 {
                 candidates.sort_by_cached_key(|t| {
                     (

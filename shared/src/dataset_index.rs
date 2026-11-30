@@ -271,7 +271,32 @@ impl DatasetIndex {
         o: Option<u32>,
     ) -> Vec<Quad> {
         let mut results = Vec::new();
+        self.for_each_match(graph, s, p, o, |triple| {
+            results.push(Quad {
+                subject: triple.subject,
+                predicate: triple.predicate,
+                object: triple.object,
+                graph,
+            });
+        });
+        results
+    }
 
+    /// Visits each triple of one graph matching the bound positions, without collecting them;
+    /// `None` is a wildcard
+    pub fn for_each_match(
+        &self,
+        graph: GraphId,
+        s: Option<u32>,
+        p: Option<u32>,
+        o: Option<u32>,
+        mut visit: impl FnMut(Triple),
+    ) {
+        let triple = |subject, predicate, object| Triple {
+            subject,
+            predicate,
+            object,
+        };
         match (s, p, o) {
             (Some(ss), Some(pp), Some(oo)) => {
                 let quad = Quad {
@@ -281,7 +306,7 @@ impl DatasetIndex {
                     graph,
                 };
                 if self.contains_quad(&quad) {
-                    results.push(quad);
+                    visit(triple(ss, pp, oo));
                 }
             }
             (Some(ss), Some(pp), None) => {
@@ -291,12 +316,7 @@ impl DatasetIndex {
                     .and_then(|subj_map| subj_map.get(&ss))
                     .and_then(|pred_map| pred_map.get(&pp))
                 {
-                    results.extend(objects.iter().map(|&oo| Quad {
-                        subject: ss,
-                        predicate: pp,
-                        object: oo,
-                        graph,
-                    }));
+                    objects.iter().for_each(|&oo| visit(triple(ss, pp, oo)));
                 }
             }
             (Some(ss), None, Some(oo)) => {
@@ -306,12 +326,7 @@ impl DatasetIndex {
                     .and_then(|obj_map| obj_map.get(&oo))
                     .and_then(|subj_map| subj_map.get(&ss))
                 {
-                    results.extend(predicates.iter().map(|&pp| Quad {
-                        subject: ss,
-                        predicate: pp,
-                        object: oo,
-                        graph,
-                    }));
+                    predicates.iter().for_each(|&pp| visit(triple(ss, pp, oo)));
                 }
             }
             (None, Some(pp), Some(oo)) => {
@@ -321,24 +336,14 @@ impl DatasetIndex {
                     .and_then(|pred_map| pred_map.get(&pp))
                     .and_then(|obj_map| obj_map.get(&oo))
                 {
-                    results.extend(subjects.iter().map(|&ss| Quad {
-                        subject: ss,
-                        predicate: pp,
-                        object: oo,
-                        graph,
-                    }));
+                    subjects.iter().for_each(|&ss| visit(triple(ss, pp, oo)));
                 }
             }
             (Some(ss), None, None) => {
                 if let Some(pred_map) = self.gspo.get(&graph).and_then(|subj_map| subj_map.get(&ss))
                 {
                     for (&pp, objects) in pred_map {
-                        results.extend(objects.iter().map(|&oo| Quad {
-                            subject: ss,
-                            predicate: pp,
-                            object: oo,
-                            graph,
-                        }));
+                        objects.iter().for_each(|&oo| visit(triple(ss, pp, oo)));
                     }
                 }
             }
@@ -346,24 +351,14 @@ impl DatasetIndex {
                 if let Some(obj_map) = self.gpos.get(&graph).and_then(|pred_map| pred_map.get(&pp))
                 {
                     for (&oo, subjects) in obj_map {
-                        results.extend(subjects.iter().map(|&ss| Quad {
-                            subject: ss,
-                            predicate: pp,
-                            object: oo,
-                            graph,
-                        }));
+                        subjects.iter().for_each(|&ss| visit(triple(ss, pp, oo)));
                     }
                 }
             }
             (None, None, Some(oo)) => {
                 if let Some(subj_map) = self.gosp.get(&graph).and_then(|obj_map| obj_map.get(&oo)) {
                     for (&ss, predicates) in subj_map {
-                        results.extend(predicates.iter().map(|&pp| Quad {
-                            subject: ss,
-                            predicate: pp,
-                            object: oo,
-                            graph,
-                        }));
+                        predicates.iter().for_each(|&pp| visit(triple(ss, pp, oo)));
                     }
                 }
             }
@@ -371,19 +366,12 @@ impl DatasetIndex {
                 if let Some(subj_map) = self.gspo.get(&graph) {
                     for (&ss, pred_map) in subj_map {
                         for (&pp, objects) in pred_map {
-                            results.extend(objects.iter().map(|&oo| Quad {
-                                subject: ss,
-                                predicate: pp,
-                                object: oo,
-                                graph,
-                            }));
+                            objects.iter().for_each(|&oo| visit(triple(ss, pp, oo)));
                         }
                     }
                 }
             }
         }
-
-        results
     }
 
     /// Quads across every named graph, excluding the default graph

@@ -390,9 +390,11 @@ impl SrlReasoner {
         let Some(rows) = &rule.rows else {
             return Ok(false);
         };
+        // A rule set's outcome is a set of triples, so the join order of facts does not matter
         let join = RowJoin {
             facts: &self.evaluation.index,
             sequence: &self.evaluation.sequence,
+            ordered: false,
         };
         let solutions = match delta {
             Some(delta) => join.solutions(&rows.plan, delta, false),

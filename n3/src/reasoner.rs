@@ -499,6 +499,7 @@ impl N3Reasoner {
                     let join = RowJoin {
                         facts: &self.facts,
                         sequence: &self.known,
+                        ordered: true,
                     };
                     for row in join.solutions(&plan, seed, full_rule) {
                         self.commit(plan.conclusion(&row), pending, fresh_rules)?;
