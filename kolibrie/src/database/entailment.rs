@@ -99,6 +99,19 @@ impl KolibrieDB {
         set: &RuleSet,
         stratification: Stratification,
     ) -> Result<usize, N3Error> {
+        self.materialize_srl_triples(set, stratification)
+            .map(|triples| triples.len())
+    }
+
+    /// [`Self::materialize_srl_rules`], returning the triples it added
+    ///
+    /// # Errors
+    /// As [`Self::materialize_srl_rules`]
+    pub fn materialize_srl_triples(
+        &mut self,
+        set: &RuleSet,
+        stratification: Stratification,
+    ) -> Result<Vec<Triple>, N3Error> {
         let mut terms = self.dictionary.write();
         let mut store = TermStore::new();
         store.dictionary = std::mem::take(&mut *terms);
@@ -135,9 +148,9 @@ impl KolibrieDB {
             self.prefixes.insert(prefix.clone(), iri.clone());
         }
         Ok(triples
-            .iter()
+            .into_iter()
             .filter(|triple| self.insert_triple(triple))
-            .count())
+            .collect())
     }
 }
 

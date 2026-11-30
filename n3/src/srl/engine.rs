@@ -285,6 +285,7 @@ impl SrlReasoner {
         if let Some(import) = set.imports.first() {
             return Err(N3Error::unsupported(format!("IMPORTS <{import}>")));
         }
+        super::windows::refuse_windows(set)?;
         wellformed::check(set)?;
         let rules: Vec<Compiled> = set.rules.iter().map(|r| self.compile(r)).collect();
         let reads_base = set.rules.iter().any(reads_base_graph);
@@ -713,6 +714,9 @@ impl SrlReasoner {
                     steps: self.compile_steps(&group.pattern),
                     aggregates: group.aggregates.clone(),
                 },
+                Element::Window { .. } => {
+                    unreachable!("prepare refuses rule sets with WINDOW blocks")
+                }
             })
             .collect()
     }
@@ -787,6 +791,7 @@ fn body_vars(elements: &[Element], out: &mut BTreeSet<String>) {
                 out.extend(group.aggregates.iter().map(|a| a.var.clone()));
                 body_vars(&group.pattern, out);
             }
+            Element::Window { elements, .. } => body_vars(elements, out),
         }
     }
 }

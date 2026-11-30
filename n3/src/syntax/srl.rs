@@ -34,6 +34,9 @@ pub struct Rule {
     pub name: Option<String>,
     /// The head template's triples
     pub head: Vec<Statement>,
+    /// The head's `WINDOW` blocks, a Kolibrie extension for stream reasoning; empty in a rule
+    /// set read by [`parse_ruleset`](crate::srl::parse_ruleset)
+    pub head_windows: Vec<WindowTemplate>,
     /// Whether the body is `WHERE GROUND`, matched against the base graph only
     pub ground: bool,
     /// The body's elements, in source order
@@ -58,6 +61,22 @@ pub enum Element {
     },
     /// `GROUP BY … { … } [ … ]`
     Group(Group),
+    /// `WINDOW <name> { … }`, elements read in a window of a stream query, a Kolibrie extension
+    Window {
+        /// The IRI naming the window
+        window: String,
+        /// The elements read in it
+        elements: Vec<Element>,
+    },
+}
+
+/// `WINDOW <name> { … }` in a rule head: triples concluded into a window of a stream query
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowTemplate {
+    /// The IRI naming the window
+    pub window: String,
+    /// The triples concluded into it
+    pub triples: Vec<Statement>,
 }
 
 /// A block of triple patterns, written without another element between them

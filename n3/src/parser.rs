@@ -255,6 +255,8 @@ struct Parser {
     paths: bool,
     /// Whether the SPARQL reading also takes Turtle's `@prefix` and `@base`
     at_directives: bool,
+    /// Whether a SPARQL 1.2 RL rule may hold `WINDOW` blocks, Kolibrie's stream extension
+    windows: bool,
     /// The blank node labels read since the SPARQL rule parser last took them
     labels: Vec<String>,
     tokens: Vec<Token>,
@@ -306,6 +308,7 @@ impl Parser {
             sparql: reading.sparql,
             paths: false,
             at_directives: false,
+            windows: false,
             labels: Vec::new(),
             tokens,
             pos: 0,

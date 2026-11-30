@@ -150,6 +150,8 @@ fn chain_rule(id: usize, rule: &Rule) -> ChainRule {
                 }
                 pure = false;
             }
+            // Rule sets reach the analysis with their WINDOW blocks placed
+            Element::Window { .. } => {}
             Element::Group(group) => {
                 bound.extend(group.keys.iter().cloned());
                 bound.extend(group.aggregates.iter().map(|a| a.var.clone()));

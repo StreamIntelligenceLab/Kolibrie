@@ -135,6 +135,7 @@ pub enum Stratification {
 /// # Errors
 /// Returns [`N3Error::Unstratifiable`] when neither ranks the rule set
 pub fn chain_strata(set: &RuleSet) -> Result<Vec<usize>, N3Error> {
+    super::windows::refuse_windows(set)?;
     if let Ok(levels) = levels(set, &dependencies_with(set, false)) {
         return Ok(levels);
     }
@@ -150,6 +151,7 @@ pub fn chain_strata(set: &RuleSet) -> Result<Vec<usize>, N3Error> {
 /// # Errors
 /// Returns [`N3Error::Unstratifiable`] when a closed dependency is recursive
 pub fn stratify(set: &RuleSet) -> Result<Vec<Stratum>, N3Error> {
+    super::windows::refuse_windows(set)?;
     let level = levels(set, &dependencies(set))?;
     let top = level.iter().copied().max().unwrap_or(0);
     let mut strata = vec![Stratum::default(); top + 1];

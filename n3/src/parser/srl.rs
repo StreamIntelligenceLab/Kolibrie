@@ -27,12 +27,27 @@ const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 /// # Errors
 /// Returns [`N3Error::Syntax`] for text the SPARQL 1.2 RL grammar does not accept
 pub fn parse_ruleset(text: &str, base: Option<&str>) -> Result<RuleSet, N3Error> {
+    parse_rules(text, base, false)
+}
+
+/// Parses a SPARQL 1.2 RL rule set that may also hold `WINDOW <name> { … }` blocks, in rule
+/// bodies and heads, placing what they hold in a window of a stream query: Kolibrie's extension
+/// for cross-window stream reasoning
+///
+/// # Errors
+/// As [`parse_ruleset`]
+pub fn parse_ruleset_with_windows(text: &str, base: Option<&str>) -> Result<RuleSet, N3Error> {
+    parse_rules(text, base, true)
+}
+
+fn parse_rules(text: &str, base: Option<&str>, windows: bool) -> Result<RuleSet, N3Error> {
     let tokens = tokenize_with(text, Mode::Sparql)?;
     let reading = Reading {
         sparql: true,
         ..Reading::default()
     };
     let mut parser = Parser::new(tokens, base, reading);
+    parser.windows = windows;
     let mut set = RuleSet::default();
     parser.parse_rule_set(&mut set)?;
     set.prefixes = std::mem::take(&mut parser.document.prefixes);
@@ -216,8 +231,9 @@ impl Parser {
         };
         self.expect(&TokenKind::LBrace, "'{' starting a rule head")?;
         self.enter_scope();
-        let head = self.parse_template_block()?;
+        let head = self.parse_head();
         self.leave_scope();
+        let (head, head_windows) = head?;
         self.labels.clear();
         self.expect_keyword("WHERE")?;
         let ground = self.is_keyword("GROUND");
@@ -233,9 +249,47 @@ impl Parser {
         Ok(Rule {
             name,
             head,
+            head_windows,
             ground,
             body: body?,
         })
+    }
+
+    /// Reads a rule head up to and including its closing `}`: triples, and `WINDOW` blocks
+    /// when the rule set may hold them
+    fn parse_head(&mut self) -> Result<(Vec<Statement>, Vec<WindowTemplate>), N3Error> {
+        if !self.windows {
+            return Ok((self.parse_template_block()?, Vec::new()));
+        }
+        let (mut head, mut windows) = (Vec::new(), Vec::new());
+        loop {
+            match self.peek() {
+                TokenKind::RBrace => {
+                    self.advance();
+                    return Ok((head, windows));
+                }
+                TokenKind::Eof => return self.error("unterminated rule head"),
+                _ => {}
+            }
+            if self.is_keyword("WINDOW") {
+                self.advance();
+                let window = self.parse_iri()?;
+                self.expect(&TokenKind::LBrace, "'{' after WINDOW and its name")?;
+                let triples = self.parse_template_block()?;
+                windows.push(WindowTemplate { window, triples });
+                self.optional_dot();
+                continue;
+            }
+            self.parse_triples(&mut head)?;
+            match self.peek() {
+                TokenKind::Dot => {
+                    self.advance();
+                }
+                TokenKind::RBrace => {}
+                _ if self.is_keyword("WINDOW") => {}
+                other => return self.error(format!("expected '.' or '}}', found {other:?}")),
+            }
+        }
     }
 
     /// Reads triples up to and including the closing `}`, as a head template or DATA block
@@ -336,6 +390,18 @@ impl Parser {
                 self.optional_dot();
                 continue;
             }
+            if self.windows && self.is_keyword("WINDOW") {
+                self.advance();
+                let window = self.parse_iri()?;
+                self.expect(&TokenKind::LBrace, "'{' after WINDOW and its name")?;
+                let inner = self.parse_elements(context)?;
+                elements.push(Element::Window {
+                    window,
+                    elements: inner,
+                });
+                self.optional_dot();
+                continue;
+            }
             if self.is_keyword("GROUP") && context == Context::Body {
                 self.advance();
                 elements.push(Element::Group(self.parse_group()?));
@@ -355,7 +421,7 @@ impl Parser {
                 }
             }
             let follows_element = *self.peek() == TokenKind::RBrace
-                || ["FILTER", "SET", "NOT", "GROUP"]
+                || ["FILTER", "SET", "NOT", "GROUP", "WINDOW"]
                     .iter()
                     .any(|word| self.is_keyword(word));
             let ended_with_dot = matches!(

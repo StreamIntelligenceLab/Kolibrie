@@ -50,7 +50,9 @@ use shared::triple::Triple;
 pub mod builder;
 mod cross_window_rules;
 
-use cross_window_rules::{lower_n3, lower_sparql_rule, LoweredN3, RuleWindows};
+use cross_window_rules::{
+    lower_n3, lower_sparql_rule, lower_srl, LoweredN3, LoweredSrl, RuleWindows,
+};
 
 pub use crate::rsp::simple_r2r::QueryExecutionMode;
 pub use crate::rsp::simple_r2r::SimpleR2R;
@@ -148,6 +150,10 @@ enum CrossWindowProgram {
     /// aggregation that expiration-time reasoning cannot maintain, so the N3 reasoner derives
     /// them again from scratch on every report
     N3(n3::syntax::Document),
+    /// SPARQL 1.2 RL rules over window-annotated predicates, with constructs such as negation or
+    /// aggregation that expiration-time reasoning cannot maintain, so the SPARQL 1.2 RL engine
+    /// evaluates them again from scratch on every report
+    Srl(n3::srl::RuleSet, n3::srl::Stratification),
 }
 
 impl CrossWindowProgram {
@@ -156,6 +162,7 @@ impl CrossWindowProgram {
             CrossWindowProgram::None => 0,
             CrossWindowProgram::Datalog(rules) => rules.len(),
             CrossWindowProgram::N3(document) => document.statements.len(),
+            CrossWindowProgram::Srl(rules, _) => rules.rules.len(),
         }
     }
 }
@@ -465,6 +472,7 @@ where
         sparql_rules: Vec<String>,
         cross_window_rules: Option<&str>,
         cross_window_sparql_rules: Vec<String>,
+        cross_window_srl: Option<(n3::srl::RuleSet, n3::srl::Stratification)>,
         cross_window_reasoning_mode: Option<CrossWindowReasoningMode>,
     ) -> Result<RSPEngine<I, O>, String> {
         let mut store = r2r;
@@ -494,7 +502,10 @@ where
 
         let mut cross_window_program = CrossWindowProgram::None;
         let mut cross_window_context = None;
-        if cross_window_rules.is_some() || !cross_window_sparql_rules.is_empty() {
+        if cross_window_rules.is_some()
+            || !cross_window_sparql_rules.is_empty()
+            || cross_window_srl.is_some()
+        {
             let dict = shared_dict.as_ref().ok_or_else(|| {
                 "Cross-window SDS+ reasoning requires a SimpleR2R shared dictionary".to_string()
             })?;
@@ -532,6 +543,43 @@ where
                 Some(LoweredN3::Datalog(lowered)) => rules = lowered,
                 None => {}
             }
+            let others = cross_window_rules.is_some() || !cross_window_sparql_rules.is_empty();
+            match cross_window_srl
+                .map(|(set, stratification)| {
+                    lower_srl(&set, &windows, dict).map(|lowered| (lowered, stratification))
+                })
+                .transpose()?
+            {
+                Some((LoweredSrl::FromScratch { rules: srl, reason }, stratification)) => {
+                    if others {
+                        return Err(format!(
+                            "cross-window SPARQL 1.2 RL rules using {reason} cannot be combined \
+                             with other cross-window rules: the SPARQL 1.2 RL engine that \
+                             derives them does not run N3 or SPARQL rules"
+                        ));
+                    }
+                    if cross_window_reasoning_mode == Some(CrossWindowReasoningMode::Incremental) {
+                        return Err(format!(
+                            "cross-window rules use {reason}, which incremental \
+                             (expiration-time) reasoning cannot maintain; leave the reasoning \
+                             mode unset, or set CrossWindowReasoningMode::Naive, to derive \
+                             them again on every report"
+                        ));
+                    }
+                    cross_window_program = CrossWindowProgram::Srl(srl, stratification);
+                }
+                Some((LoweredSrl::Datalog(lowered), _)) => {
+                    if matches!(cross_window_program, CrossWindowProgram::N3(_)) {
+                        return Err(
+                            "cross-window SPARQL 1.2 RL rules cannot be combined with cross-window \
+                             N3 rules the N3 reasoner derives from scratch"
+                                .to_string(),
+                        );
+                    }
+                    rules.extend(lowered);
+                }
+                None => {}
+            }
             if matches!(cross_window_program, CrossWindowProgram::None) {
                 for rule in &cross_window_sparql_rules {
                     rules.push(lower_sparql_rule(rule, &windows, dict)?);
@@ -545,7 +593,9 @@ where
         // N3 rules are derived from scratch whatever the mode; plain Datalog defaults to
         // incremental reasoning
         let cross_window_reasoning_mode = match cross_window_program {
-            CrossWindowProgram::N3(_) => CrossWindowReasoningMode::Naive,
+            CrossWindowProgram::N3(_) | CrossWindowProgram::Srl(..) => {
+                CrossWindowReasoningMode::Naive
+            }
             _ => cross_window_reasoning_mode.unwrap_or(CrossWindowReasoningMode::Incremental),
         };
 
@@ -1554,6 +1604,27 @@ fn n3_sds_plus(
     translate_datalog_back(&db.query_default_triples(None, None, None), dict, sds)
 }
 
+/// Each window's facts, evaluated from scratch at `current_time` by the SPARQL 1.2 RL engine from
+/// the window contents and static data in `sds`; a run that stops, at a limit, derives nothing,
+/// and the windows are reported as they are
+fn srl_sds_plus(
+    rules: &n3::srl::RuleSet,
+    stratification: n3::srl::Stratification,
+    sds: &Sds,
+    dict: &SharedTerms,
+    current_time: u64,
+) -> HashMap<String, Vec<Triple>> {
+    let mut db = KolibrieDB::new();
+    db.adopt_terms(dict.clone());
+    for (triple, _expiry) in translate_sds_to_datalog(sds, dict, current_time) {
+        db.add_triple(triple);
+    }
+    if let Err(stopped) = db.materialize_srl_rules(rules, stratification) {
+        error!("Cross-window SPARQL 1.2 RL reasoning derived nothing at {current_time}: {stopped}");
+    }
+    translate_datalog_back(&db.query_default_triples(None, None, None), dict, sds)
+}
+
 fn execute_window_plans_on_external_buckets(
     window_configs: &[RSPWindow],
     window_plans: &[PhysicalOperator],
@@ -1601,6 +1672,10 @@ fn emit_cross_window_results<O>(
         (CrossWindowProgram::N3(document), _) => {
             let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
             n3_sds_plus(document, &sds, dict, latest.valid_at)
+        }
+        (CrossWindowProgram::Srl(rules, stratification), _) => {
+            let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
+            srl_sds_plus(rules, *stratification, &sds, dict, latest.valid_at)
         }
         (CrossWindowProgram::Datalog(rules), CrossWindowReasoningMode::Incremental) => {
             let mut state = previous_sds_plus.lock().unwrap();

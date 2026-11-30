@@ -113,6 +113,8 @@ fn walk(
                 scope.in_use = inner.in_use;
             }
             Element::Group(group) => check_group(group, scope, labels)?,
+            // A window only says where its elements are read, so scope runs through it
+            Element::Window { elements, .. } => walk(elements, scope, labels)?,
         }
     }
     Ok(())
