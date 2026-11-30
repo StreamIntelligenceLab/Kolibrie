@@ -371,3 +371,70 @@ RULE { ?t <http://test/stale> <http://test/yes> } WHERE {
     // t2 copies t1's reading before the negation runs, so only t3, never read, is stale
     assert_eq!(report(&mut engine, &results, "t", 10), ["t3"]);
 }
+
+/// With proofs on, every window firing of a rule set over each window leaves a proof naming the
+/// window and the report time, and resting on the window's content
+#[test]
+fn rules_over_each_window_leave_a_proof_per_firing() {
+    let rules = r#"
+RULE { ?t <http://test/stale> <http://test/yes> } WHERE {
+  ?t <http://test/used> ?j NOT { ?t <http://test/read> ?r } }"#;
+    let (mut engine, results) =
+        build_with(ONE_WINDOW, rules, |b| b.enable_srl_proofs()).expect("builds");
+    used(&mut engine, "t2", 1);
+    assert_eq!(report(&mut engine, &results, "t", 10), ["t2"]);
+    let proofs = engine.srl_proofs();
+    let proof = proofs
+        .iter()
+        .find(|p| p.proof.contains("pe:rule 1"))
+        .unwrap_or_else(|| panic!("a proof of the firing: {proofs:?}"));
+    assert!(
+        proof.window.as_deref().is_some_and(|w| w.ends_with("used")),
+        "{proof:?}"
+    );
+    assert!(
+        proof.proof.contains("pe:fact \"the window's content\""),
+        "{}",
+        proof.proof
+    );
+    assert!(proof.proof.contains("srlp:negation"), "{}", proof.proof);
+    assert!(
+        engine.srl_proofs().is_empty(),
+        "taking proofs empties the log"
+    );
+}
+
+/// Rules across windows leave one proof per report; asking for proofs keeps even triple
+/// patterns with the SPARQL 1.2 RL engine, so incremental reasoning is refused
+#[test]
+fn rules_across_windows_leave_a_proof_per_report() {
+    let rules = r#"
+RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE {
+  WINDOW :used { ?t <http://test/used> ?j }
+  WINDOW :reads { ?t <http://test/read> ?r } }"#;
+    let (mut engine, results) =
+        build_with(STALE_QUERY, rules, |b| b.enable_srl_proofs()).expect("builds");
+    used(&mut engine, "t1", 1);
+    read(&mut engine, "stream2", "t1", 2);
+    assert_eq!(report(&mut engine, &results, "t", 10), ["t1"]);
+    let proofs = engine.srl_proofs();
+    let proof = proofs
+        .iter()
+        .find(|p| p.proof.contains("pe:rule 1"))
+        .unwrap_or_else(|| panic!("a proof of the report: {proofs:?}"));
+    assert_eq!(proof.window, None);
+    assert!(
+        proof
+            .proof
+            .contains("pe:fact \"the windows and static data\""),
+        "{}",
+        proof.proof
+    );
+    let refused = build_with(STALE_QUERY, rules, |b| {
+        b.enable_srl_proofs()
+            .set_cross_window_reasoning_mode(CrossWindowReasoningMode::Incremental)
+    })
+    .err()
+    .expect("incremental reasoning writes no proofs");
+    assert!(refused.contains("proofs"), "{refused}");
+}

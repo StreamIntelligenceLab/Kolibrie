@@ -725,9 +725,14 @@ pub(crate) fn lower_srl(
     stratification: Stratification,
     windows: &RuleWindows,
     dict: &SharedTerms,
+    proofs: bool,
 ) -> Result<LoweredSrl, String> {
     n3::srl::wellformed::check(set).map_err(|error| format!("SPARQL 1.2 RL rules: {error}"))?;
-    if let Some(reason) = srl_from_scratch_reason(set) {
+    // Only the SPARQL 1.2 RL engine writes proofs, so asking for them keeps the rules there
+    let reason = srl_from_scratch_reason(set).or_else(|| {
+        proofs.then(|| "proofs, which only the SPARQL 1.2 RL engine writes".to_string())
+    });
+    if let Some(reason) = reason {
         let rules = place_in_windows(set, &mut |window, predicate| {
             windows
                 .reject_run_together(predicate)

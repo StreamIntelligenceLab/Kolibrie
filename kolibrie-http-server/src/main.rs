@@ -235,6 +235,9 @@ struct SrlReasonRequest {
     data: String,
     #[serde(default)]
     strategy: Option<String>,
+    /// Whether the response carries a proof of the inference graph
+    #[serde(default)]
+    proof: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,6 +248,9 @@ struct SrlReasonResponse {
     /// Rule numbers, from 1, per stratum; for chain stratification, per rank
     strata: Vec<Vec<usize>>,
     execution_time_ms: f64,
+    /// A `pe:` proof of the inference graph, when the request asks for one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1483,6 +1489,29 @@ mod tests {
     }
 
     #[test]
+    fn srl_reason_returns_a_proof_when_asked() {
+        let request = |proof: bool| {
+            serde_json::json!({
+                "rules": "PREFIX : <http://example/>\n\
+                          RULE { ?x :q 1 } WHERE { ?x :p ?y NOT { ?x :r ?y } }",
+                "data": "PREFIX : <http://example/>\n:a :p 1 .",
+                "proof": proof
+            })
+            .to_string()
+        };
+        let body = |response: String| -> serde_json::Value {
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap()
+        };
+        let proved = body(super::handle_srl_reason(&request(true)));
+        let proof = proved["proof"].as_str().expect("a proof");
+        assert!(proof.contains("pe:rule 1"), "{proof}");
+        assert!(proof.contains("pe:fact \"the request's data\""), "{proof}");
+        assert!(proof.contains("srlp:negation"), "{proof}");
+        let plain = body(super::handle_srl_reason(&request(false)));
+        assert!(plain.get("proof").is_none(), "{plain}");
+    }
+
+    #[test]
     fn srl_reason_reports_an_unstratifiable_rule_set() {
         let body = serde_json::json!({
             "rules": "PREFIX : <http://example/> RULE { ?s :p 1 } WHERE { ?s :d 0 NOT { ?s :p 1 } }"
@@ -2292,18 +2321,29 @@ fn handle_srl_reason(body: &str) -> String {
             }
         };
         let mut reasoner = n3::srl::SrlReasoner::new();
+        if req.proof {
+            reasoner.enable_proofs();
+            reasoner.set_source_label("the request's data");
+        }
         reasoner.load(&n3::srl::parse_turtle(&req.data, None)?)?;
         reasoner.infer_with(&set, stratification)?;
         let inferred = reasoner.inferred_statements();
-        Ok::<_, n3::N3Error>((n3::srl::output::ntriples(&inferred), inferred.len(), strata))
+        let proof = req.proof.then(|| reasoner.proof());
+        Ok::<_, n3::N3Error>((
+            n3::srl::output::ntriples(&inferred),
+            inferred.len(),
+            strata,
+            proof,
+        ))
     })();
     match reasoned {
-        Ok((triples, count, strata)) => {
+        Ok((triples, count, strata, proof)) => {
             let response = SrlReasonResponse {
                 triples,
                 count,
                 strata,
                 execution_time_ms: started.elapsed().as_secs_f64() * 1000.0,
+                proof,
             };
             json_response(&serde_json::to_string(&response).unwrap_or_default())
         }

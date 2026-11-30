@@ -84,6 +84,15 @@ impl RowPlan {
         })
     }
 
+    /// A row as a binding of its variables
+    pub(crate) fn binding(&self, row: &[u32]) -> shared::terms::Binding {
+        self.names
+            .iter()
+            .cloned()
+            .zip(row.iter().copied())
+            .collect()
+    }
+
     /// The column holding a variable, if a premise binds it
     pub(crate) fn column(&self, name: &str) -> Option<usize> {
         self.names.iter().position(|n| n == name)

@@ -20,7 +20,7 @@ use crate::rsp_engine::cross_window_rules::{
 };
 use crate::rsp_engine::{
     CrossWindowReasoningMode, OperationMode, OutputStage, QueryExecutionMode, RSPEngine,
-    RSPQueryPlan, RSPWindow, ResultConsumer,
+    RSPQueryPlan, RSPWindow, ResultConsumer, SrlProofLog,
 };
 use crate::streamertail_optimizer::{
     build_logical_plan, build_logical_plan_from_group, condition_from_filter_with_resolver,
@@ -38,7 +38,7 @@ use shared::triple::Triple;
 use std::any::TypeId;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// RSP Query configuration extracted from parsed RSP-QL
 #[derive(Debug)]
@@ -142,6 +142,7 @@ pub struct RSPBuilder<'a, I, O> {
     cross_window_reasoning_mode: Option<CrossWindowReasoningMode>,
     srl_rules: Option<&'a str>,
     srl_stratification: Stratification,
+    srl_proofs: bool,
 }
 
 impl<I, O> Debug for RSPBuilder<'_, I, O> {
@@ -191,6 +192,7 @@ where
             cross_window_reasoning_mode: None,
             srl_rules: None,
             srl_stratification: Stratification::Spec,
+            srl_proofs: false,
         }
     }
 
@@ -237,6 +239,15 @@ where
         stratification: Stratification,
     ) -> RSPBuilder<'a, I, O> {
         self.srl_stratification = stratification;
+        self
+    }
+
+    /// Keeps a `pe:` proof of every run of the SPARQL 1.2 RL rule set, which
+    /// [`RSPEngine::srl_proofs`] hands out. Rules across windows are then always derived from
+    /// scratch on every report, as only the SPARQL 1.2 RL engine writes proofs, so `build` refuses
+    /// [`CrossWindowReasoningMode::Incremental`] with them.
+    pub fn enable_srl_proofs(mut self) -> RSPBuilder<'a, I, O> {
+        self.srl_proofs = true;
         self
     }
 
@@ -499,11 +510,13 @@ where
             None => (rules, None),
         };
         let stratification = self.srl_stratification;
+        let proof_log: Option<SrlProofLog> =
+            (self.srl_proofs && self.srl_rules.is_some()).then(|| Arc::new(Mutex::new(Vec::new())));
         let (srl_per_window, cross_window_srl) = match self.srl_rules.take() {
             Some(text) => {
                 let set = parse_srl(text, &query_windows)?;
                 if has_windows(&set) {
-                    (None, Some((set, stratification)))
+                    (None, Some((set, stratification, proof_log.clone())))
                 } else {
                     // Refused here rather than on the first report
                     match stratification {
@@ -556,6 +569,9 @@ where
                 "SPARQL 1.2 RL rules over each window currently require the SimpleR2R operator",
             )?;
             simple.set_srl_rules(set, stratification);
+            if let Some(log) = &proof_log {
+                simple.keep_srl_proofs(log.clone());
+            }
         }
 
         let query_config = self.parse_rsp_ql_query(rsp_ql_query, cross_window)?;
@@ -582,5 +598,9 @@ where
             cross_window_srl,
             self.cross_window_reasoning_mode,
         )
+        .map(|mut engine| {
+            engine.srl_proof_log = proof_log;
+            engine
+        })
     }
 }

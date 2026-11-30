@@ -25,7 +25,11 @@ pub fn ntriples(statements: &[Statement]) -> String {
     out
 }
 
-fn write_statement(statement: &Statement, names: &mut HashMap<String, usize>, out: &mut String) {
+pub(crate) fn write_statement(
+    statement: &Statement,
+    names: &mut HashMap<String, usize>,
+    out: &mut String,
+) {
     write_node(&statement.subject, names, out);
     out.push(' ');
     write_node(&statement.predicate, names, out);
@@ -33,7 +37,7 @@ fn write_statement(statement: &Statement, names: &mut HashMap<String, usize>, ou
     write_node(&statement.object, names, out);
 }
 
-fn write_node(node: &Node, names: &mut HashMap<String, usize>, out: &mut String) {
+pub(crate) fn write_node(node: &Node, names: &mut HashMap<String, usize>, out: &mut String) {
     match node {
         Node::Iri(iri) => {
             out.push('<');

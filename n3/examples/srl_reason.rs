@@ -9,14 +9,16 @@
  */
 
 //! Evaluates a SPARQL 1.2 RL rule set over Turtle data and prints the inference graph:
-//! `srl_reason [--strat spec|chains] [--check syntax|wellformed|strat] [--expect FILE] [--timing]
-//! <rules.srl> [data.ttl…]`
+//! `srl_reason [--strat spec|chains] [--check syntax|wellformed|strat] [--expect FILE] [--proof]
+//! [--timing] <rules.srl> [data.ttl…]`
 //!
 //! The output is the inference graph as N-Triples 1.2.
 //!
 //! - `--strat chains` stratifies by chain stratification instead of the specification's
 //!   algorithm, with head blank nodes as Skolem terms of their firing
 //! - `--check` only parses, checks well-formedness, or stratifies, printing nothing
+//! - `--proof` prints a `pe:` proof of the inference graph instead of the graph: every inferred
+//!   triple with the rule step, or the data file, it rests on
 //! - `--expect FILE` compares the inference graph with the Turtle in FILE, up to blank node
 //!   names and with numbers by value, and prints what differs
 //! - `--timing` writes `reasoning_ms=…` to stderr: loading and evaluation, not reading files
@@ -44,6 +46,7 @@ struct Options {
     expect: Option<String>,
     timing: bool,
     chains: bool,
+    proof: bool,
 }
 
 fn file_base(path: &str) -> String {
@@ -55,6 +58,14 @@ fn file_base(path: &str) -> String {
 
 fn read(path: &str) -> Result<String, N3Error> {
     std::fs::read_to_string(path).map_err(|e| N3Error::syntax(format!("cannot read {path}: {e}")))
+}
+
+/// The file name a proof attributes a data file's facts to
+fn label(path: &str) -> String {
+    std::path::Path::new(path).file_name().map_or_else(
+        || path.to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn turtle(path: &str) -> Result<Document, N3Error> {
@@ -72,14 +83,18 @@ fn run(options: &Options) -> Result<Option<String>, N3Error> {
         Some("strat") => return n3::srl::analyze::stratify(&set).map(|_| None),
         _ => {}
     }
-    let documents: Vec<Document> = options
+    let documents: Vec<(String, Document)> = options
         .data
         .iter()
-        .map(|p| turtle(p))
+        .map(|p| turtle(p).map(|d| (label(p), d)))
         .collect::<Result<_, _>>()?;
     let started = Instant::now();
     let mut reasoner = SrlReasoner::new();
-    for document in &documents {
+    if options.proof {
+        reasoner.enable_proofs();
+    }
+    for (label, document) in &documents {
+        reasoner.set_source_label(label.clone());
         reasoner.load(document)?;
     }
     let stratification = if options.chains {
@@ -93,6 +108,9 @@ fn run(options: &Options) -> Result<Option<String>, N3Error> {
             "reasoning_ms={:.3}",
             started.elapsed().as_secs_f64() * 1000.0
         );
+    }
+    if options.proof {
+        return Ok(Some(reasoner.proof()));
     }
     let inferred = reasoner.inferred_statements();
     if let Some(expected) = &options.expect {
@@ -118,6 +136,7 @@ fn parse_options() -> Result<Options, String> {
             "--check" => options.check = Some(args.next().ok_or("--check takes a mode")?),
             "--expect" => options.expect = Some(args.next().ok_or("--expect takes a file")?),
             "--timing" => options.timing = true,
+            "--proof" => options.proof = true,
             "--strat" => match args.next().as_deref() {
                 Some("spec") => options.chains = false,
                 Some("chains") => options.chains = true,
@@ -145,7 +164,7 @@ fn main() -> ExitCode {
             eprintln!("{message}");
             eprintln!(
                 "usage: srl_reason [--strat spec|chains] [--check syntax|wellformed|strat] \
-                 [--expect FILE] [--timing] <rules.srl> [data.ttl…]"
+                 [--expect FILE] [--proof] [--timing] <rules.srl> [data.ttl…]"
             );
             return ExitCode::from(2);
         }

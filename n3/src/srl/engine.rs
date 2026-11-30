@@ -36,7 +36,7 @@ const SCAN_LIMIT: usize = 64;
 
 /// One step of a compiled rule body, evaluated in source order
 #[derive(Debug, Clone)]
-enum Step {
+pub(crate) enum Step {
     Match(Vec<Atom>),
     Filter(Expr),
     Assign(String, Expr),
@@ -53,10 +53,10 @@ enum Step {
 
 /// A rule compiled against the term store
 #[derive(Debug)]
-struct Compiled {
-    ground: bool,
-    steps: Vec<Step>,
-    head: Vec<Atom>,
+pub(crate) struct Compiled {
+    pub(crate) ground: bool,
+    pub(crate) steps: Vec<Step>,
+    pub(crate) head: Vec<Atom>,
     /// The rule as a join over rows of ids, when its body is triple patterns and filters
     rows: Option<Rows>,
 }
@@ -82,7 +82,7 @@ impl Solution for RowSolution<'_> {
 
 /// Where a semi-naive round seeds a rule: one top-level atom, matched against the new facts
 #[derive(Clone, Copy)]
-struct Seed<'d> {
+pub(crate) struct Seed<'d> {
     step: usize,
     atom: usize,
     delta: Delta<'d>,
@@ -120,7 +120,7 @@ pub struct SrlReasoner {
     evaluation: Graph,
     /// The base graph alone, built when a rule matches it with GROUND
     base: Option<Graph>,
-    inferred: Vec<Triple>,
+    pub(crate) inferred: Vec<Triple>,
     context: MatchContext,
     fresh: usize,
     /// The witnesses each firing gave its head blank nodes, by rule and solution, when blank
@@ -128,6 +128,34 @@ pub struct SrlReasoner {
     skolems: Option<Skolems>,
     /// Budgets for [`SrlReasoner::infer`]
     pub limits: Limits,
+    /// What a proof needs, kept only once [`SrlReasoner::enable_proofs`] is called
+    pub(crate) proofs: Option<Proofs>,
+}
+
+/// What a proof of a run needs: how each inferred triple was first derived, where input facts
+/// came from, and the rules as compiled and stratified
+#[derive(Debug, Default)]
+pub(crate) struct Proofs {
+    /// Each inferred triple's rule, by index, and the solution it fired with
+    pub(crate) derivations: HashMap<Triple, (usize, Binding)>,
+    /// The source label of each input fact loaded with one
+    pub(crate) labels: HashMap<Triple, String>,
+    /// The label facts are attributed to as they are loaded
+    pub(crate) source_label: String,
+    /// The triples of the rule set's DATA blocks
+    pub(crate) data: HashSet<Triple>,
+    /// The last rule set evaluated, as written, compiled, and stratified
+    pub(crate) run: Option<ProvedRun>,
+}
+
+/// A rule set as it was evaluated, for writing a proof of its run
+#[derive(Debug)]
+pub(crate) struct ProvedRun {
+    pub(crate) set: RuleSet,
+    pub(crate) rules: Vec<Compiled>,
+    pub(crate) run: Run,
+    /// Each rule's stratum, or rank under chain stratification
+    pub(crate) strata: Vec<usize>,
 }
 
 impl SrlReasoner {
@@ -152,6 +180,22 @@ impl SrlReasoner {
             .set((millis.div_euclid(1000), millis.rem_euclid(1000) as u32));
     }
 
+    /// Keeps what a proof of the next run needs; call it before loading, so input facts keep their
+    /// source labels
+    pub fn enable_proofs(&mut self) {
+        self.proofs.get_or_insert_with(|| Proofs {
+            source_label: "the base graph".to_string(),
+            ..Proofs::default()
+        });
+    }
+
+    /// Names the source the facts loaded next come from, as a proof attributes them
+    pub fn set_source_label(&mut self, label: impl Into<String>) {
+        if let Some(proofs) = self.proofs.as_mut() {
+            proofs.source_label = label.into();
+        }
+    }
+
     /// Adds a document's statements to the base graph
     ///
     /// # Errors
@@ -165,6 +209,12 @@ impl SrlReasoner {
                 )));
             }
             let triple = self.store.encode_statement(statement);
+            if let Some(proofs) = self.proofs.as_mut() {
+                proofs
+                    .labels
+                    .entry(triple.clone())
+                    .or_insert_with(|| proofs.source_label.clone());
+            }
             self.evaluation.insert(triple);
         }
         Ok(())
@@ -255,6 +305,7 @@ impl SrlReasoner {
                     self.saturate(&rules, &starting, &active, &run)
                 });
                 self.skolems = None;
+                self.keep_for_proof(set, rules, run, ranks);
                 result.map(|()| self.inferred.as_slice())
             }
         }
@@ -270,14 +321,39 @@ impl SrlReasoner {
         strata: &[Stratum],
     ) -> Result<&[Triple], N3Error> {
         let (rules, run) = self.prepare(set)?;
-        for stratum in strata {
+        let mut levels = vec![0; rules.len()];
+        for (level, stratum) in strata.iter().enumerate() {
+            for &index in stratum.once.iter().chain(&stratum.general) {
+                levels[index] = level;
+            }
+        }
+        let result = strata.iter().try_for_each(|stratum| {
             for &index in &stratum.once {
                 let solutions = self.solutions(&rules[index], None, &run);
                 self.fire(index, &rules[index], solutions, &run)?;
             }
-            self.saturate(&rules, &stratum.general, &stratum.general, &run)?;
+            self.saturate(&rules, &stratum.general, &stratum.general, &run)
+        });
+        self.keep_for_proof(set, rules, run, levels);
+        result.map(|()| self.inferred.as_slice())
+    }
+
+    /// Keeps a rule set as evaluated, when proofs are on
+    fn keep_for_proof(
+        &mut self,
+        set: &RuleSet,
+        rules: Vec<Compiled>,
+        run: Run,
+        strata: Vec<usize>,
+    ) {
+        if let Some(proofs) = self.proofs.as_mut() {
+            proofs.run = Some(ProvedRun {
+                set: set.clone(),
+                rules,
+                run,
+                strata,
+            });
         }
-        Ok(&self.inferred)
     }
 
     /// Checks and compiles a rule set and adds its DATA triples
@@ -298,6 +374,9 @@ impl SrlReasoner {
         });
         for statement in &set.data {
             let triple = self.store.encode_statement(statement);
+            if let Some(proofs) = self.proofs.as_mut() {
+                proofs.data.insert(triple.clone());
+            }
             if self.evaluation.insert(triple.clone()) {
                 self.inferred.push(triple);
             }
@@ -327,7 +406,7 @@ impl SrlReasoner {
     ) -> Result<(), N3Error> {
         let mut since = self.evaluation.order.len();
         for &index in starting {
-            if self.fire_rows(&rules[index], None, run)? {
+            if self.fire_rows(index, &rules[index], None, run)? {
                 continue;
             }
             let solutions = self.solutions(&rules[index], None, run);
@@ -358,7 +437,7 @@ impl SrlReasoner {
             };
             for &index in general {
                 let rule = &rules[index];
-                if self.fire_rows(rule, Some(delta), run)? {
+                if self.fire_rows(index, rule, Some(delta), run)? {
                     continue;
                 }
                 // A solution found twice gives the same triples, unless its blank nodes are
@@ -384,6 +463,7 @@ impl SrlReasoner {
     /// rule has no row plan
     fn fire_rows(
         &mut self,
+        index: usize,
         rule: &Compiled,
         delta: Option<Delta<'_>>,
         run: &Run,
@@ -402,6 +482,7 @@ impl SrlReasoner {
             None => join.solutions(&rows.plan, Delta::Facts(&[]), true),
         };
         let mut out = Vec::new();
+        let mut kept_rows = Vec::new();
         for row in solutions {
             let solution = RowSolution {
                 plan: &rows.plan,
@@ -412,17 +493,30 @@ impl SrlReasoner {
                     .is_some_and(|v| ebv(&v) == Ok(true))
             });
             if kept {
-                out.extend(rows.plan.conclusion(&row));
+                let origin = kept_rows.len();
+                out.extend(rows.plan.conclusion(&row).into_iter().map(|t| (t, origin)));
+                kept_rows.push(row);
             }
         }
-        self.commit(out)?;
+        self.commit(index, out, |origin| rows.plan.binding(&kept_rows[origin]))?;
         Ok(true)
     }
 
-    /// Adds new triples to the evaluation graph and the inference graph
-    fn commit(&mut self, triples: Vec<Triple>) -> Result<(), N3Error> {
-        for triple in triples {
+    /// Adds new triples, each with the solution of rule `rule` it came from, to the evaluation
+    /// graph and the inference graph, recording how each was derived when proofs are on
+    fn commit(
+        &mut self,
+        rule: usize,
+        triples: Vec<(Triple, usize)>,
+        solution: impl Fn(usize) -> Binding,
+    ) -> Result<(), N3Error> {
+        for (triple, origin) in triples {
             if self.evaluation.insert(triple.clone()) {
+                if let Some(proofs) = self.proofs.as_mut() {
+                    proofs
+                        .derivations
+                        .insert(triple.clone(), (rule, solution(origin)));
+                }
                 self.inferred.push(triple);
             }
         }
@@ -443,7 +537,7 @@ impl SrlReasoner {
     ) -> Result<(), N3Error> {
         let prefix = format!("_:kolibrie-srl-{}-.e", run.nonce);
         let mut out = Vec::new();
-        for binding in &solutions {
+        for (origin, binding) in solutions.iter().enumerate() {
             let firing = (index, key(binding));
             let mut witnesses = self
                 .skolems
@@ -466,17 +560,20 @@ impl SrlReasoner {
                 else {
                     continue;
                 };
-                out.push(Triple {
-                    subject,
-                    predicate,
-                    object,
-                });
+                out.push((
+                    Triple {
+                        subject,
+                        predicate,
+                        object,
+                    },
+                    origin,
+                ));
             }
             if let Some(memo) = self.skolems.as_mut() {
                 memo.insert(firing, witnesses);
             }
         }
-        self.commit(out)
+        self.commit(index, out, |origin| solutions[origin].clone())
     }
 
     /// The solutions of a rule body, every one when `seed` is absent
@@ -484,7 +581,7 @@ impl SrlReasoner {
         self.run_steps(&rule.steps, rule.ground, vec![Binding::new()], seed, run)
     }
 
-    fn run_steps(
+    pub(crate) fn run_steps(
         &mut self,
         steps: &[Step],
         ground: bool,
@@ -748,7 +845,8 @@ fn row_plan(steps: &[Step], head: &[Atom]) -> Option<Rows> {
 }
 
 /// What one evaluation run shares: the base IRI, its instant and its blank node scope
-struct Run {
+#[derive(Debug)]
+pub(crate) struct Run {
     base: Option<String>,
     now: String,
     nonce: String,

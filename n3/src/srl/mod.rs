@@ -16,6 +16,7 @@ mod engine;
 mod expr;
 pub mod iso;
 pub mod output;
+mod proof;
 mod value;
 mod vars;
 pub mod wellformed;

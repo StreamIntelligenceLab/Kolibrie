@@ -67,6 +67,9 @@ pub enum OperationMode {
     MultiThread,
 }
 
+pub use crate::rsp::simple_r2r::SrlProof;
+pub(crate) use crate::rsp::simple_r2r::SrlProofLog;
+
 /// How derived facts are maintained as windows advance
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrossWindowReasoningMode {
@@ -153,7 +156,11 @@ enum CrossWindowProgram {
     /// SPARQL 1.2 RL rules over window-annotated predicates, with constructs such as negation or
     /// aggregation that expiration-time reasoning cannot maintain, so the SPARQL 1.2 RL engine
     /// evaluates them again from scratch on every report
-    Srl(n3::srl::RuleSet, n3::srl::Stratification),
+    Srl(
+        n3::srl::RuleSet,
+        n3::srl::Stratification,
+        Option<SrlProofLog>,
+    ),
 }
 
 impl CrossWindowProgram {
@@ -162,7 +169,7 @@ impl CrossWindowProgram {
             CrossWindowProgram::None => 0,
             CrossWindowProgram::Datalog(rules) => rules.len(),
             CrossWindowProgram::N3(document) => document.statements.len(),
-            CrossWindowProgram::Srl(rules, _) => rules.rules.len(),
+            CrossWindowProgram::Srl(rules, ..) => rules.rules.len(),
         }
     }
 }
@@ -320,6 +327,7 @@ macro_rules! create_window_processor {
             store.materialize();
 
             if let Some(simple_r2r) = store.as_any_mut().downcast_mut::<SimpleR2R>() {
+                simple_r2r.file_srl_proof(&$window_iri, ts as u64);
                 $latest_hybrid_results.lock().unwrap().insert(
                     $window_iri.clone(),
                     simple_r2r.last_hybrid_results().clone(),
@@ -427,6 +435,8 @@ where
     cross_window_reasoning_mode: CrossWindowReasoningMode,
     hybrid_seed_registry: Arc<Mutex<SeedRegistry>>,
     latest_hybrid_results: Arc<Mutex<HashMap<String, HashMap<Triple, HybridProbabilityResult>>>>,
+    /// Proofs of the SPARQL 1.2 RL rules' runs, when the builder asked for them
+    srl_proof_log: Option<SrlProofLog>,
 }
 
 impl<I, O> Debug for RSPEngine<I, O>
@@ -472,7 +482,11 @@ where
         sparql_rules: Vec<String>,
         cross_window_rules: Option<&str>,
         cross_window_sparql_rules: Vec<String>,
-        cross_window_srl: Option<(n3::srl::RuleSet, n3::srl::Stratification)>,
+        cross_window_srl: Option<(
+            n3::srl::RuleSet,
+            n3::srl::Stratification,
+            Option<SrlProofLog>,
+        )>,
         cross_window_reasoning_mode: Option<CrossWindowReasoningMode>,
     ) -> Result<RSPEngine<I, O>, String> {
         let mut store = r2r;
@@ -545,13 +559,13 @@ where
             }
             let others = cross_window_rules.is_some() || !cross_window_sparql_rules.is_empty();
             match cross_window_srl
-                .map(|(set, stratification)| {
-                    lower_srl(&set, stratification, &windows, dict)
-                        .map(|lowered| (lowered, stratification))
+                .map(|(set, stratification, proofs)| {
+                    lower_srl(&set, stratification, &windows, dict, proofs.is_some())
+                        .map(|lowered| (lowered, stratification, proofs))
                 })
                 .transpose()?
             {
-                Some((LoweredSrl::FromScratch { rules: srl, reason }, stratification)) => {
+                Some((LoweredSrl::FromScratch { rules: srl, reason }, stratification, proofs)) => {
                     if others {
                         return Err(format!(
                             "cross-window SPARQL 1.2 RL rules using {reason} cannot be combined \
@@ -567,9 +581,9 @@ where
                              them again on every report"
                         ));
                     }
-                    cross_window_program = CrossWindowProgram::Srl(srl, stratification);
+                    cross_window_program = CrossWindowProgram::Srl(srl, stratification, proofs);
                 }
-                Some((LoweredSrl::Datalog(lowered), _)) => {
+                Some((LoweredSrl::Datalog(lowered), ..)) => {
                     if matches!(cross_window_program, CrossWindowProgram::N3(_)) {
                         return Err(
                             "cross-window SPARQL 1.2 RL rules cannot be combined with cross-window \
@@ -708,6 +722,7 @@ where
             cross_window_reasoning_mode,
             hybrid_seed_registry: Arc::new(Mutex::new(SeedRegistry::new())),
             latest_hybrid_results: Arc::new(Mutex::new(HashMap::new())),
+            srl_proof_log: None,
         };
 
         match operation_mode {
@@ -1174,6 +1189,16 @@ where
         }
     }
 
+    /// Takes the proofs of the SPARQL 1.2 RL rule set's runs since the last call, oldest first:
+    /// one per window firing for rules over each window, one per report for rules across windows.
+    /// Empty unless [`RSPBuilder::enable_srl_proofs`] was called.
+    pub fn srl_proofs(&self) -> Vec<SrlProof> {
+        self.srl_proof_log
+            .as_ref()
+            .map(|log| std::mem::take(&mut *log.lock().unwrap()))
+            .unwrap_or_default()
+    }
+
     /// Flushes every window, closes the output, and waits for the results
     pub fn stop(&mut self) {
         for window in &mut self.windows {
@@ -1611,6 +1636,7 @@ fn n3_sds_plus(
 fn srl_sds_plus(
     rules: &n3::srl::RuleSet,
     stratification: n3::srl::Stratification,
+    proofs: Option<&SrlProofLog>,
     sds: &Sds,
     dict: &SharedTerms,
     current_time: u64,
@@ -1620,7 +1646,19 @@ fn srl_sds_plus(
     for (triple, _expiry) in translate_sds_to_datalog(sds, dict, current_time) {
         db.add_triple(triple);
     }
-    if let Err(stopped) = db.materialize_srl_rules(rules, stratification) {
+    let ran = match proofs {
+        Some(log) => db
+            .materialize_srl_proved(rules, stratification, "the windows and static data")
+            .map(|(_, proof)| {
+                log.lock().unwrap().push(SrlProof {
+                    time: current_time,
+                    window: None,
+                    proof,
+                })
+            }),
+        None => db.materialize_srl_rules(rules, stratification).map(|_| ()),
+    };
+    if let Err(stopped) = ran {
         error!("Cross-window SPARQL 1.2 RL reasoning derived nothing at {current_time}: {stopped}");
     }
     translate_datalog_back(&db.query_default_triples(None, None, None), dict, sds)
@@ -1674,9 +1712,16 @@ fn emit_cross_window_results<O>(
             let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
             n3_sds_plus(document, &sds, dict, latest.valid_at)
         }
-        (CrossWindowProgram::Srl(rules, stratification), _) => {
+        (CrossWindowProgram::Srl(rules, stratification, proofs), _) => {
             let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
-            srl_sds_plus(rules, *stratification, &sds, dict, latest.valid_at)
+            srl_sds_plus(
+                rules,
+                *stratification,
+                proofs.as_ref(),
+                &sds,
+                dict,
+                latest.valid_at,
+            )
         }
         (CrossWindowProgram::Datalog(rules), CrossWindowReasoningMode::Incremental) => {
             let mut state = previous_sds_plus.lock().unwrap();

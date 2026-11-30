@@ -10,7 +10,7 @@
 
 //! The parsed form of a SPARQL 1.2 RL rule set: rules, data blocks and expressions
 
-use super::{Node, Statement};
+use super::{Node, Statement, XSD_BOOLEAN, XSD_DECIMAL, XSD_DOUBLE, XSD_INTEGER};
 
 /// A rule set as written, after prefixes and the base are resolved
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -193,4 +193,79 @@ pub enum Expr {
     Function(String, Vec<Expr>),
     /// `<<( s p o )>>`
     Triple(Box<Expr>, Box<Expr>, Box<Expr>),
+}
+
+impl std::fmt::Display for BinaryOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            BinaryOp::Eq => "=",
+            BinaryOp::NotEq => "!=",
+            BinaryOp::Lt => "<",
+            BinaryOp::Gt => ">",
+            BinaryOp::Le => "<=",
+            BinaryOp::Ge => ">=",
+            BinaryOp::Add => "+",
+            BinaryOp::Subtract => "-",
+            BinaryOp::Multiply => "*",
+            BinaryOp::Divide => "/",
+        })
+    }
+}
+
+/// The expression in SPARQL syntax, every operation in brackets
+impl std::fmt::Display for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |items: &[Expr]| {
+            items
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match self {
+            Expr::Var(name) => write!(f, "?{name}"),
+            Expr::Const(node) => match node {
+                // Numbers and booleans as SPARQL writes them bare
+                Node::Literal {
+                    lexical,
+                    datatype: Some(datatype),
+                    language: None,
+                } if [XSD_INTEGER, XSD_DECIMAL, XSD_DOUBLE, XSD_BOOLEAN]
+                    .contains(&datatype.as_str())
+                    && super::super::parser::srl::is_bare_literal(lexical, datatype) =>
+                {
+                    f.write_str(lexical)
+                }
+                other => write!(f, "{other}"),
+            },
+            Expr::Or(a, b) => write!(f, "({a} || {b})"),
+            Expr::And(a, b) => write!(f, "({a} && {b})"),
+            Expr::Not(a) => write!(f, "!{a}"),
+            Expr::Negate(a) => write!(f, "-{a}"),
+            Expr::Plus(a) => write!(f, "+{a}"),
+            Expr::Binary(op, a, b) => write!(f, "({a} {op} {b})"),
+            Expr::In {
+                value,
+                list: items,
+                negated,
+            } => {
+                let not = if *negated { "NOT " } else { "" };
+                write!(f, "({value} {not}IN ({}))", list(items))
+            }
+            Expr::Builtin(name, arguments) => write!(f, "{name}({})", list(arguments)),
+            Expr::Function(iri, arguments) => write!(f, "<{iri}>({})", list(arguments)),
+            Expr::Triple(s, p, o) => write!(f, "<<( {s} {p} {o} )>>"),
+        }
+    }
+}
+
+impl std::fmt::Display for AggregateFunction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AggregateFunction::Count => "COUNT",
+            AggregateFunction::Min => "MIN",
+            AggregateFunction::Max => "MAX",
+            AggregateFunction::Sum => "SUM",
+        })
+    }
 }

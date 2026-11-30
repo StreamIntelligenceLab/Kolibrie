@@ -112,6 +112,33 @@ impl KolibrieDB {
         set: &RuleSet,
         stratification: Stratification,
     ) -> Result<Vec<Triple>, N3Error> {
+        self.run_srl(set, stratification, None)
+            .map(|(triples, _)| triples)
+    }
+
+    /// [`Self::materialize_srl_triples`], with a `pe:` proof of what the rule set inferred that
+    /// attributes the store's triples to `source`
+    ///
+    /// # Errors
+    /// As [`Self::materialize_srl_rules`]
+    pub fn materialize_srl_proved(
+        &mut self,
+        set: &RuleSet,
+        stratification: Stratification,
+        source: &str,
+    ) -> Result<(Vec<Triple>, String), N3Error> {
+        self.run_srl(set, stratification, Some(source))
+            .map(|(triples, proof)| (triples, proof.unwrap_or_default()))
+    }
+
+    /// Runs a rule set over the store and adds what it infers, with a proof when `proof` names
+    /// the source to attribute the store's triples to
+    fn run_srl(
+        &mut self,
+        set: &RuleSet,
+        stratification: Stratification,
+        proof: Option<&str>,
+    ) -> Result<(Vec<Triple>, Option<String>), N3Error> {
         let mut terms = self.dictionary.write();
         let mut store = TermStore::new();
         store.dictionary = std::mem::take(&mut *terms);
@@ -123,9 +150,14 @@ impl KolibrieDB {
         // The reasoner reads triple terms as its own formulas, put back as stored afterwards
         let restored = triple_terms_as_formulas(&mut index, &mut store, &quoted);
         let mut reasoner = SrlReasoner::with_store(store);
+        if let Some(source) = proof {
+            reasoner.enable_proofs();
+            reasoner.set_source_label(source);
+        }
         reasoner.adopt_facts(index);
         let ran = reasoner.infer_with(set, stratification).map(|_| ());
         let new = reasoner.inferred().to_vec();
+        let written = proof.map(|_| reasoner.proof());
         let triples = ran.map(|()| {
             Storable::new(&mut reasoner.store)
                 .with_triple_terms(&mut quoted)
@@ -147,10 +179,11 @@ impl KolibrieDB {
         for (prefix, iri) in &set.prefixes {
             self.prefixes.insert(prefix.clone(), iri.clone());
         }
-        Ok(triples
+        let added = triples
             .into_iter()
             .filter(|triple| self.insert_triple(triple))
-            .collect())
+            .collect();
+        Ok((added, written))
     }
 }
 

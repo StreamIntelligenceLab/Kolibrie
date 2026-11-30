@@ -8,6 +8,7 @@ Added
 - The `srl_reason` example evaluates a rule set from the command line and compares its inference graph with an expected one
 - `RSPBuilder::add_srl_rules` runs SPARQL 1.2 RL rule sets in the RSP engine: with `WINDOW :w { … }` blocks in rule bodies and heads they reason across windows, incrementally when they are triple patterns only and from scratch on every report when they use FILTER, NOT, GROUP, SET, GROUND, DATA or new terms in a head; without them they run on each window's content. `RSPBuilder::set_srl_stratification` chooses chain stratification
 - `n3::srl::parse_ruleset_with_windows` reads rule sets with `WINDOW` blocks, and `KolibrieDB::materialize_srl_triples` returns the triples a rule set added
+- Proofs of SPARQL 1.2 RL inference in the `pe:` vocabulary N3 proofs use: `SrlReasoner::enable_proofs` and `proof` write one step per inferred triple with its rule, solution and the triples it matched, down to the input facts and their sources, with `srlp:` evidence for negation, groups, assignments, filters and strata; `srl_reason --proof` prints one, `POST /srl/reason` returns one with `"proof": true`, `KolibrieDB::materialize_srl_proved` returns one, and `RSPBuilder::enable_srl_proofs` makes `RSPEngine::srl_proofs` hand out one per window firing or cross-window report
 Changed
 - `/rsp/register` and `/rsp-query` say why the engine could not be built, after `RSP_BUILD_FAILED:`
 - `/rsp-query` returns every report of a query across windows, as `/rsp/push` does, instead of only the last
