@@ -3,13 +3,13 @@ Added
 - SPARQL 1.2 RL (SPARQL Rules Language) rule sets: `n3::srl::parse_ruleset` reads them and `n3::srl::SrlReasoner` checks, stratifies and evaluates them over Turtle data, returning the inference graph; every test of the W3C SPARQL 1.2 RL suite passes
 - `KolibrieDB::materialize_srl` and `materialize_srl_rules` add what a SPARQL 1.2 RL rule set infers to the store, so SPARQL queries see it; triple terms are kept as triple terms
 - Chain stratification (`Stratification::Chains`) as an opt-in alternative to the specification's stratification, accepting rule sets whose negation or grouping lies on a cycle no chain of rule applications can close
-- The HTTP server takes a SPARQL 1.2 RL rule set in the `srl` field of `/query` and of `/rsp/register`, with `srl_strategy` choosing chain stratification, has a `POST /srl/reason` route returning the inference graph and its strata, and the playground has a SPARQL RL rule tab its stream queries use too
+- The HTTP server takes a SPARQL 1.2 RL rule set in the `srl` field of `/query`, `/rsp/register` and `/rsp-query`, with `srl_strategy` choosing chain stratification, has a `POST /srl/reason` route returning the inference graph and its strata, and the playground has a SPARQL RL rule tab its stream queries use too
 - The Python `KolibrieDB` has `materialize_srl(rule_set, strategy="spec")`
 - The `srl_reason` example evaluates a rule set from the command line and compares its inference graph with an expected one
 - `RSPBuilder::add_srl_rules` runs SPARQL 1.2 RL rule sets in the RSP engine: with `WINDOW :w { … }` blocks in rule bodies and heads they reason across windows, incrementally when they are triple patterns only and from scratch on every report when they use FILTER, NOT, GROUP, SET, GROUND, DATA or new terms in a head; without them they run on each window's content. `RSPBuilder::set_srl_stratification` chooses chain stratification
 - `n3::srl::parse_ruleset_with_windows` reads rule sets with `WINDOW` blocks, and `KolibrieDB::materialize_srl_triples` returns the triples a rule set added
 Changed
-- `/rsp/register` says why the engine could not be built, after `RSP_BUILD_FAILED:`
+- `/rsp/register` and `/rsp-query` say why the engine could not be built, after `RSP_BUILD_FAILED:`
 - An `N3Error` can also be `NotWellFormed` or `Unstratifiable`, for SPARQL 1.2 RL rule sets the specification gives no outcome
 
 0.3.2

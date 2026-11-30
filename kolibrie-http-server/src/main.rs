@@ -133,6 +133,13 @@ struct RspQueryRequest {
     static_rdf: Option<String>,
     #[serde(default = "default_format")]
     static_format: String,
+    /// A SPARQL 1.2 RL rule set: with `WINDOW` blocks it reasons across windows, otherwise over
+    /// each window's content
+    #[serde(default)]
+    srl: Option<String>,
+    /// `chains` for chain stratification of `srl`; the specification's algorithm otherwise
+    #[serde(default)]
+    srl_strategy: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1335,18 +1342,25 @@ fn execute_rsp_query(body: &str) -> String {
     let start_time = std::time::Instant::now();
     let cleaned_query = strip_hash_comments(&request.query);
 
+    let mut builder = RSPBuilder::new()
+        .add_rsp_ql_query(&cleaned_query)
+        .set_operation_mode(OperationMode::SingleThread)
+        .add_consumer(result_consumer)
+        .add_r2r(r2r)
+        .set_srl_stratification(srl_stratification(request.srl_strategy.as_deref()));
+    if let Some(srl) = request
+        .srl
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        builder = builder.add_srl_rules(srl);
+    }
     let mut engine: kolibrie::rsp_engine::RSPEngine<Triple, Vec<(String, String)>> =
-        match RSPBuilder::new()
-            .add_rsp_ql_query(&cleaned_query)
-            .set_operation_mode(OperationMode::SingleThread)
-            .add_consumer(result_consumer)
-            .add_r2r(r2r)
-            .build()
-        {
+        match builder.build() {
             Ok(e) => e,
-            Err(_e) => {
+            Err(error) => {
                 eprintln!("HTTP_OPERATION_FAILED");
-                return json_error_response("RSP_BUILD_FAILED");
+                return json_error_response(&format!("RSP_BUILD_FAILED: {error}"));
             }
         };
 
@@ -1532,6 +1546,60 @@ mod tests {
             register(serde_json::json!({"query": query, "srl": srl, "srl_strategy": "chains"}));
         assert!(chains.starts_with("HTTP/1.1 200"), "{chains}");
         assert_eq!(sessions, 1);
+    }
+
+    #[test]
+    fn rsp_query_reasons_with_a_cross_window_srl_rule_set() {
+        let srl = "RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE { \
+                   WINDOW :used { ?t <http://test/used> ?j } \
+                   NOT { WINDOW :reads { ?t <http://test/read> ?r } } }";
+        let event = |stream: &str, ts: usize, triple: &str| serde_json::json!({"stream": stream, "timestamp": ts, "ntriples": triple});
+        let events = [
+            event(
+                "stream1",
+                1,
+                "<http://test/t1> <http://test/used> <http://test/j> .",
+            ),
+            event(
+                "stream1",
+                1,
+                "<http://test/t2> <http://test/used> <http://test/j> .",
+            ),
+            event(
+                "stream2",
+                2,
+                "<http://test/t1> <http://test/read> <http://test/r> .",
+            ),
+            event(
+                "stream1",
+                12,
+                "<http://test/t9> <http://test/used> <http://test/j> .",
+            ),
+            event(
+                "stream1",
+                12,
+                "<http://test/t5> <http://test/used> <http://test/j> .",
+            ),
+            event(
+                "stream2",
+                13,
+                "<http://test/t5> <http://test/read> <http://test/r> .",
+            ),
+        ];
+        let body = serde_json::json!({"query": STALE_QUERY, "events": events, "srl": srl});
+        let response = super::execute_rsp_query(&body.to_string());
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        // /rsp-query reports once, at the end: in the last window t9 is used and never read,
+        // while t5 is read in :reads
+        assert!(response.contains("http://test/t9"), "{response}");
+        assert!(!response.contains("http://test/t5"), "{response}");
+        let refused = serde_json::json!({
+            "query": STALE_QUERY,
+            "srl": srl.replace("WINDOW :reads", "WINDOW :nowhere"),
+        });
+        let response = super::execute_rsp_query(&refused.to_string());
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("names no window"), "{response}");
     }
 
     #[test]

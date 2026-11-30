@@ -3191,11 +3191,15 @@ WHERE {
       // Collect events that have ntriples content (log entries)
       const events = rspEvents.filter(e => e.ntriples);
 
+      // SPARQL 1.2 RL rule set, sent only when it holds more than comments and prefixes
+      const srlText = srlEditor ? srlEditor.getValue() : '';
+      const srl = /^\s*(RULE|DATA)\b/im.test(srlText) ? srlText : '';
       const payload = {
         query,
         events,
         static_rdf: staticRdf || undefined,
         static_format: staticFormat,
+        srl: srl || undefined,
       };
 
       const startTime = performance.now();
