@@ -402,6 +402,9 @@ fn execute_request(
 
     match combined.sparql.as_ref() {
         Some(SparqlOperation::Select(query)) => {
+            database
+                .maintain_entailment()
+                .map_err(|error| QueryError::Execution(error.to_string()))?;
             execute_select(query, &prefixes, database).map_err(QueryError::Execution)
         }
         Some(SparqlOperation::Update(update)) => {

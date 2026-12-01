@@ -89,6 +89,18 @@ pub struct DatasetIndex {
     generation: u64,
     #[serde(skip)]
     resets: u64,
+    #[serde(skip)]
+    journal: Option<Journal>,
+}
+
+/// The default-graph insertions and deletions asked of an index since its journal was read
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Journal {
+    /// Each triple asked to be inserted (`true`) or deleted (`false`), in order, whether or not
+    /// the request changed the index
+    pub changes: Vec<(Triple, bool)>,
+    /// Set when the index was cleared, which the changes do not list
+    pub reset: bool,
 }
 
 impl DatasetIndex {
@@ -109,6 +121,28 @@ impl DatasetIndex {
 
     fn record_change(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Starts recording default-graph insertions and deletions, dropping any recorded before
+    pub fn start_journal(&mut self) {
+        self.journal = Some(Journal::default());
+    }
+
+    /// Stops recording, returning what was recorded since it was last read
+    pub fn stop_journal(&mut self) -> Option<Journal> {
+        self.journal.take()
+    }
+
+    /// What was recorded since the journal was started or last read, leaving it recording;
+    /// `None` when no journal is kept
+    pub fn read_journal(&mut self) -> Option<Journal> {
+        self.journal.as_mut().map(std::mem::take)
+    }
+
+    fn journal(&mut self, quad: &Quad, inserted: bool) {
+        if let (Some(journal), GraphId::Default) = (self.journal.as_mut(), quad.graph) {
+            journal.changes.push((quad.triple(), inserted));
+        }
     }
 
     /// Inserts into the default graph
@@ -148,6 +182,7 @@ impl DatasetIndex {
 
     /// Inserts `quad`, creating its graph if needed
     pub fn insert_quad(&mut self, quad: &Quad) -> bool {
+        self.journal(quad, true);
         let named_a_graph = match quad.graph {
             GraphId::Named(graph) => self.named_graphs.insert(graph),
             GraphId::Default => false,
@@ -205,6 +240,7 @@ impl DatasetIndex {
 
     /// Removes `quad`
     pub fn delete_quad(&mut self, quad: &Quad) -> bool {
+        self.journal(quad, false);
         if !self.contains_quad(quad) {
             return false;
         }
@@ -556,6 +592,9 @@ impl DatasetIndex {
         self.gosp.clear();
         self.spog.clear();
         self.named_graphs.clear();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.reset = true;
+        }
         self.resets = self.resets.wrapping_add(1);
         self.record_change();
     }

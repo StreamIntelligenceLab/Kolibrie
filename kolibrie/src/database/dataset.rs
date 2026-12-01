@@ -359,6 +359,7 @@ impl KolibrieDB {
             quoted_triple_store: Arc::new(RwLock::new(merged_quoted_triples)),
             implicit_neural_materialization: self.implicit_neural_materialization,
             training_seed: self.training_seed,
+            entailment: None,
         }
     }
 
