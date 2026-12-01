@@ -20,8 +20,9 @@ use crate::term_order;
 use rayon::prelude::*;
 use shared::dataset_index::{GraphId, GraphTerm, Quad};
 use shared::query::{
-    CombinedQuery, DeleteClause, GroupGraphPattern, InsertClause, LexicalQuadPattern,
-    OrderCondition, SelectQuery, SortDirection, SparqlOperation, UpdateOperation,
+    CombinedQuery, DeleteClause, FilterExpression, GroupGraphPattern, InsertClause,
+    LexicalQuadPattern, OrderCondition, SelectQuery, SortDirection, SparqlOperation,
+    UpdateOperation,
 };
 use shared::quoted_triple_store::is_quoted_triple_id;
 use shared::terms::{BindingRef, Bindings, Term, UNBOUND};
@@ -391,11 +392,17 @@ fn execute_request(
             .map_err(QueryError::Execution);
     }
     if kind == RequestKind::QueryOnly
-        && matches!(combined.sparql.as_ref(), Some(SparqlOperation::Update(_)))
+        && matches!(
+            combined.sparql.as_ref(),
+            Some(SparqlOperation::Update(_) | SparqlOperation::UpdateSequence(_))
+        )
     {
         return Err(QueryError::Unsupported(
             "expected a SPARQL query, found an Update operation".to_string(),
         ));
+    }
+    if let Some(operation) = &combined.sparql {
+        check_supported(operation, database).map_err(QueryError::Unsupported)?;
     }
 
     let prefixes = prepare_extensions(&combined, database).map_err(QueryError::Execution)?;
@@ -408,6 +415,16 @@ fn execute_request(
             execute_update_operation(update, &prefixes, database).map_err(QueryError::Execution)?;
             Ok(Solutions::default())
         }
+        Some(SparqlOperation::UpdateSequence(operations)) => {
+            execute_update_sequence(operations, &prefixes, database)
+                .map_err(QueryError::Execution)?;
+            Ok(Solutions::default())
+        }
+        Some(
+            SparqlOperation::Construct { .. }
+            | SparqlOperation::Ask(_)
+            | SparqlOperation::Describe { .. },
+        ) => unreachable!("check_supported refuses CONSTRUCT, ASK and DESCRIBE"),
         None => Ok(Solutions::default()),
     }
 }
@@ -419,14 +436,25 @@ fn execute_update_request(
 ) -> Result<UpdateSummary, String> {
     let combined = parse_request(sparql, allow_data_aliases)?;
     combined.single_rule()?;
+    if let Some(operation) = &combined.sparql {
+        check_supported(operation, database)?;
+    }
     let prefixes = prepare_extensions(&combined, database)?;
     match combined.sparql.as_ref() {
         Some(SparqlOperation::Update(update)) => {
             execute_update_operation(update, &prefixes, database)
         }
+        Some(SparqlOperation::UpdateSequence(operations)) => {
+            execute_update_sequence(operations, &prefixes, database)
+        }
         Some(SparqlOperation::Select(_)) => {
             Err("expected a SPARQL Update operation, found SELECT".to_string())
         }
+        Some(
+            SparqlOperation::Construct { .. }
+            | SparqlOperation::Ask(_)
+            | SparqlOperation::Describe { .. },
+        ) => Err("expected a SPARQL Update operation, found a query".to_string()),
         None => Err("expected a SPARQL Update operation".to_string()),
     }
 }
@@ -816,6 +844,17 @@ fn collect_pattern_variables(pattern: &GroupGraphPattern<'_>, variables: &mut Ve
             collect_term_variables(name, variables);
             collect_pattern_variables(pattern, variables);
         }
+        GroupGraphPattern::Optional(pattern) => collect_pattern_variables(pattern, variables),
+        GroupGraphPattern::Service { name, pattern, .. } => {
+            collect_term_variables(name, variables);
+            collect_pattern_variables(pattern, variables);
+        }
+        GroupGraphPattern::Minus(_) => {}
+        GroupGraphPattern::Path((subject, _, object)) => {
+            collect_term_variables(subject, variables);
+            collect_term_variables(object, variables);
+        }
+        GroupGraphPattern::BindExpression { variable, .. } => push_variable(variables, variable),
         GroupGraphPattern::Bind((_, _, output)) => push_variable(variables, output),
         GroupGraphPattern::Values(values) => {
             for variable in &values.variables {
@@ -997,14 +1036,235 @@ fn collect_triple_patterns<'a>(
                 collect_triple_patterns(pattern, output);
             }
         }
-        GroupGraphPattern::Graph { pattern, .. } => collect_triple_patterns(pattern, output),
+        GroupGraphPattern::Graph { pattern, .. }
+        | GroupGraphPattern::Optional(pattern)
+        | GroupGraphPattern::Minus(pattern)
+        | GroupGraphPattern::Service { pattern, .. } => collect_triple_patterns(pattern, output),
         GroupGraphPattern::SubQuery(subquery) => {
             collect_triple_patterns(&subquery.query.pattern, output)
         }
         GroupGraphPattern::Unit
         | GroupGraphPattern::Filter(_)
         | GroupGraphPattern::Bind(_)
+        | GroupGraphPattern::BindExpression { .. }
+        | GroupGraphPattern::Path(_)
         | GroupGraphPattern::Values(_) => {}
+    }
+}
+
+/// Why a construct is refused: the parser accepts it, the engine cannot run it yet
+fn not_yet_executed(feature: &str) -> String {
+    format!("{feature} is parsed but not yet executed")
+}
+
+/// Refuses, before planning, every construct the parser accepts but the engine does not run, so
+/// such a request reports `QUERY_UNSUPPORTED` instead of returning wrong answers
+fn check_supported(operation: &SparqlOperation<'_>, database: &KolibrieDB) -> Result<(), String> {
+    match operation {
+        SparqlOperation::Select(query) => check_select_supported(query, database),
+        SparqlOperation::Construct { .. } => Err(not_yet_executed("CONSTRUCT")),
+        SparqlOperation::Ask(_) => Err(not_yet_executed("ASK")),
+        SparqlOperation::Describe { .. } => Err(not_yet_executed("DESCRIBE")),
+        SparqlOperation::Update(operation) => check_update_supported(operation, database),
+        SparqlOperation::UpdateSequence(operations) => operations
+            .iter()
+            .try_for_each(|operation| check_update_supported(operation, database)),
+    }
+}
+
+fn check_select_supported(query: &SelectQuery<'_>, database: &KolibrieDB) -> Result<(), String> {
+    if !query.having.is_empty() {
+        return Err(not_yet_executed("HAVING"));
+    }
+    if query.offset.is_some() {
+        return Err(not_yet_executed("OFFSET"));
+    }
+    if query.values.is_some() {
+        return Err(not_yet_executed("A VALUES clause after the WHERE clause"));
+    }
+    if query.variables.iter().any(|(kind, _, _)| *kind == "EXPR") {
+        return Err(not_yet_executed(
+            "A SELECT expression other than COUNT, SUM, MIN, MAX or AVG over a variable",
+        ));
+    }
+    if !query.group_vars.iter().all(|key| is_variable(key)) {
+        return Err(not_yet_executed("A GROUP BY expression"));
+    }
+    if !query
+        .order_conditions
+        .iter()
+        .all(|condition| crate::parser::sparql_is_variable(condition.variable))
+    {
+        return Err(not_yet_executed("An ORDER BY expression"));
+    }
+    check_pattern_supported(&query.pattern, database)
+}
+
+fn check_pattern_supported(
+    pattern: &GroupGraphPattern<'_>,
+    database: &KolibrieDB,
+) -> Result<(), String> {
+    match pattern {
+        GroupGraphPattern::Unit | GroupGraphPattern::Values(_) => Ok(()),
+        GroupGraphPattern::Bgp(triples) => {
+            triples
+                .iter()
+                .try_for_each(|&(subject, predicate, object)| {
+                    check_term_supported(subject)?;
+                    check_term_supported(predicate)?;
+                    check_term_supported(object)
+                })
+        }
+        GroupGraphPattern::Join(patterns) | GroupGraphPattern::Union(patterns) => patterns
+            .iter()
+            .try_for_each(|pattern| check_pattern_supported(pattern, database)),
+        GroupGraphPattern::Graph { pattern, .. } => check_pattern_supported(pattern, database),
+        GroupGraphPattern::Filter(filter) => check_filter_supported(filter),
+        GroupGraphPattern::Bind((function, _, _)) => {
+            let built_in = matches!(
+                *function,
+                "CONCAT" | "SUBJECT" | "PREDICATE" | "OBJECT" | "TRIPLE" | "isTRIPLE"
+            );
+            if built_in || database.udf(function).is_some() {
+                Ok(())
+            } else {
+                Err(not_yet_executed(&format!(
+                    "BIND of {function}, which is neither CONCAT, an RDF-star function nor a registered user-defined function,"
+                )))
+            }
+        }
+        GroupGraphPattern::SubQuery(subquery) => check_select_supported(&subquery.query, database),
+        other => Err(not_yet_executed(
+            crate::streamertail_optimizer::utils::pattern_feature_name(other),
+        )),
+    }
+}
+
+fn check_term_supported(term: &str) -> Result<(), String> {
+    if term.starts_with('[') {
+        return Err(not_yet_executed("A blank node written as [ ]"));
+    }
+    if term.starts_with('(') {
+        return Err(not_yet_executed("An RDF collection written as ( )"));
+    }
+    Ok(())
+}
+
+fn check_filter_supported(filter: &FilterExpression<'_>) -> Result<(), String> {
+    match filter {
+        FilterExpression::Comparison(left, _, right) => {
+            check_operand_supported(left)?;
+            check_operand_supported(right)
+        }
+        FilterExpression::And(left, right) | FilterExpression::Or(left, right) => {
+            check_filter_supported(left)?;
+            check_filter_supported(right)
+        }
+        FilterExpression::Not(inner) => check_filter_supported(inner),
+        FilterExpression::ArithmeticExpr(expression) => check_arithmetic_supported(expression),
+        FilterExpression::FunctionCall(name, arguments) => {
+            if *name == "isTRIPLE"
+                && arguments
+                    .iter()
+                    .all(|argument| crate::parser::sparql_is_simple_operand(argument))
+            {
+                Ok(())
+            } else {
+                Err(not_yet_executed(&format!("The function {name} in FILTER")))
+            }
+        }
+        FilterExpression::Exists(_) => Err(not_yet_executed("EXISTS")),
+        FilterExpression::NotExists(_) => Err(not_yet_executed("NOT EXISTS")),
+        FilterExpression::In { negated: false, .. } => Err(not_yet_executed("IN")),
+        FilterExpression::In { negated: true, .. } => Err(not_yet_executed("NOT IN")),
+    }
+}
+
+fn check_operand_supported(operand: &str) -> Result<(), String> {
+    match crate::parser::parse_arithmetic_expression(operand) {
+        Ok((remaining, expression)) if remaining.trim().is_empty() => {
+            check_arithmetic_supported(&expression)
+        }
+        _ => Err(not_yet_executed(&format!(
+            "The expression {operand} in FILTER"
+        ))),
+    }
+}
+
+fn check_arithmetic_supported(
+    expression: &shared::query::ArithmeticExpression<'_>,
+) -> Result<(), String> {
+    use shared::query::ArithmeticExpression;
+    match expression {
+        ArithmeticExpression::Operand(operand) => {
+            if crate::parser::sparql_is_simple_operand(operand) {
+                Ok(())
+            } else {
+                Err(not_yet_executed(&format!(
+                    "The expression {operand} in FILTER"
+                )))
+            }
+        }
+        ArithmeticExpression::Add(left, right)
+        | ArithmeticExpression::Subtract(left, right)
+        | ArithmeticExpression::Multiply(left, right)
+        | ArithmeticExpression::Divide(left, right) => {
+            check_arithmetic_supported(left)?;
+            check_arithmetic_supported(right)
+        }
+    }
+}
+
+fn check_quads_supported(quads: &[LexicalQuadPattern<'_>]) -> Result<(), String> {
+    quads.iter().try_for_each(|quad| {
+        check_term_supported(quad.triple.0)?;
+        check_term_supported(quad.triple.1)?;
+        check_term_supported(quad.triple.2)
+    })
+}
+
+fn check_update_supported(
+    operation: &UpdateOperation<'_>,
+    database: &KolibrieDB,
+) -> Result<(), String> {
+    match operation {
+        UpdateOperation::InsertData(insert) => check_quads_supported(&insert.quads),
+        UpdateOperation::DeleteData(delete) => check_quads_supported(&delete.quads),
+        UpdateOperation::InsertWhere {
+            insert,
+            where_pattern,
+        } => {
+            check_quads_supported(&insert.quads)?;
+            check_pattern_supported(where_pattern, database)
+        }
+        UpdateOperation::DeleteWhere {
+            delete,
+            where_pattern,
+        }
+        | UpdateOperation::DeleteWhereShorthand {
+            delete,
+            where_pattern,
+        } => {
+            check_quads_supported(&delete.quads)?;
+            check_pattern_supported(where_pattern, database)
+        }
+        UpdateOperation::DeleteInsertWhere {
+            delete,
+            insert,
+            where_pattern,
+        } => {
+            check_quads_supported(&delete.quads)?;
+            check_quads_supported(&insert.quads)?;
+            check_pattern_supported(where_pattern, database)
+        }
+        UpdateOperation::Modify { .. } => Err(not_yet_executed("WITH or USING")),
+        UpdateOperation::Load { .. } => Err(not_yet_executed("LOAD")),
+        UpdateOperation::Clear { .. } => Err(not_yet_executed("CLEAR")),
+        UpdateOperation::Drop { .. } => Err(not_yet_executed("DROP")),
+        UpdateOperation::Create { .. } => Err(not_yet_executed("CREATE")),
+        UpdateOperation::Add { .. } => Err(not_yet_executed("ADD")),
+        UpdateOperation::Move { .. } => Err(not_yet_executed("MOVE")),
+        UpdateOperation::Copy { .. } => Err(not_yet_executed("COPY")),
     }
 }
 
@@ -1045,8 +1305,34 @@ fn execute_update_operation(
             prefixes,
             database,
         )?,
+        UpdateOperation::Modify { .. }
+        | UpdateOperation::Load { .. }
+        | UpdateOperation::Clear { .. }
+        | UpdateOperation::Drop { .. }
+        | UpdateOperation::Create { .. }
+        | UpdateOperation::Add { .. }
+        | UpdateOperation::Move { .. }
+        | UpdateOperation::Copy { .. } => {
+            check_update_supported(operation, database)?;
+            unreachable!("check_update_supported refuses every management operation")
+        }
     };
     Ok(summary)
+}
+
+/// Applies each operation of an update request in order, summing what they changed
+fn execute_update_sequence(
+    operations: &[UpdateOperation<'_>],
+    prefixes: &HashMap<String, String>,
+    database: &mut KolibrieDB,
+) -> Result<UpdateSummary, String> {
+    let mut total = UpdateSummary::default();
+    for operation in operations {
+        let summary = execute_update_operation(operation, prefixes, database)?;
+        total.inserted_quads += summary.inserted_quads;
+        total.deleted_quads += summary.deleted_quads;
+    }
+    Ok(total)
 }
 
 fn execute_modify(

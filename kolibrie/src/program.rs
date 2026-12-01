@@ -24,7 +24,7 @@ use shared::query::{
     SparqlOperation, TrainNeuralRelationDecl, TrainingDataSource,
 };
 use shared::quoted_triple_store::QuotedTripleStore;
-use shared::rule::{Condition, Rule};
+use shared::rule::{BuiltinSubject, Condition, Rule, RuleBuiltin};
 use shared::sdd::{SddBudgetError, SddId, SddLimits, SddProvenance};
 use shared::seed_spec::{ExclusiveChoice, SeedSpec};
 use shared::tag_store::TagStore;
@@ -163,12 +163,55 @@ enum LexTerm {
 
 type LexPattern = (LexTerm, LexTerm, LexTerm);
 
+/// An N3 built-in atom of a rule body, such as `(?a ?b) math:sum ?s`, with its terms as text
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LexBuiltin {
+    iri: String,
+    subject: LexBuiltinSubject,
+    object: LexTerm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LexBuiltinSubject {
+    Term(LexTerm),
+    List(Vec<LexTerm>),
+}
+
+impl LexBuiltin {
+    fn inputs(&self) -> &[LexTerm] {
+        match &self.subject {
+            LexBuiltinSubject::Term(term) => std::slice::from_ref(term),
+            LexBuiltinSubject::List(items) => items,
+        }
+    }
+
+    fn encode(&self, dictionary: &mut Dictionary) -> RuleBuiltin {
+        RuleBuiltin {
+            iri: self.iri.clone(),
+            subject: match &self.subject {
+                LexBuiltinSubject::Term(term) => {
+                    BuiltinSubject::Term(encode_term(term, dictionary))
+                }
+                LexBuiltinSubject::List(items) => BuiltinSubject::List(
+                    items
+                        .iter()
+                        .map(|item| encode_term(item, dictionary))
+                        .collect(),
+                ),
+            },
+            object: encode_term(&self.object, dictionary),
+            evaluate: n3::builtins::evaluate_ground,
+        }
+    }
+}
+
 /// One validated rule, with its terms still as text
 #[derive(Debug, Clone)]
 pub struct CompiledRule {
-    /// The rule's name, as written after `RULE`
+    /// The rule's name, as written after `RULE`, or `N3 rule <n>` for the n-th N3 rule
     pub name: String,
     premise: Vec<LexPattern>,
+    builtins: Vec<LexBuiltin>,
     filters: Vec<Condition>,
     conclusion: Vec<LexPattern>,
 }
@@ -187,6 +230,11 @@ impl CompiledRule {
                 .conclusion
                 .iter()
                 .map(|p| encode_pattern(p, dictionary))
+                .collect(),
+            builtins: self
+                .builtins
+                .iter()
+                .map(|builtin| builtin.encode(dictionary))
                 .collect(),
         }
     }
@@ -267,14 +315,50 @@ pub fn compile_program(
     text: &str,
     policy: &MlExecutionContext,
 ) -> Result<CompiledProgram, ProgramError> {
-    let (remaining, combined) = parse_combined_query(text)
-        .map_err(|error| ProgramError::Parse(format_parse_error(text, error)))?;
-    if !remaining.trim().is_empty() {
-        return Err(ProgramError::Parse(format!(
-            "unexpected trailing input: {}",
-            remaining.trim()
-        )));
+    compile_program_with_n3(text, "", policy)
+}
+
+/// Validates a program whose rules are, wholly or partly, N3 rules
+///
+/// `text` holds the Kolibrie statements (`MODEL`, `NEURAL RELATION`, `TRAIN`, `ML.PREDICT`,
+/// `RULE`) and may be empty. `n3_rules` is a separate N3 document, with its own prefixes, of
+/// `{ body } => { head } .` rules; a body may use the `math:` arithmetic and comparison
+/// built-ins. The two are never parsed as one text: the program text by Kolibrie's parser, the
+/// N3 document by the N3 parser. N3 rules carry no annotation, so they run in the mode of the
+/// program's `RULE` blocks, and with SDD when there are none
+pub fn compile_program_with_n3(
+    text: &str,
+    n3_rules: &str,
+    policy: &MlExecutionContext,
+) -> Result<CompiledProgram, ProgramError> {
+    let n3_text = n3_rules.trim();
+    if text.trim().is_empty() && n3_text.is_empty() {
+        return Err(ProgramError::Parse("the program is empty".into()));
     }
+    let combined = if text.trim().is_empty() {
+        CombinedQuery {
+            prefixes: HashMap::new(),
+            base: None,
+            retrieve_clause: None,
+            register_clause: None,
+            model_decls: Vec::new(),
+            neural_relation_decls: Vec::new(),
+            train_neural_relation_decls: Vec::new(),
+            rules: Vec::new(),
+            ml_predict: None,
+            sparql: None,
+        }
+    } else {
+        let (remaining, combined) = parse_combined_query(text)
+            .map_err(|error| ProgramError::Parse(format_parse_error(text, error)))?;
+        if !remaining.trim().is_empty() {
+            return Err(ProgramError::Parse(format!(
+                "unexpected trailing input: {}",
+                remaining.trim()
+            )));
+        }
+        combined
+    };
     if combined.retrieve_clause.is_some() {
         return Err(ProgramError::Unsupported(
             "RETRIEVE is not part of a program".into(),
@@ -340,6 +424,18 @@ pub fn compile_program(
         }
         rules.push(compiled);
     }
+    let mut prefixes = prefixes;
+    if !n3_text.is_empty() {
+        // N3 rules carry no annotation: they run in the mode of the program's RULE blocks, and
+        // probabilistically when there are none, as every DeepProbLog clause does
+        let (n3_compiled, n3_prefixes) = lower_n3_rules(n3_text, rules.len())?;
+        rules.extend(n3_compiled);
+        for (prefix, namespace) in n3_prefixes {
+            prefixes.entry(prefix).or_insert(namespace);
+        }
+        mode.get_or_insert(RuleMode::Sdd);
+    }
+    check_builtin_feedback(&rules)?;
 
     Ok(CompiledProgram {
         prefixes,
@@ -428,7 +524,8 @@ fn expand_prefixed(term: &str, prefixes: &HashMap<String, String>) -> Result<Str
             .ok_or_else(|| {
                 ProgramError::Unsupported(format!("undeclared prefix `{prefix}:` in `{term}`"))
             }),
-        None => Ok(term.to_string()),
+        // A bare number reads as Turtle, N3 and SPARQL read it: `3` is "3"^^xsd:integer
+        None => Ok(shared::rdf_term::bare_literal(term).unwrap_or_else(|| term.to_string())),
     }
 }
 
@@ -696,11 +793,256 @@ fn lower_rule(
         CompiledRule {
             name,
             premise,
+            builtins: Vec::new(),
             filters,
             conclusion,
         },
         mode,
     ))
+}
+
+/// The namespace of the N3 built-in vocabularies (`math:`, `string:`, `list:`, `log:`, `time:`)
+const SWAP_NAMESPACE: &str = "http://www.w3.org/2000/10/swap/";
+
+/// Lowers a program's N3 document, read on its own by the N3 parser: `{ body } => { head } .`
+/// rules whose bodies hold triple patterns and the `math:` built-ins that compute from bound
+/// inputs. Returns the rules and the prefixes the document declared
+#[allow(clippy::type_complexity)]
+fn lower_n3_rules(
+    text: &str,
+    numbered_from: usize,
+) -> Result<(Vec<CompiledRule>, Vec<(String, String)>), ProgramError> {
+    use n3::syntax::{Node, LOG_IMPLIES};
+
+    let parsed = n3::parse_document(text, None)
+        .map_err(|error| ProgramError::Parse(format!("N3 rules: {error}")))?;
+
+    let mut rules = Vec::with_capacity(parsed.statements.len());
+    for (index, statement) in parsed.statements.iter().enumerate() {
+        let name = format!("N3 rule {}", numbered_from + index + 1);
+        let reject = |what: String| ProgramError::Unsupported(format!("{name}: {what}"));
+        let (Node::Formula(body), Node::Iri(predicate), Node::Formula(head)) =
+            (&statement.subject, &statement.predicate, &statement.object)
+        else {
+            return Err(reject(format!(
+                "only {{ body }} => {{ head }} rules are part of a program; state facts as data, found `{statement}`"
+            )));
+        };
+        if predicate != LOG_IMPLIES {
+            return Err(reject(format!(
+                "only forward rules (=>) are supported, found <{predicate}>"
+            )));
+        }
+
+        let mut premise = Vec::new();
+        let mut builtins = Vec::new();
+        for atom in body {
+            let lower = |node: &Node| lower_n3_term(node, true).map_err(&reject);
+            if let Node::Iri(iri) = &atom.predicate {
+                if iri.starts_with(SWAP_NAMESPACE) {
+                    let form = n3::builtins::Builtin::from_iri(iri)
+                        .and_then(n3::builtins::Builtin::ground_subject)
+                        .ok_or_else(|| {
+                            reject(format!(
+                                "built-in <{iri}> is not supported in programs; the math: arithmetic (sum, product, difference, quotient, integerQuotient, remainder) and comparisons are"
+                            ))
+                        })?;
+                    let subject = match (form, &atom.subject) {
+                        (n3::builtins::GroundSubject::List, Node::List(items)) => {
+                            LexBuiltinSubject::List(
+                                items.iter().map(&lower).collect::<Result<_, _>>()?,
+                            )
+                        }
+                        (n3::builtins::GroundSubject::Term, subject)
+                            if !matches!(subject, Node::List(_)) =>
+                        {
+                            LexBuiltinSubject::Term(lower(subject)?)
+                        }
+                        (n3::builtins::GroundSubject::List, _) => {
+                            return Err(reject(format!("<{iri}> takes a list subject")))
+                        }
+                        _ => return Err(reject(format!("<{iri}> takes a single subject"))),
+                    };
+                    builtins.push(LexBuiltin {
+                        iri: iri.clone(),
+                        subject,
+                        object: lower(&atom.object)?,
+                    });
+                    continue;
+                }
+            }
+            premise.push((
+                lower(&atom.subject)?,
+                lower(&atom.predicate)?,
+                lower(&atom.object)?,
+            ));
+        }
+        if premise.is_empty() {
+            return Err(reject(
+                "the body must contain at least one triple pattern".into(),
+            ));
+        }
+
+        let mut bound: HashSet<String> = premise
+            .iter()
+            .flat_map(|(s, p, o)| [s, p, o])
+            .filter_map(|term| match term {
+                LexTerm::Variable(name) => Some(name.clone()),
+                LexTerm::Constant(_) => None,
+            })
+            .collect();
+        let builtins = order_builtins(builtins, &mut bound).map_err(&reject)?;
+
+        let mut conclusion = Vec::with_capacity(head.len());
+        for atom in head {
+            let lower = |node: &Node| lower_n3_term(node, false).map_err(&reject);
+            conclusion.push((
+                lower(&atom.subject)?,
+                lower(&atom.predicate)?,
+                lower(&atom.object)?,
+            ));
+        }
+        if conclusion.is_empty() {
+            return Err(reject("the head must contain at least one triple".into()));
+        }
+        for term in conclusion.iter().flat_map(|(s, p, o)| [s, p, o]) {
+            if let LexTerm::Variable(variable) = term {
+                if !bound.contains(variable) {
+                    return Err(reject(format!(
+                        "head variable ?{variable} is not bound by the body; rules cannot create blank nodes"
+                    )));
+                }
+            }
+        }
+
+        rules.push(CompiledRule {
+            name,
+            premise,
+            builtins,
+            filters: Vec::new(),
+            conclusion,
+        });
+    }
+    Ok((rules, parsed.prefixes))
+}
+
+/// One N3 term of a rule as text; a blank node in a body is a variable, as N3 reads it there
+fn lower_n3_term(node: &n3::syntax::Node, in_body: bool) -> Result<LexTerm, String> {
+    use n3::syntax::Node;
+    match node {
+        Node::Var(name) => Ok(LexTerm::Variable(name.clone())),
+        Node::Iri(iri) => Ok(LexTerm::Constant(iri.clone())),
+        Node::Literal {
+            lexical,
+            datatype,
+            language,
+        } => Ok(LexTerm::Constant(shared::rdf_term::spell_literal(
+            lexical,
+            datatype.as_deref(),
+            language.as_deref(),
+        ))),
+        Node::Blank(label) if in_body => Ok(LexTerm::Variable(format!("_bnode_{label}"))),
+        Node::Blank(_) => {
+            Err("a blank node in a rule head would mint a new node, which programs do not".into())
+        }
+        Node::List(_) => {
+            Err(format!("a list `{node}` is only supported as the subject of a math: built-in"))
+        }
+        Node::Formula(_) => Err(format!("a nested formula `{node}` is not supported")),
+    }
+}
+
+/// Orders built-ins so each runs once its inputs are bound, by the premises or an earlier one
+fn order_builtins(
+    mut pending: Vec<LexBuiltin>,
+    bound: &mut HashSet<String>,
+) -> Result<Vec<LexBuiltin>, String> {
+    let mut ordered = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let ready = pending.iter().position(|builtin| {
+            builtin.inputs().iter().all(|term| match term {
+                LexTerm::Variable(name) => bound.contains(name),
+                LexTerm::Constant(_) => true,
+            })
+        });
+        let Some(ready) = ready else {
+            let builtin = &pending[0];
+            return Err(format!(
+                "the inputs of <{}> are never bound; bind them with a triple pattern",
+                builtin.iri
+            ));
+        };
+        let builtin = pending.remove(ready);
+        if let LexTerm::Variable(name) = &builtin.object {
+            bound.insert(name.clone());
+        }
+        ordered.push(builtin);
+    }
+    Ok(ordered)
+}
+
+/// Refuses a rule whose built-in-computed value can reach its own body again: forward chaining
+/// would keep computing new numbers and never reach a fixpoint
+fn check_builtin_feedback(rules: &[CompiledRule]) -> Result<(), ProgramError> {
+    let predicate = |term: &LexTerm| match term {
+        LexTerm::Constant(value) => Some(value.clone()),
+        LexTerm::Variable(_) => None,
+    };
+    let overlaps = |reached: &HashSet<Option<String>>, reads: &[LexPattern]| {
+        reads.iter().any(|(_, p, _)| {
+            let read = predicate(p);
+            read.is_none() || reached.contains(&None) || reached.contains(&read)
+        })
+    };
+    for rule in rules {
+        let premise_bound: HashSet<&str> = rule
+            .premise
+            .iter()
+            .flat_map(|(s, p, o)| [s, p, o])
+            .filter_map(|term| match term {
+                LexTerm::Variable(name) => Some(name.as_str()),
+                LexTerm::Constant(_) => None,
+            })
+            .collect();
+        let computed: HashSet<&str> = rule
+            .builtins
+            .iter()
+            .filter_map(|builtin| match &builtin.object {
+                LexTerm::Variable(name) if !premise_bound.contains(name.as_str()) => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let feeds = rule.conclusion.iter().any(|(s, _, o)| {
+            [s, o]
+                .iter()
+                .any(|term| matches!(term, LexTerm::Variable(name) if computed.contains(name.as_str())))
+        });
+        if !feeds {
+            continue;
+        }
+        let mut reached: HashSet<Option<String>> =
+            rule.conclusion.iter().map(|(_, p, _)| predicate(p)).collect();
+        loop {
+            let before = reached.len();
+            for other in rules {
+                if overlaps(&reached, &other.premise) {
+                    reached.extend(other.conclusion.iter().map(|(_, p, _)| predicate(p)));
+                }
+            }
+            if reached.len() == before {
+                break;
+            }
+        }
+        if overlaps(&reached, &rule.premise) {
+            return Err(ProgramError::Unsupported(format!(
+                "{}: a value it computes with a built-in can reach its own body again, so forward chaining might never stop",
+                rule.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn lower_pattern(

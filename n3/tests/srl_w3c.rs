@@ -35,9 +35,29 @@ fn suite() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/srl-w3c")
 }
 
+/// The `file:` IRI of `path`, with forward slashes, so relative IRIs resolve against it on Windows
+/// as on Unix (`file:///D:/dir/x.ttl`, `file:///home/dir/x.ttl`)
+fn file_iri(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
+
+/// The local path a `file:` IRI names, the inverse of [`file_iri`]
 fn file_of(node: &Node) -> PathBuf {
     match node {
-        Node::Iri(iri) => PathBuf::from(iri.strip_prefix("file://").unwrap_or(iri)),
+        Node::Iri(iri) => {
+            let path = iri.strip_prefix("file://").unwrap_or(iri);
+            // `/D:/dir/x.ttl` is the Windows path `D:/dir/x.ttl`
+            let path = match path.as_bytes() {
+                [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &path[1..],
+                _ => path,
+            };
+            PathBuf::from(path)
+        }
         other => panic!("expected a file IRI, found {other}"),
     }
 }
@@ -46,7 +66,7 @@ fn file_of(node: &Node) -> PathBuf {
 fn cases(dir: &str) -> Vec<Case> {
     let path = suite().join(dir).join("manifest.ttl");
     let text = std::fs::read_to_string(&path).expect("manifest");
-    let base = format!("file://{}", path.display());
+    let base = file_iri(&path);
     let document = parse_document(&text, Some(&base)).expect("manifest parses");
     let mut about: HashMap<&Node, Vec<&Statement>> = HashMap::new();
     for statement in &document.statements {
@@ -101,7 +121,7 @@ fn cases(dir: &str) -> Vec<Case> {
 /// Whether a case passes, or why it does not
 fn run(case: &Case) -> Result<(), String> {
     let text = std::fs::read_to_string(&case.action).map_err(|e| e.to_string())?;
-    let base = format!("file://{}", case.action.display());
+    let base = file_iri(&case.action);
     let parsed = n3::srl::parse_ruleset(&text, Some(&base)).map_err(|e| e.to_string());
     match case.kind.as_str() {
         "RulesPositiveSyntaxTest" => parsed.map(|_| ()),
@@ -132,7 +152,7 @@ fn run(case: &Case) -> Result<(), String> {
 
 fn turtle(path: &Path) -> Result<Vec<Statement>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let base = format!("file://{}", path.display());
+    let base = file_iri(&path);
     n3::srl::parse_turtle(&text, Some(&base))
         .map(|d| d.statements)
         .map_err(|e| format!("{}: {e}", path.display()))

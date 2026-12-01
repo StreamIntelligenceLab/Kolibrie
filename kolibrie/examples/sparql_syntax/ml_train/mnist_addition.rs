@@ -3,7 +3,7 @@ use std::{error::Error, fs, path::PathBuf, time::Instant};
 use kolibrie::{
     database::KolibrieDB,
     ml_policy::MlExecutionContext,
-    program::{compile_program, execute_program, query_program_result, ProgramOptions},
+    program::{compile_program_with_n3, execute_program, query_program_result, ProgramOptions},
 };
 
 include!("mnist_program.rs");
@@ -72,32 +72,31 @@ fn load_labels(dir: &PathBuf, stem: &str, count: usize) -> Result<Vec<usize>, Bo
 }
 
 fn excerpt(program: &str) {
-    let mut shown = 0;
     let mut in_block = false;
     for line in program.lines() {
         if line.starts_with("MODEL")
             || line.starts_with("NEURAL")
             || line.starts_with("TRAIN")
             || line.starts_with("ML.PREDICT")
-            || line.starts_with("RULE")
         {
             println!("  {line}");
             in_block = true;
-            shown += 1;
         } else if in_block
-            && (line.contains("OUTPUT")
-                || line.starts_with("CONSTRUCT")
-                || line.contains("TARGET")
-                || line.contains("LOSS"))
+            && (line.contains("OUTPUT") || line.contains("TARGET") || line.contains("LOSS"))
         {
             println!("      {}", line.trim());
         } else if line.trim().is_empty() {
             in_block = false;
         }
-        if shown > 16 {
-            println!("  ...");
-            break;
-        }
+    }
+}
+
+fn print_rules(rules: &str) {
+    for line in rules
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+    {
+        println!("  {line}");
     }
 }
 
@@ -139,12 +138,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let text = full_program(0.001, 3, 16, "digit_net.bin", "test");
-    println!("Program (RULE syntax + TRAIN NEURAL RELATION + ML.PREDICT):");
+    // Two texts, each read by its own parser: the Kolibrie program and the N3 rules
+    let text = neural_program(0.001, 3, 16, "digit_net.bin", "test");
+    println!("Kolibrie program (TRAIN NEURAL RELATION + ML.PREDICT):");
     excerpt(&text);
+    println!("N3 rules (mnist_addition_rule.n3 + mnist_check_rules.n3):");
+    print_rules(N3_RULES);
 
     let started = Instant::now();
-    let program = compile_program(&text, &db.ml_context())?;
+    let program = compile_program_with_n3(&text, N3_RULES, &db.ml_context())?;
     let options = ProgramOptions {
         training_seed: Some(0),
         required_choices: Some(

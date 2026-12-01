@@ -172,6 +172,7 @@ pub fn parse_n3_rule<'a>(
     let rule = Rule {
         premise: premise_parsed,
         negative_premise: vec![],
+        builtins: Vec::new(),
         filters: vec![],
         conclusion: conclusions_parsed,
     };
@@ -261,6 +262,7 @@ pub fn parse_n3_document<'a>(
         rules.push(Rule {
             premise: premise_parsed,
             negative_premise: vec![],
+            builtins: Vec::new(),
             filters: vec![],
             conclusion: conclusions_parsed,
         });

@@ -254,6 +254,7 @@ mod tests {
                 Term::Variable("y".into()),
             )],
             negative_premise: vec![],
+            builtins: Vec::new(),
             conclusion: vec![pattern(
                 Term::Variable("x".into()),
                 1,

@@ -39,6 +39,7 @@ fn test1() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("x".to_string()),
             Term::Constant(likes_id),
@@ -54,6 +55,7 @@ fn test1() {
             Term::Variable("y".to_string()),
         )],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("y".to_string()),
             Term::Constant(likes_id),
@@ -113,6 +115,7 @@ fn test2() {
         let rule = Rule {
             premise: vec![premise_pattern],
             negative_premise: vec![],
+            builtins: Vec::new(),
             conclusion: conclusion_pattern,
             filters: vec![],
         };
@@ -171,6 +174,7 @@ fn transitivity_benchmark() {
                 ),
             ],
             negative_premise: vec![],
+            builtins: Vec::new(),
             conclusion: vec![(
                 Term::Variable("x".to_string()),
                 Term::Constant(likes_id),

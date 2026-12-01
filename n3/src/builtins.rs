@@ -845,3 +845,207 @@ fn simple_format(format: &str, args: &[String]) -> Option<String> {
     }
     (next_arg == args.len()).then_some(out)
 }
+
+/// How a built-in that runs on ground inputs reads its subject
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundSubject {
+    /// A list, as `(?a ?b) math:sum ?s` reads
+    List,
+    /// One term, as `?a math:lessThan ?b` reads
+    Term,
+}
+
+impl Builtin {
+    /// How the built-in reads its subject when another engine runs it on ground inputs through
+    /// [`evaluate_ground`], or `None` when it has no such mode
+    pub fn ground_subject(self) -> Option<GroundSubject> {
+        match self {
+            Builtin::Sum
+            | Builtin::Product
+            | Builtin::Difference
+            | Builtin::Quotient
+            | Builtin::IntegerQuotient
+            | Builtin::Remainder => Some(GroundSubject::List),
+            Builtin::Compare(_) => Some(GroundSubject::Term),
+            _ => None,
+        }
+    }
+}
+
+/// The node a term in Kolibrie's canonical spelling denotes; a plain literal spelled as a bare
+/// number reads as that number, as Kolibrie stores numbers given as text
+fn spelled_node(spelling: &str) -> Node {
+    if let Some(literal) = shared::rdf_term::read_literal(spelling) {
+        if literal.datatype.is_none() && literal.language.is_none() && !spelling.starts_with('"')
+        {
+            if let Some(typed) = shared::rdf_term::bare_literal(&literal.lexical)
+                .and_then(|typed| shared::rdf_term::read_literal(&typed))
+            {
+                return Node::Literal {
+                    lexical: typed.lexical,
+                    datatype: typed.datatype,
+                    language: None,
+                };
+            }
+        }
+        return Node::Literal {
+            lexical: literal.lexical,
+            datatype: literal.datatype,
+            language: literal.language,
+        };
+    }
+    match spelling.strip_prefix("_:") {
+        Some(label) => Node::Blank(label.to_string()),
+        None => Node::Iri(spelling.to_string()),
+    }
+}
+
+/// A computed literal in Kolibrie's canonical spelling
+fn spelled(node: &Node) -> Option<String> {
+    match node {
+        Node::Literal {
+            lexical,
+            datatype,
+            language,
+        } => Some(shared::rdf_term::spell_literal(
+            lexical,
+            datatype.as_deref(),
+            language.as_deref(),
+        )),
+        _ => None,
+    }
+}
+
+/// Evaluates a `math:` built-in on ground terms in Kolibrie's canonical spelling, with the
+/// numeric semantics N3 reasoning gives it in its forward mode: exact over `xsd:integer`, an
+/// integer result for whole numbers of integer inputs, and a bound object compared by value.
+/// Its signature is [`shared::rule::BuiltinFn`], so a Datalog rule can carry it
+pub fn evaluate_ground(
+    iri: &str,
+    subject: &[&str],
+    object: Option<&str>,
+) -> shared::rule::BuiltinOutcome {
+    use shared::rule::BuiltinOutcome;
+
+    let Some(builtin) = Builtin::from_iri(iri) else {
+        return BuiltinOutcome::Fails;
+    };
+    let Some(items) = subject
+        .iter()
+        .map(|spelling| numeric(&spelled_node(spelling)))
+        .collect::<Option<Vec<Numeric>>>()
+    else {
+        return BuiltinOutcome::Fails;
+    };
+    let object_number = object.map(|spelling| numeric(&spelled_node(spelling)));
+    let result = match builtin {
+        Builtin::Sum => match exact_all(&items) {
+            Some(exact) => integer_literal(&exact.into_iter().sum()),
+            None => number_literal(
+                items.iter().map(|n| n.value).sum(),
+                items.iter().all(|n| n.integer),
+            ),
+        },
+        Builtin::Product => match exact_all(&items) {
+            Some(exact) => integer_literal(&exact.into_iter().product()),
+            None => number_literal(
+                items.iter().map(|n| n.value).product(),
+                items.iter().all(|n| n.integer),
+            ),
+        },
+        Builtin::Difference
+        | Builtin::Quotient
+        | Builtin::IntegerQuotient
+        | Builtin::Remainder => {
+            let [a, b] = items.as_slice() else {
+                return BuiltinOutcome::Fails;
+            };
+            match binary(builtin, a, b) {
+                Some(result) => result,
+                None => return BuiltinOutcome::Fails,
+            }
+        }
+        Builtin::Compare(comparison) => {
+            let ([left], Some(Some(right))) = (items.as_slice(), object_number) else {
+                return BuiltinOutcome::Fails;
+            };
+            return if holds(comparison, left, &right) {
+                BuiltinOutcome::Holds
+            } else {
+                BuiltinOutcome::Fails
+            };
+        }
+        _ => return BuiltinOutcome::Fails,
+    };
+    match object_number {
+        None => match spelled(&result) {
+            Some(spelling) => BuiltinOutcome::Binds(spelling),
+            None => BuiltinOutcome::Fails,
+        },
+        Some(Some(existing)) => match numeric(&result) {
+            Some(computed) if numbers_equal(&existing, &computed) => BuiltinOutcome::Holds,
+            _ => BuiltinOutcome::Fails,
+        },
+        Some(None) => BuiltinOutcome::Fails,
+    }
+}
+
+#[cfg(test)]
+mod ground_tests {
+    use super::evaluate_ground;
+    use shared::rule::BuiltinOutcome;
+
+    const MATH: &str = "http://www.w3.org/2000/10/swap/math#";
+    const INT: &str = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+
+    fn int(n: i64) -> String {
+        format!("\"{n}\"{INT}")
+    }
+
+    #[test]
+    fn sum_and_product_stay_integers() {
+        let (three, five) = (int(3), int(5));
+        assert_eq!(
+            evaluate_ground(&format!("{MATH}sum"), &[&three, &five], None),
+            BuiltinOutcome::Binds(int(8))
+        );
+        assert_eq!(
+            evaluate_ground(&format!("{MATH}product"), &[&three, "10"], None),
+            BuiltinOutcome::Binds(int(30))
+        );
+    }
+
+    #[test]
+    fn a_bound_object_is_compared_by_value() {
+        let (three, five) = (int(3), int(5));
+        let sum = format!("{MATH}sum");
+        assert_eq!(
+            evaluate_ground(&sum, &[&three, &five], Some("\"8.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>")),
+            BuiltinOutcome::Holds
+        );
+        assert_eq!(
+            evaluate_ground(&sum, &[&three, &five], Some(&int(9))),
+            BuiltinOutcome::Fails
+        );
+    }
+
+    #[test]
+    fn remainder_comparisons_and_non_numbers() {
+        assert_eq!(
+            evaluate_ground(&format!("{MATH}remainder"), &[&int(7), &int(2)], None),
+            BuiltinOutcome::Binds(int(1))
+        );
+        assert_eq!(
+            evaluate_ground(&format!("{MATH}lessThan"), &[&int(2)], Some(&int(3))),
+            BuiltinOutcome::Holds
+        );
+        assert_eq!(
+            evaluate_ground(&format!("{MATH}sum"), &["http://mnist/d3", &int(1)], None),
+            BuiltinOutcome::Fails
+        );
+        assert_eq!(
+            evaluate_ground(&format!("{MATH}quotient"), &[&int(1), &int(0)], None),
+            BuiltinOutcome::Fails
+        );
+    }
+}

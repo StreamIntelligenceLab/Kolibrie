@@ -5,7 +5,8 @@ use kolibrie::{
     database::KolibrieDB,
     ml_policy::MlExecutionContext,
     program::{
-        compile_program, execute_program, parse_probability_literal, query_program_result,
+        compile_program, compile_program_with_n3, execute_program, parse_probability_literal,
+        query_program_result,
         PredictionSnapshot, ProgramOptions, ProgramTimings,
     },
 };
@@ -252,7 +253,7 @@ fn train(req: &Request, output_dir: &Path) -> Result<Value> {
             "supervision":"individual digit labels via TRAIN NEURAL RELATION (LOSS cross_entropy, mean over every supervised example)",
             "execution_scope":"one program: TRAIN NEURAL RELATION, then ML.PREDICT OUTPUT ?digit DISTRIBUTION over every evaluation image",
             "prediction_protocol":"probabilities are the program's validated snapshot; neural inference timing is direct prediction with the same published artifact, rows and batching",
-            "preprocessing":"pixels/255 as RDF literals; features ?p0..?p783 in row-major order; labels mnist:d0..mnist:d9",
+            "preprocessing":"pixels/255 as RDF literals; features ?p0..?p783 in row-major order; labels the xsd:integer digits 0..9",
             "seed":req.seed, "model_sha256":report.artifact_sha256,
             "train_data_sha256":data_sha256(&train_rows, &req.train_labels),
             "eval_data_sha256":data_sha256(&eval_rows, &[]),
@@ -265,7 +266,7 @@ fn reason(req: &Request) -> Result<Value> {
         return Err("pairs and repeats must be nonempty".into());
     }
     let parse_start = Instant::now();
-    let program = compile_program(REASONING_RULES, &MlExecutionContext::disabled())?;
+    let program = compile_program_with_n3("", N3_RULES, &MlExecutionContext::disabled())?;
     let parse_s = seconds(parse_start.elapsed());
     let labels = digit_labels();
     let mut answers = Vec::new();
@@ -336,7 +337,7 @@ fn reason(req: &Request) -> Result<Value> {
         }
         if oracle_error > ORACLE_TOLERANCE {
             return Err(
-                format!("RULE program differs from the retained oracle by {oracle_error}").into(),
+                format!("N3 program differs from the retained oracle by {oracle_error}").into(),
             );
         }
         let timings = result.timings();
@@ -362,7 +363,7 @@ fn reason(req: &Request) -> Result<Value> {
         "reasoning_phases":phases, "rust_oracle_max_abs_error":oracle_error,
         "metadata":{
             "protocol_version":PROTOCOL_VERSION,
-            "execution_scope":"reference RULE program, one execution per pair over frozen digit distributions",
+            "execution_scope":"reference N3 rules (mnist_addition_rule.n3, mnist_check_rules.n3; addition by math:sum), one execution per pair over frozen digit distributions",
             "cold_operation":"asserted input construction, program execution (joint SDD fixpoint, probability recovery, result publication) and answer preparation",
             "warm_operation":"probability recovery from retained SDD provenance of the prepared 25 answers",
             "annotation_operation":"SPARQL-star rereading of published prob:value annotations, reported separately",

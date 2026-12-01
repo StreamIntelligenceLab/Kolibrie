@@ -9,7 +9,6 @@
  */
 
 use kolibrie::database::KolibrieDB;
-use kolibrie::parser::{parse_from_named_window, parse_stream_type, parse_window_spec};
 use kolibrie::prelude::*;
 use kolibrie::rule_execution::process_rule_definition;
 
@@ -273,61 +272,42 @@ ML.PREDICT(
 
     println!("\n=== Testing Individual Parser Components ===");
 
-    let stream_tests = vec!["RSTREAM", "ISTREAM", "DSTREAM"];
-    for stream in stream_tests {
-        match parse_stream_type(stream) {
-            Ok((_, stream_type)) => {
-                println!("Parsed stream type: {:?}", stream_type);
-                println!("DEBUG: Stream type {} parsed successfully", stream);
-            }
-            Err(e) => println!("Failed to parse {}: {:?}", stream, e),
-        }
-    }
-
-    let window_spec = "[SLIDING 10 SLIDE 2 REPORT ON_WINDOW_CLOSE TICK TIME_DRIVEN]";
-    match parse_window_spec(window_spec) {
-        Ok((_, spec)) => {
-            println!("Parsed window spec:");
-            println!("  Type: {:?}", spec.window_type);
-            println!("  Width: {}", spec.width);
-            println!("  Slide: {:?}", spec.slide);
-            println!("  Report: {:?}", spec.report_strategy);
-            println!("  Tick: {:?}", spec.tick);
-
-            println!("DEBUG: Window parameters validation:");
-            println!("   - SLIDING window with width {} detected", spec.width);
-            if let Some(slide) = spec.slide {
-                println!("   - Slide parameter {} detected", slide);
-                if slide < spec.width {
-                    println!(
-                        "   OVERLAPPING WINDOWS: slide ({}) < width ({})",
-                        slide, spec.width
-                    );
-                } else {
-                    println!(
-                        "   NON-OVERLAPPING: slide ({}) >= width ({})",
-                        slide, spec.width
-                    );
+    let register_query = r#"REGISTER RSTREAM <http://example.org/alerts> AS
+SELECT ?room
+FROM NAMED WINDOW <http://example.org/window1> ON <http://example.org/stream1> [SLIDING 10 SLIDE 2 REPORT ON_WINDOW_CLOSE TICK TIME_DRIVEN]
+WHERE { ?room <http://example.org/temperature> ?temp }"#;
+    match parse_combined_query(register_query) {
+        Ok((_, parsed)) => {
+            let register = parsed
+                .register_clause
+                .expect("the query is a REGISTER clause");
+            println!("Parsed stream type: {:?}", register.stream_type);
+            for clause in &register.query.window_clause {
+                let spec = &clause.window_spec;
+                println!("Parsed FROM NAMED WINDOW clause:");
+                println!("  Window IRI: {}", clause.window_iri);
+                println!("  Stream IRI: {}", clause.stream_iri);
+                println!("  Type: {:?}", spec.window_type);
+                println!("  Width: {}", spec.width);
+                println!("  Slide: {:?}", spec.slide);
+                println!("  Report: {:?}", spec.report_strategy);
+                println!("  Tick: {:?}", spec.tick);
+                if let Some(slide) = spec.slide {
+                    if slide < spec.width {
+                        println!(
+                            "   OVERLAPPING WINDOWS: slide ({}) < width ({})",
+                            slide, spec.width
+                        );
+                    } else {
+                        println!(
+                            "   NON-OVERLAPPING: slide ({}) >= width ({})",
+                            slide, spec.width
+                        );
+                    }
                 }
             }
         }
-        Err(e) => println!("Failed to parse window spec: {:?}", e),
-    }
-
-    let window_clause = "FROM NAMED WINDOW <http://example.org/window1> ON <http://example.org/stream1> [TUMBLING 5]";
-    match parse_from_named_window(window_clause) {
-        Ok((_, clause)) => {
-            println!("Parsed FROM NAMED WINDOW clause:");
-            println!("  Window IRI: {}", clause.window_iri);
-            println!("  Stream IRI: {}", clause.stream_iri);
-            println!("  Window Type: {:?}", clause.window_spec.window_type);
-
-            println!("DEBUG: Windowing clause validation:");
-            println!("   - Window IRI: {}", clause.window_iri);
-            println!("   - Stream IRI: {}", clause.stream_iri);
-            println!("   PARSING SUCCESS: FROM NAMED WINDOW clause parsed correctly");
-        }
-        Err(e) => println!("Failed to parse FROM NAMED WINDOW: {:?}", e),
+        Err(e) => println!("Failed to parse REGISTER query: {:?}", e),
     }
 
     println!("\n=== Querying RSP Results ===");

@@ -64,6 +64,7 @@ fn main() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(connected_id),
@@ -86,6 +87,7 @@ fn main() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(connected_id),
@@ -108,6 +110,7 @@ fn main() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(trust_comm_id),
@@ -133,6 +136,7 @@ fn main() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(indirect_id),
@@ -155,6 +159,7 @@ fn main() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(strong_bond_id),

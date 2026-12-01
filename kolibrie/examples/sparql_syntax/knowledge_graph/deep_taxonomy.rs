@@ -130,6 +130,7 @@ fn main() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(rdf_type),

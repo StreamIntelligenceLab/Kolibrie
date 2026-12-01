@@ -8,14 +8,17 @@
  * you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-use crate::parser::parse_sparql_query;
-use shared::query::{GroupGraphPattern, MLPredictClause, NeuralRelationDecl};
+use crate::parser::parse_combined_query;
+use shared::query::{GroupGraphPattern, MLPredictClause, NeuralRelationDecl, SparqlOperation};
 /// Rewrites an `ML.PREDICT` clause into the equivalent neural relation declaration
 pub fn lower_ml_predict_alias(
     ml_predict: &MLPredictClause<'_>,
 ) -> Result<NeuralRelationDecl, String> {
-    let (_, parsed) = parse_sparql_query(ml_predict.input_raw)
+    let (_, request) = parse_combined_query(ml_predict.input_raw)
         .map_err(|err| format!("failed to lower ML.PREDICT INPUT query: {err:?}"))?;
+    let Some(SparqlOperation::Select(parsed)) = request.sparql else {
+        return Err("ML.PREDICT INPUT must be a SELECT query".to_string());
+    };
     let input_select = &parsed.variables;
     let mut input_where = Vec::new();
     collect_neural_input_patterns(&parsed.pattern, &mut input_where);
@@ -85,9 +88,16 @@ fn collect_neural_input_patterns<'a>(
         GroupGraphPattern::SubQuery(subquery) => {
             collect_neural_input_patterns(&subquery.query.pattern, output)
         }
+        GroupGraphPattern::Optional(pattern)
+        | GroupGraphPattern::Minus(pattern)
+        | GroupGraphPattern::Service { pattern, .. } => {
+            collect_neural_input_patterns(pattern, output)
+        }
         GroupGraphPattern::Unit
         | GroupGraphPattern::Filter(_)
         | GroupGraphPattern::Bind(_)
+        | GroupGraphPattern::BindExpression { .. }
+        | GroupGraphPattern::Path(_)
         | GroupGraphPattern::Values(_) => {}
     }
 }

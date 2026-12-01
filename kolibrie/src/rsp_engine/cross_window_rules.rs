@@ -466,6 +466,7 @@ fn lower_n3_statements(
         let rule = Rule {
             premise: lower_graph(body, windows, dict)?,
             negative_premise: Vec::new(),
+            builtins: Vec::new(),
             filters: Vec::new(),
             conclusion: lower_graph(head, windows, dict)?,
         };
@@ -634,6 +635,7 @@ pub(crate) fn lower_sparql_rule(
     let rule = Rule {
         premise,
         negative_premise: Vec::new(),
+        builtins: Vec::new(),
         filters: conditions
             .into_iter()
             .map(|filter| rule_filter_condition(filter, &prefixes))
@@ -773,6 +775,7 @@ pub(crate) fn lower_srl(
         let rule = Rule {
             premise: lower_graph(&body, windows, dict)?,
             negative_premise: Vec::new(),
+            builtins: Vec::new(),
             filters: Vec::new(),
             conclusion: lower_graph(&head, windows, dict)?,
         };

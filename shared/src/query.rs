@@ -26,9 +26,23 @@ pub enum FilterExpression<'a> {
     Not(Box<FilterExpression<'a>>),
     /// An arithmetic expression used where a truth value is expected
     ArithmeticExpr(Box<ArithmeticExpression<'a>>),
-    /// `(function name, arguments)`, resolved against the host's registered user-defined functions
-    /// at execution time rather than at parse time
+    /// `(function name, arguments)`: a SPARQL built-in in its canonical spelling (such as `REGEX`
+    /// or `sameTerm`), an IRI function, or a host-registered user-defined function; each argument
+    /// is its source text
     FunctionCall(&'a str, Vec<&'a str>),
+    /// `EXISTS { pattern }`: holds when the pattern has at least one match
+    Exists(Box<GroupGraphPattern<'a>>),
+    /// `NOT EXISTS { pattern }`: holds when the pattern has no match
+    NotExists(Box<GroupGraphPattern<'a>>),
+    /// `expression IN (list)`, or `NOT IN` when `negated`, with every part as its source text
+    In {
+        /// The tested expression
+        expression: &'a str,
+        /// The candidate expressions
+        list: Vec<&'a str>,
+        /// Whether this is `NOT IN`
+        negated: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +107,11 @@ pub struct ValuesClause<'a> {
 }
 
 /// A source-borrowed triple pattern as it appears in SPARQL text
+///
+/// A blank-node property list `[ ... ]` is spelled by its source slice, and its own triples are
+/// listed with that slice as their subject. A collection `( ... )` is one term spelled by its
+/// source slice; a collection written alone, with no predicate-object list, is recorded with an
+/// empty predicate and object.
 pub type LexicalTriplePattern<'a> = (&'a str, &'a str, &'a str);
 
 /// A source-borrowed quad used by update data blocks and templates
@@ -167,6 +186,28 @@ pub enum GroupGraphPattern<'a> {
     Values(ValuesClause<'a>),
     /// A nested SELECT, evaluated independently and joined with the enclosing group
     SubQuery(Box<SubQuery<'a>>),
+    /// `OPTIONAL { ... }`: left join with the enclosing group
+    Optional(Box<GroupGraphPattern<'a>>),
+    /// `MINUS { ... }`: removes enclosing solutions compatible with a solution of the pattern
+    Minus(Box<GroupGraphPattern<'a>>),
+    /// `SERVICE`: evaluate the inner pattern at a remote SPARQL endpoint
+    Service {
+        /// Whether `SILENT` was given, so a failing endpoint yields no error
+        silent: bool,
+        /// Raw IRI, prefixed name, or variable naming the endpoint
+        name: &'a str,
+        /// Pattern sent to the endpoint
+        pattern: Box<GroupGraphPattern<'a>>,
+    },
+    /// A triple whose predicate is a property path such as `ex:p/ex:q*`, kept as its source text
+    Path(LexicalTriplePattern<'a>),
+    /// `BIND` of an expression that is not a plain function call over variables and literals
+    BindExpression {
+        /// The expression, as its source text
+        expression: &'a str,
+        /// The variable it binds
+        variable: &'a str,
+    },
 }
 
 /// A nested SELECT appearing inside a graph pattern
@@ -530,7 +571,7 @@ pub enum SortDirection {
 /// One `ORDER BY` key
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderCondition<'a> {
-    /// Variable to sort on
+    /// Variable to sort on, or the source text of the sort expression when it is not a variable
     pub variable: &'a str,
     /// Which way
     pub direction: SortDirection,
@@ -541,7 +582,11 @@ pub struct OrderCondition<'a> {
 pub struct SelectQuery<'a> {
     /// Whether duplicate solutions are removed
     pub distinct: bool,
-    /// Projection, as `(kind, variable, alias)` — see the type's own note
+    /// Whether duplicate solutions may be removed (`REDUCED`)
+    pub reduced: bool,
+    /// Projection, as `(kind, variable, alias)`: `kind` is `"VAR"`, `"*"`, a simple aggregate such
+    /// as `"COUNT"` or `"SUM_DISTINCT"`, or `"EXPR"` with the expression's source text in
+    /// `variable`
     pub variables: Vec<(&'a str, &'a str, Option<&'a str>)>,
     /// Graph IRIs used to form the replacement default graph
     pub from: Vec<&'a str>,
@@ -549,15 +594,34 @@ pub struct SelectQuery<'a> {
     pub from_named: Vec<&'a str>,
     /// The WHERE clause
     pub pattern: GroupGraphPattern<'a>,
-    /// `GROUP BY` keys
+    /// `GROUP BY` keys: a variable, or the source text of a grouping expression
     pub group_vars: Vec<&'a str>,
+    /// `HAVING` conditions
+    pub having: Vec<FilterExpression<'a>>,
     /// `ORDER BY` keys, in precedence order
     pub order_conditions: Vec<OrderCondition<'a>>,
     /// `LIMIT`
     pub limit: Option<usize>,
+    /// `OFFSET`
+    pub offset: Option<usize>,
+    /// A trailing `VALUES` table, joined with the query's solutions
+    pub values: Option<ValuesClause<'a>>,
 }
 
-/// The six SPARQL Update forms supported by Kolibrie
+/// The graph an Update management operation acts on
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphTarget<'a> {
+    /// `DEFAULT`: the default graph
+    Default,
+    /// `NAMED`: every named graph
+    Named,
+    /// `ALL`: the default graph and every named graph
+    All,
+    /// One graph, by IRI or prefixed name
+    Graph(&'a str),
+}
+
+/// One SPARQL 1.1 Update operation
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOperation<'a> {
     /// `INSERT DATA`: ground quads, no pattern matching
@@ -595,6 +659,78 @@ pub enum UpdateOperation<'a> {
         /// The same block, as the pattern that selects what to remove
         where_pattern: GroupGraphPattern<'a>,
     },
+    /// A DELETE/INSERT with `WITH` or `USING`, which the three forms above do not carry
+    Modify {
+        /// `WITH`: the graph the templates and the WHERE pattern default to
+        with: Option<&'a str>,
+        /// `USING`: graphs merged into the default graph for the WHERE pattern
+        using: Vec<&'a str>,
+        /// `USING NAMED`: the named graphs visible to the WHERE pattern
+        using_named: Vec<&'a str>,
+        /// Template of quads to remove
+        delete: Option<DeleteClause<'a>>,
+        /// Template of quads to add
+        insert: Option<InsertClause<'a>>,
+        /// Pattern producing the solutions
+        where_pattern: GroupGraphPattern<'a>,
+    },
+    /// `LOAD`: read a document into a graph
+    Load {
+        /// Whether `SILENT` was given
+        silent: bool,
+        /// Document IRI
+        source: &'a str,
+        /// `INTO GRAPH`: the target graph, or `None` for the default graph
+        into: Option<&'a str>,
+    },
+    /// `CLEAR`: remove every triple from the target graphs
+    Clear {
+        /// Whether `SILENT` was given
+        silent: bool,
+        /// Graphs to empty
+        target: GraphTarget<'a>,
+    },
+    /// `DROP`: remove the target graphs
+    Drop {
+        /// Whether `SILENT` was given
+        silent: bool,
+        /// Graphs to remove
+        target: GraphTarget<'a>,
+    },
+    /// `CREATE`: create an empty named graph
+    Create {
+        /// Whether `SILENT` was given
+        silent: bool,
+        /// The new graph
+        graph: &'a str,
+    },
+    /// `ADD`: copy every triple of one graph into another
+    Add {
+        /// Whether `SILENT` was given
+        silent: bool,
+        /// Source graph, `Default` or `Graph`
+        from: GraphTarget<'a>,
+        /// Destination graph, `Default` or `Graph`
+        to: GraphTarget<'a>,
+    },
+    /// `MOVE`: like `COPY`, then drop the source
+    Move {
+        /// Whether `SILENT` was given
+        silent: bool,
+        /// Source graph, `Default` or `Graph`
+        from: GraphTarget<'a>,
+        /// Destination graph, `Default` or `Graph`
+        to: GraphTarget<'a>,
+    },
+    /// `COPY`: replace the destination's triples with the source's
+    Copy {
+        /// Whether `SILENT` was given
+        silent: bool,
+        /// Source graph, `Default` or `Graph`
+        from: GraphTarget<'a>,
+        /// Destination graph, `Default` or `Graph`
+        to: GraphTarget<'a>,
+    },
 }
 
 /// A standard-SPARQL request: a query or an update, never both
@@ -602,8 +738,26 @@ pub enum UpdateOperation<'a> {
 pub enum SparqlOperation<'a> {
     /// A SELECT, which returns solutions and changes nothing
     Select(SelectQuery<'a>),
-    /// An update, which changes the store and returns nothing
+    /// A CONSTRUCT, which returns a graph built from a template
+    Construct {
+        /// Triples instantiated once per solution
+        template: Vec<LexicalTriplePattern<'a>>,
+        /// Dataset, pattern and solution modifiers; the projection is empty
+        query: SelectQuery<'a>,
+    },
+    /// An ASK, which returns whether the pattern has a match; the projection is empty
+    Ask(SelectQuery<'a>),
+    /// A DESCRIBE, which returns a description of resources
+    Describe {
+        /// Variables and IRIs to describe, or `["*"]` for every in-scope variable
+        targets: Vec<&'a str>,
+        /// Dataset, pattern (`Unit` when no WHERE was given) and solution modifiers
+        query: SelectQuery<'a>,
+    },
+    /// An update request holding exactly one operation
     Update(UpdateOperation<'a>),
+    /// An update request holding zero or several `;`-separated operations, applied in order
+    UpdateSequence(Vec<UpdateOperation<'a>>),
 }
 
 /// Everything one parsed request contains
@@ -611,6 +765,8 @@ pub enum SparqlOperation<'a> {
 pub struct CombinedQuery<'a> {
     /// `PREFIX` bindings, expanded form by short name
     pub prefixes: HashMap<String, String>,
+    /// The last `BASE` IRI declared, without angle brackets
+    pub base: Option<&'a str>,
     /// A `RETRIEVE` clause discovering streams
     pub retrieve_clause: Option<RetrieveClause<'a>>,
     /// A `REGISTER` clause defining a standing query

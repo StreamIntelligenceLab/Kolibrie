@@ -666,6 +666,7 @@ mod tests {
                 (sample.clone(), right_pred, right_value),
             ],
             negative_premise: vec![],
+            builtins: Vec::new(),
             filters: Vec::<Condition>::new(),
             conclusion: vec![(sample, ok_pred, yes_value)],
         });

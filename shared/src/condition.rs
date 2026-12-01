@@ -244,6 +244,17 @@ impl Condition {
                     .collect();
                 ConditionExpression::FunctionCall((*name).to_string(), arguments)
             }
+            // Not executed yet; `execute_query::check_supported` refuses these before planning, and
+            // anywhere else they evaluate as an error, which drops the row
+            FilterExpression::Exists(_) => {
+                ConditionExpression::FunctionCall("EXISTS".to_string(), Vec::new())
+            }
+            FilterExpression::NotExists(_) => {
+                ConditionExpression::FunctionCall("NOT EXISTS".to_string(), Vec::new())
+            }
+            FilterExpression::In { .. } => {
+                ConditionExpression::FunctionCall("IN".to_string(), Vec::new())
+            }
         }
     }
 

@@ -13,6 +13,7 @@ fn rule(premises: Vec<(Term, Term, Term)>, conclusions: Vec<(Term, Term, Term)>)
     Rule {
         premise: premises,
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: conclusions,
         filters: vec![],
     }
@@ -26,6 +27,7 @@ fn naf_rule(
     Rule {
         premise: premises,
         negative_premise: neg_premises,
+        builtins: Vec::new(),
         conclusion: conclusions,
         filters: vec![],
     }
@@ -188,6 +190,7 @@ fn fc_join_sibling() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".into()),
             Term::Constant(sibling),
@@ -338,6 +341,7 @@ fn fc_sibling_three_children() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".into()),
             Term::Constant(sibling),
@@ -591,6 +595,7 @@ fn fc_uncle_derived() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".into()),
             Term::Constant(sibling),
@@ -1438,6 +1443,7 @@ fn prov_minmax_conjunction() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         filters: vec![],
         conclusion: vec![(
             Term::Variable("X".into()),
@@ -2201,6 +2207,7 @@ fn unsafe_negation_rejected() {
             Term::Constant(yes),
         )],
         filters: vec![],
+        builtins: Vec::new(),
     };
 
     let result = r.try_add_rule(bad_rule);

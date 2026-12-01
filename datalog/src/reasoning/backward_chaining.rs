@@ -142,6 +142,7 @@ fn rename_rule_variables(rule: &Rule, counter: &mut usize) -> Rule {
     Rule {
         premise: new_premise,
         negative_premise: vec![],
+        builtins: rule.builtins.clone(),
         conclusion: new_conclusions,
         filters: rule.filters.clone(),
     }

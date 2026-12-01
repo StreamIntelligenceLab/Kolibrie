@@ -21,9 +21,43 @@ mod mnist_program {
         "contradiction",
     ];
 
+    pub const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+    pub const PRIMES: &str = "http://mnist/primes";
+    pub const CONTAINS: &str = "http://mnist/contains";
+
+    /// Prefixes of the Kolibrie program text: the neural statements and the baseline RULE
     pub const PREFIXES: &str = "PREFIX mnist: <http://mnist/>\nPREFIX : <http://mnist/rules/>\n";
 
-    pub const REASONING_RULES: &str = r#"PREFIX mnist: <http://mnist/>
+    /// The N3 addition rule, `mnist_addition_rule.n3`
+    pub const ADDITION_RULE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/sparql_syntax/ml_train/mnist_addition_rule.n3"
+    ));
+
+    /// The N3 checks on the left image, `mnist_check_rules.n3`
+    pub const CHECK_RULES: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/sparql_syntax/ml_train/mnist_check_rules.n3"
+    ));
+
+    /// The reference rules: one N3 document, the two files one after the other. A program
+    /// takes it apart from its Kolibrie statements, through `compile_program_with_n3`
+    pub const N3_RULES: &str = concat!(
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/examples/sparql_syntax/ml_train/mnist_addition_rule.n3"
+        )),
+        "\n",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/examples/sparql_syntax/ml_train/mnist_check_rules.n3"
+        ))
+    );
+
+    /// The former encoding of addition, kept as a regression baseline: a RULE joining against
+    /// the 100 facts of [`addition_table`], loaded with [`load_addition_table`]. It runs with
+    /// [`CHECK_RULES`] as its N3 rules
+    pub const TABLE_PROGRAM: &str = r#"PREFIX mnist: <http://mnist/>
 PREFIX : <http://mnist/rules/>
 
 RULE :Addition PROB(combination=sdd) :-
@@ -37,63 +71,6 @@ WHERE {
     ?t mnist:addend2 ?b .
     ?t mnist:total ?s .
 }
-
-RULE :Even PROB(combination=sdd) :-
-CONSTRUCT { ?x mnist:base mnist:even . }
-WHERE {
-    ?x mnist:digit ?d .
-    ?d mnist:parity mnist:even .
-}
-
-RULE :Prime PROB(combination=sdd) :-
-CONSTRUCT { ?x mnist:base mnist:prime . }
-WHERE {
-    ?x mnist:digit ?d .
-    ?d mnist:kind mnist:prime .
-}
-
-RULE :EvenOrPrimeA PROB(combination=sdd) :-
-CONSTRUCT { ?x mnist:is mnist:evenOrPrime . }
-WHERE { ?x mnist:base mnist:even . }
-
-RULE :EvenOrPrimeB PROB(combination=sdd) :-
-CONSTRUCT { ?x mnist:is mnist:evenOrPrime . }
-WHERE { ?x mnist:base mnist:prime . }
-
-RULE :EvenAndPrime PROB(combination=sdd) :-
-CONSTRUCT { ?x mnist:is mnist:evenAndPrime . }
-WHERE {
-    ?x mnist:base mnist:even .
-    ?x mnist:base mnist:prime .
-}
-
-RULE :RepeatEven PROB(combination=sdd) :-
-CONSTRUCT { ?x mnist:is mnist:repeatEven . }
-WHERE {
-    ?x mnist:base mnist:even .
-    ?x mnist:base mnist:even .
-}
-
-RULE :Contradiction PROB(combination=sdd) :-
-CONSTRUCT { ?x mnist:is mnist:contradiction . }
-WHERE {
-    ?x mnist:digit mnist:d2 .
-    ?x mnist:digit mnist:d3 .
-}
-
-RULE :AnswerBase PROB(combination=sdd) :-
-CONSTRUCT { ?q mnist:answer ?kind . }
-WHERE {
-    ?q mnist:left ?x .
-    ?x mnist:base ?kind .
-}
-
-RULE :AnswerComposite PROB(combination=sdd) :-
-CONSTRUCT { ?q mnist:answer ?kind . }
-WHERE {
-    ?q mnist:left ?x .
-    ?x mnist:is ?kind .
-}
 "#;
 
     pub const SUM_ANNOTATIONS: &str = "PREFIX mnist: <http://mnist/>\nPREFIX prob: <http://www.w3.org/ns/prob#>\nSELECT ?q ?s ?p WHERE { << ?q mnist:sum ?s >> prob:value ?p . }";
@@ -103,8 +80,15 @@ WHERE {
         format!("{MNIST}{local}")
     }
 
+    /// An integer as Kolibrie spells the literal `3`, i.e. "3"^^xsd:integer
+    pub fn integer(value: usize) -> String {
+        format!("\"{value}\"^^<{XSD_INTEGER}>")
+    }
+
+    /// The object of `?image mnist:digit ?d`: the digit itself, as DeepProbLog's
+    /// `nn(mnist_net,[X],Y,[0,...,9]) :: digit(X,Y)` gives it
     pub fn digit_label(digit: usize) -> String {
-        term(&format!("d{digit}"))
+        integer(digit)
     }
 
     pub fn digit_labels() -> Vec<String> {
@@ -112,7 +96,7 @@ WHERE {
     }
 
     pub fn sum_term(sum: usize) -> String {
-        term(&format!("s{sum}"))
+        integer(sum)
     }
 
     pub fn image_term(index: usize) -> String {
@@ -181,21 +165,26 @@ WHERE {
         Ok(())
     }
 
+    /// The background facts the N3 rules read: which digits are prime. Addition and parity are
+    /// computed by math: built-ins, so they need no facts
     pub fn knowledge_triples() -> Vec<(String, String, String)> {
-        let mut rows = addition_table();
-        for digit in 0..10 {
-            let parity = if digit % 2 == 0 { "even" } else { "odd" };
-            rows.push((digit_label(digit), term("parity"), term(parity)));
-        }
-        for digit in [2, 3, 5, 7] {
-            rows.push((digit_label(digit), term("kind"), term("prime")));
-        }
-        rows
+        [2, 3, 5, 7]
+            .into_iter()
+            .map(|digit| (PRIMES.to_string(), CONTAINS.to_string(), integer(digit)))
+            .collect()
     }
 
     pub fn load_knowledge(db: &mut KolibrieDB) -> Result<(), String> {
-        let rows = knowledge_triples();
-        validate_addition_table(&rows[..300])?;
+        for (subject, predicate, object) in &knowledge_triples() {
+            db.add_triple_parts(subject, predicate, object);
+        }
+        Ok(())
+    }
+
+    /// The 100 addition facts [`TABLE_PROGRAM`] joins against, checked before loading
+    pub fn load_addition_table(db: &mut KolibrieDB) -> Result<(), String> {
+        let rows = addition_table();
+        validate_addition_table(&rows)?;
         for (subject, predicate, object) in &rows {
             db.add_triple_parts(subject, predicate, object);
         }
@@ -234,11 +223,6 @@ WHERE {
         }
     }
 
-    pub fn rule_statements() -> &'static str {
-        let start = REASONING_RULES.find("RULE ").unwrap();
-        &REASONING_RULES[start..]
-    }
-
     pub fn neural_program(
         learning_rate: f64,
         epochs: usize,
@@ -249,20 +233,6 @@ WHERE {
         format!(
             "{PREFIXES}\n{}",
             neural_statements(learning_rate, epochs, batch_size, save_to, predict_split)
-        )
-    }
-
-    pub fn full_program(
-        learning_rate: f64,
-        epochs: usize,
-        batch_size: usize,
-        save_to: &str,
-        predict_split: &str,
-    ) -> String {
-        format!(
-            "{PREFIXES}\n{}\n{}",
-            neural_statements(learning_rate, epochs, batch_size, save_to, predict_split),
-            rule_statements()
         )
     }
 
@@ -279,7 +249,7 @@ WHERE {
             .join("\n        ");
         let features = (0..784).map(|j| format!("?p{j}")).collect::<Vec<_>>();
         let labels = (0..10)
-            .map(|d| format!("mnist:d{d}"))
+            .map(|d| d.to_string())
             .collect::<Vec<_>>()
             .join(", ");
         format!(

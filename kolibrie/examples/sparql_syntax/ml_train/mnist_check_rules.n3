@@ -1,0 +1,23 @@
+@prefix mnist: <http://mnist/> .
+@prefix math: <http://www.w3.org/2000/10/swap/math#> .
+
+# Checks on the left image of a pair. Parity is arithmetic; primality reads the four facts
+# mnist:primes mnist:contains 2, 3, 5, 7 .
+
+{ ?x mnist:digit ?d . (?d 2) math:remainder 0 . } => { ?x mnist:base mnist:even . } .
+
+{ ?x mnist:digit ?d . mnist:primes mnist:contains ?d . } => { ?x mnist:base mnist:prime . } .
+
+{ ?x mnist:base mnist:even . } => { ?x mnist:is mnist:evenOrPrime . } .
+
+{ ?x mnist:base mnist:prime . } => { ?x mnist:is mnist:evenOrPrime . } .
+
+{ ?x mnist:base mnist:even . ?x mnist:base mnist:prime . } => { ?x mnist:is mnist:evenAndPrime . } .
+
+{ ?x mnist:base mnist:even . ?x mnist:base mnist:even . } => { ?x mnist:is mnist:repeatEven . } .
+
+{ ?x mnist:digit 2 . ?x mnist:digit 3 . } => { ?x mnist:is mnist:contradiction . } .
+
+{ ?q mnist:left ?x . ?x mnist:base ?kind . } => { ?q mnist:answer ?kind . } .
+
+{ ?q mnist:left ?x . ?x mnist:is ?kind . } => { ?q mnist:answer ?kind . } .

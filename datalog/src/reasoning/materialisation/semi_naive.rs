@@ -5,7 +5,7 @@ use crate::reasoning::materialisation::replace_variables_with_bound_values;
 use crate::reasoning::rules::{evaluate_filters, join_order, join_premise_with_hash_join};
 use crate::reasoning::{convert_string_binding_to_u32, Reasoner};
 use shared::dictionary::Dictionary;
-use shared::rule::Rule;
+use shared::rule::{apply_builtins, Rule};
 use shared::triple::Triple;
 use std::collections::{BTreeMap, HashSet};
 
@@ -71,12 +71,16 @@ impl InferenceStrategy for SemiNaiveStrategy {
             let binding_sets =
                 self.find_premise_solutions(dictionary, rule, all_facts, delta_facts);
 
-            for binding_set in &binding_sets {
+            for binding_set in binding_sets {
+                let mut binding_set = binding_set;
+                if !apply_builtins(&rule.builtins, &mut binding_set, dictionary) {
+                    continue;
+                }
                 if evaluate_filters(&binding_set, &rule.filters, dictionary) {
                     for conclusion in &rule.conclusion {
                         let inferred_fact = replace_variables_with_bound_values(
                             conclusion,
-                            binding_set,
+                            &binding_set,
                             dictionary,
                         );
 

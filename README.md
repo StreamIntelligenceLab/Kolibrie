@@ -357,10 +357,43 @@ execute_sparql_update(
 
 Supported forms are `INSERT DATA`, `DELETE DATA`, `INSERT ... WHERE`,
 `DELETE ... WHERE`, combined `DELETE/INSERT ... WHERE`, and `DELETE WHERE`.
+Several of them can be sent in one request, separated by `;`, and run in order.
 The `WHERE` pattern is evaluated once before changes are applied, with deletes
 performed before inserts. Python exposes the same behavior as
-`KolibrieDB.update()`. Other SPARQL 1.1 Update forms such as `WITH`,
-`USING`, `LOAD`, and graph-management operations are not part of this release.
+`KolibrieDB.update()`. The other SPARQL 1.1 Update forms (`WITH`, `USING`,
+`LOAD`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE`, `COPY`) parse, but are
+refused with `QUERY_UNSUPPORTED` when run.
+
+#### SPARQL 1.1 coverage
+
+The parser covers the whole SPARQL 1.1 Query and Update grammar, including
+`SERVICE`. It passes all 1,085 W3C SPARQL 1.0 and 1.1 syntax tests, plus the
+queries and updates the W3C evaluation tests use
+(`cargo test -p kolibrie --test w3c_sparql11_syntax_test`). The engine runs
+part of that grammar. A request using a form it cannot run yet is refused with
+`QUERY_UNSUPPORTED: <form> is parsed but not yet executed`, never answered with
+wrong rows.
+
+| SPARQL 1.1 feature | Parsed | Executed |
+|---|---|---|
+| `SELECT`, `DISTINCT`, `REDUCED`, `FROM`, `FROM NAMED`, `LIMIT` | yes | yes |
+| Basic graph patterns, `UNION`, `GRAPH`, `VALUES` in a group, sub-`SELECT` | yes | yes |
+| `FILTER` comparisons, `&&`, `\|\|`, `!` and arithmetic over variables and literals | yes | yes |
+| `BIND` of `CONCAT`, an RDF-star function or a registered user-defined function | yes | yes |
+| `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` (with `DISTINCT`) over a variable, `GROUP BY` and `ORDER BY` a variable | yes | yes |
+| `INSERT DATA`, `DELETE DATA`, `INSERT/DELETE ... WHERE`, `DELETE WHERE`, `;` sequences | yes | yes |
+| `OPTIONAL`, `MINUS`, `FILTER [NOT] EXISTS`, `IN`, `NOT IN` | yes | no |
+| Property paths, `[ ]` blank nodes, `( )` collections | yes | no |
+| Built-in functions (`REGEX`, `STR`, `LANG`, ...), `SAMPLE`, `GROUP_CONCAT`, `SELECT` expressions | yes | no |
+| `HAVING`, `OFFSET`, expressions in `GROUP BY` and `ORDER BY`, `VALUES` after `WHERE` | yes | no |
+| `CONSTRUCT`, `ASK`, `DESCRIBE`, `BASE` | yes | no |
+| `SERVICE` | yes | no |
+| `WITH`, `USING`, `LOAD`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE`, `COPY` | yes | no |
+
+`parse_sparql11_query` and `parse_sparql11_update` in `kolibrie::parser`
+accept standard SPARQL 1.1 only. The default parser behind `execute` also
+accepts Kolibrie's extensions: RDF-star `<< >>` triples, user-defined functions
+called by a bare name, and aggregates written without `( ... AS ?x)`.
 
 #### Query with FILTER
 
@@ -722,6 +755,7 @@ fn main() {
     // Rule: parentOf(X, Y) ∧ parentOf(Y, Z) → ancestorOf(X, Z)
     let ancestor_rule = Rule {
         negative_premise: vec![],
+        builtins: Vec::new(),
         premise: vec![
             (
                 Term::Variable("X".to_string()),

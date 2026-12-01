@@ -180,6 +180,7 @@ impl PyKnowledgeGraph {
         let converted_rule = shared::rule::Rule {
             premise,
             negative_premise: vec![],
+            builtins: Vec::new(),
             // A bare `value` naming a premise variable is that variable, as before
             filters: rule
                 .filters

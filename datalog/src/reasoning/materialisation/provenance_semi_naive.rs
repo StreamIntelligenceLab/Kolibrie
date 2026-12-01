@@ -20,7 +20,7 @@ use crate::reasoning::Reasoner;
 use shared::dictionary::Dictionary;
 use shared::provenance::Provenance;
 use shared::quad_source::QuadSource;
-use shared::rule::Rule;
+use shared::rule::{apply_builtins, Rule};
 use shared::tag_store::TagStore;
 use shared::triple::Triple;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -158,7 +158,12 @@ impl<P: Provenance> ProvenanceInferenceStrategy<P> for ProvenanceSemiNaiveStrate
                 if provenance.is_exhausted() {
                     break;
                 }
-                let u32_binding = convert_string_binding_to_u32(binding, dictionary);
+                let mut u32_binding = convert_string_binding_to_u32(binding, dictionary);
+
+                // Built-ins are deterministic: they extend the binding and add no lineage
+                if !apply_builtins(&rule.builtins, &mut u32_binding, dictionary) {
+                    continue;
+                }
 
                 if !evaluate_filters(&u32_binding, &rule.filters, dictionary) {
                     continue;

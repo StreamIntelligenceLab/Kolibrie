@@ -37,6 +37,7 @@ fn knowledge_graph() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(has_grandparent_id),
@@ -76,6 +77,7 @@ fn backward_chaining() {
             Term::Variable("Y".to_string()),
         )],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(ancestor),
@@ -98,6 +100,7 @@ fn backward_chaining() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(ancestor),

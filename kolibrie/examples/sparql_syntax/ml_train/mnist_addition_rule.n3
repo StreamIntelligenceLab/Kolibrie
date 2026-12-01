@@ -1,0 +1,15 @@
+@prefix mnist: <http://mnist/> .
+@prefix math: <http://www.w3.org/2000/10/swap/math#> .
+
+# DeepProbLog: addition(X,Y,Z) :- digit(X,X2), digit(Y,Y2), Z is X2+Y2.
+# The neural predicate mnist:digit gives each image an xsd:integer 0..9, and math:sum does the
+# arithmetic once per grounding. It adds no probabilistic fact, so the lineage of a sum is the
+# conjunction of the two digit choices, and equal sums are disjoined in the SDD.
+
+{
+    ?q mnist:left ?x .
+    ?q mnist:right ?y .
+    ?x mnist:digit ?a .
+    ?y mnist:digit ?b .
+    (?a ?b) math:sum ?s .
+} => { ?q mnist:sum ?s . } .

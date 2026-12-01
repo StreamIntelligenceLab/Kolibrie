@@ -31,6 +31,7 @@ mod mnist_oracle {
         reasoner.add_rule(Rule {
             premise: body.iter().map(pattern).collect(),
             negative_premise: vec![],
+            builtins: Vec::new(),
             filters: vec![],
             conclusion: vec![pattern(&head)],
         });

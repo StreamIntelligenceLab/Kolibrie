@@ -29,6 +29,7 @@ fn main() {
             Term::Variable("Y".to_string()),
         )],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(ancestor_id),
@@ -51,6 +52,7 @@ fn main() {
             ),
         ],
         negative_premise: vec![],
+        builtins: Vec::new(),
         conclusion: vec![(
             Term::Variable("X".to_string()),
             Term::Constant(ancestor_id),

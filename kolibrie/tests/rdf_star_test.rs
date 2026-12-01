@@ -201,74 +201,67 @@ fn test_sparql_star_query_variable_in_quoted_triple() {
     );
 }
 
+/// The basic graph pattern of a `SELECT * WHERE { ... }` built around `pattern`
+fn parsed_bgp(pattern: &str) -> Vec<(String, String, String)> {
+    use kolibrie::parser::parse_combined_query;
+    use shared::query::{GroupGraphPattern, SparqlOperation};
+    let query = format!("SELECT * WHERE {{ {pattern} }}");
+    let (_, request) = parse_combined_query(&query)
+        .unwrap_or_else(|error| panic!("should parse {query}: {error:?}"));
+    let Some(SparqlOperation::Select(select)) = request.sparql else {
+        panic!("expected a SELECT");
+    };
+    let GroupGraphPattern::Bgp(triples) = select.pattern else {
+        panic!("expected one basic graph pattern, got {:?}", select.pattern);
+    };
+    triples
+        .into_iter()
+        .map(|(s, p, o)| (s.to_string(), p.to_string(), o.to_string()))
+        .collect()
+}
+
 #[test]
 fn test_sparql_parser_quoted_triple_pattern() {
-    use kolibrie::parser::parse_where;
-    let input = r#"WHERE { << <http://example.org/emp38> <http://example.org/jobTitle> <http://example.org/AssistantDesigner> >> <http://example.org/statedBy> ?who . }"#;
-    let result = parse_where(input);
-    assert!(
-        result.is_ok(),
-        "Should parse WHERE with quoted triple: {:?}",
-        result
+    let patterns = parsed_bgp(
+        "<< <http://example.org/emp38> <http://example.org/jobTitle> <http://example.org/AssistantDesigner> >> <http://example.org/statedBy> ?who .",
     );
-    let (_, where_clause) = result.unwrap();
-    let patterns = where_clause.patterns;
     assert_eq!(patterns.len(), 1, "Should have one pattern");
-    let (s, p, o) = &patterns[0];
-    println!("Subject: '{}'", s);
-    println!("Predicate: '{}'", p);
-    println!("Object: '{}'", o);
+    let (s, _, _) = &patterns[0];
     assert!(s.starts_with("<<"), "Subject should start with <<: '{}'", s);
     assert!(s.ends_with(">>"), "Subject should end with >>: '{}'", s);
 }
 
 #[test]
 fn test_parse_quoted_triple_simple() {
-    use kolibrie::parser::parse_quoted_triple;
-    let input = "<< <http://example.org/a> <http://example.org/b> <http://example.org/c> >> rest";
-    let result = parse_quoted_triple(input);
-    assert!(result.is_ok(), "Should parse quoted triple: {:?}", result);
-    let (remaining, matched) = result.unwrap();
-    assert_eq!(remaining, " rest");
-    assert!(matched.starts_with("<<"));
-    assert!(matched.ends_with(">>"));
+    let patterns = parsed_bgp(
+        "<< <http://example.org/a> <http://example.org/b> <http://example.org/c> >> <http://example.org/d> ?o",
+    );
+    assert_eq!(
+        patterns[0].0,
+        "<< <http://example.org/a> <http://example.org/b> <http://example.org/c> >>"
+    );
 }
 
 #[test]
 fn test_parse_quoted_triple_with_variable() {
-    use kolibrie::parser::parse_quoted_triple;
-    let input = "<< ?s <http://example.org/p> ?o >>";
-    let result = parse_quoted_triple(input);
-    assert!(
-        result.is_ok(),
-        "Should parse quoted triple with variables: {:?}",
-        result
-    );
+    let patterns = parsed_bgp("<< ?s <http://example.org/p> ?o >> <http://example.org/q> ?x");
+    assert_eq!(patterns[0].0, "<< ?s <http://example.org/p> ?o >>");
 }
 
 #[test]
 fn test_parse_quoted_triple_nested() {
-    use kolibrie::parser::parse_quoted_triple;
-    let input = "<< << <http://example.org/a> <http://example.org/b> <http://example.org/c> >> <http://example.org/d> <http://example.org/e> >>";
-    let result = parse_quoted_triple(input);
-    assert!(
-        result.is_ok(),
-        "Should parse nested quoted triple: {:?}",
-        result
+    let patterns = parsed_bgp(
+        "<< << <http://example.org/a> <http://example.org/b> <http://example.org/c> >> <http://example.org/d> <http://example.org/e> >> <http://example.org/f> ?o",
     );
+    assert!(patterns[0].0.starts_with("<< <<"));
+    assert!(patterns[0].0.ends_with(">>"));
 }
 
 #[test]
 fn test_parse_triple_block_with_quoted_subject() {
-    use kolibrie::parser::parse_triple_block;
-    let input = "<< <http://example.org/a> <http://example.org/b> <http://example.org/c> >> <http://example.org/d> <http://example.org/e>";
-    let result = parse_triple_block(input);
-    assert!(
-        result.is_ok(),
-        "Should parse triple block with quoted subject: {:?}",
-        result
+    let triples = parsed_bgp(
+        "<< <http://example.org/a> <http://example.org/b> <http://example.org/c> >> <http://example.org/d> <http://example.org/e>",
     );
-    let (_, triples) = result.unwrap();
     assert_eq!(triples.len(), 1);
     assert!(
         triples[0].0.starts_with("<<"),
@@ -335,20 +328,33 @@ fn test_decode_any_quoted_triple() {
     assert!(decoded.ends_with(">>"));
 }
 
+/// The FILTER of `SELECT * WHERE { ?t ?p ?o FILTER(...) }`, as the function name it calls
+fn parsed_filter_function(filter: &str) -> String {
+    use kolibrie::parser::parse_combined_query;
+    use shared::query::{FilterExpression, GroupGraphPattern, SparqlOperation};
+    let query = format!("SELECT * WHERE {{ ?t ?p ?o {filter} }}");
+    let (_, request) = parse_combined_query(&query)
+        .unwrap_or_else(|error| panic!("should parse {query}: {error:?}"));
+    let Some(SparqlOperation::Select(select)) = request.sparql else {
+        panic!("expected a SELECT");
+    };
+    let GroupGraphPattern::Join(elements) = select.pattern else {
+        panic!("expected a triple and a FILTER");
+    };
+    match &elements[1] {
+        GroupGraphPattern::Filter(FilterExpression::FunctionCall(name, _)) => name.to_string(),
+        other => panic!("expected a function-call FILTER, got {other:?}"),
+    }
+}
+
 #[test]
 fn test_parse_function_call_istriple() {
-    use kolibrie::parser::parse_filter;
-    let input = "FILTER(isTRIPLE(?x))";
-    let result = parse_filter(input);
-    assert!(result.is_ok(), "Should parse FILTER(isTRIPLE(?x))");
+    assert_eq!(parsed_filter_function("FILTER(isTRIPLE(?t))"), "isTRIPLE");
 }
 
 #[test]
 fn test_parse_function_call_subject() {
-    use kolibrie::parser::parse_filter;
-    let input = "FILTER(SUBJECT(?t))";
-    let result = parse_filter(input);
-    assert!(result.is_ok(), "Should parse FILTER(SUBJECT(?t))");
+    assert_eq!(parsed_filter_function("FILTER(SUBJECT(?t))"), "SUBJECT");
 }
 
 #[test]
