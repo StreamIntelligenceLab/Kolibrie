@@ -31,6 +31,8 @@ use shared::triple::Triple;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+pub(super) mod dred;
+
 /// Most new facts a round scans directly before it groups them by premise shape instead
 const SCAN_LIMIT: usize = 64;
 
@@ -106,6 +108,45 @@ impl Graph {
         self.order.push(triple);
         true
     }
+
+    /// Takes a triple out; `order` keeps a stale entry until [`Graph::compact`]
+    fn remove(&mut self, triple: &Triple) -> bool {
+        if self.sequence.remove(triple).is_none() {
+            return false;
+        }
+        self.index.delete(triple);
+        true
+    }
+
+    /// Drops the stale entries removals left in `order` once they outnumber the live ones
+    fn compact(&mut self) {
+        if self.order.len() <= 2 * self.sequence.len() {
+            return;
+        }
+        let mut live: Vec<(usize, Triple)> = self
+            .sequence
+            .iter()
+            .map(|(t, &at)| (at, t.clone()))
+            .collect();
+        live.sort_unstable();
+        self.order.clear();
+        for (at, (_, triple)) in live.into_iter().enumerate() {
+            self.sequence.insert(triple.clone(), at);
+            self.order.push(triple);
+        }
+    }
+}
+
+/// What [`SrlReasoner::commit`] does with the triples it is handed besides adding them
+#[derive(Debug, Default)]
+enum Collect {
+    /// Only adds them
+    #[default]
+    Off,
+    /// Adds them and records every one, new or not
+    Record(HashSet<Triple>),
+    /// Records them without adding any
+    Peek(HashSet<Triple>),
 }
 
 /// The witnesses of head blank nodes, by rule index and solution
@@ -129,6 +170,7 @@ pub struct SrlReasoner {
     /// Budgets for [`SrlReasoner::infer`]
     pub limits: Limits,
     pub(crate) proofs: Option<Proofs>,
+    collect: Collect,
 }
 
 /// What a proof of a run needs: how each inferred triple was first derived, where input facts
@@ -415,41 +457,53 @@ impl SrlReasoner {
             }
             let delta: Vec<Triple> = self.evaluation.order[since..].to_vec();
             since = self.evaluation.order.len();
-            let shapes: BTreeSet<u8> = general
-                .iter()
-                .flat_map(|&i| seeds_of(&rules[i], i))
-                .map(|(step, atom, rule)| {
-                    let Step::Match(atoms) = &rules[rule].steps[step] else {
-                        unreachable!("seeds name match steps");
-                    };
-                    shape_of(atom_constants(&atoms[atom]))
-                })
-                .collect();
-            let groups = (delta.len() > SCAN_LIMIT).then(|| DeltaGroups::new(&delta, &shapes));
-            let delta = match &groups {
-                Some(groups) => Delta::Grouped(groups),
-                None => Delta::Facts(&delta),
-            };
-            for &index in general {
-                let rule = &rules[index];
-                if self.fire_rows(index, rule, Some(delta), run)? {
-                    continue;
-                }
-                // A solution found twice gives the same triples, unless its blank nodes are
-                // Skolem terms minted per firing, so only then are solutions deduplicated
-                let dedup = self.skolems.is_some();
-                let mut seen: HashSet<Vec<(String, u32)>> = HashSet::new();
-                let mut solutions = Vec::new();
-                for (step, atom, _) in seeds_of(rule, index) {
-                    let seed = Seed { step, atom, delta };
-                    for binding in self.solutions(rule, Some(seed), run) {
-                        if !dedup || seen.insert(key(&binding)) {
-                            solutions.push(binding);
-                        }
+            self.fire_delta(rules, general, &delta, run)?;
+        }
+        Ok(())
+    }
+
+    /// Fires the `general` rules on every solution with a top-level atom matched in `delta`
+    fn fire_delta(
+        &mut self,
+        rules: &[Compiled],
+        general: &[usize],
+        delta: &[Triple],
+        run: &Run,
+    ) -> Result<(), N3Error> {
+        let shapes: BTreeSet<u8> = general
+            .iter()
+            .flat_map(|&i| seeds_of(&rules[i], i))
+            .map(|(step, atom, rule)| {
+                let Step::Match(atoms) = &rules[rule].steps[step] else {
+                    unreachable!("seeds name match steps");
+                };
+                shape_of(atom_constants(&atoms[atom]))
+            })
+            .collect();
+        let groups = (delta.len() > SCAN_LIMIT).then(|| DeltaGroups::new(delta, &shapes));
+        let delta = match &groups {
+            Some(groups) => Delta::Grouped(groups),
+            None => Delta::Facts(delta),
+        };
+        for &index in general {
+            let rule = &rules[index];
+            if self.fire_rows(index, rule, Some(delta), run)? {
+                continue;
+            }
+            // A solution found twice gives the same triples, unless its blank nodes are
+            // Skolem terms minted per firing, so only then are solutions deduplicated
+            let dedup = self.skolems.is_some();
+            let mut seen: HashSet<Vec<(String, u32)>> = HashSet::new();
+            let mut solutions = Vec::new();
+            for (step, atom, _) in seeds_of(rule, index) {
+                let seed = Seed { step, atom, delta };
+                for binding in self.solutions(rule, Some(seed), run) {
+                    if !dedup || seen.insert(key(&binding)) {
+                        solutions.push(binding);
                     }
                 }
-                self.fire(index, rule, solutions, run)?;
             }
+            self.fire(index, rule, solutions, run)?;
         }
         Ok(())
     }
@@ -505,6 +559,14 @@ impl SrlReasoner {
         triples: Vec<(Triple, usize)>,
         solution: impl Fn(usize) -> Binding,
     ) -> Result<(), N3Error> {
+        match &mut self.collect {
+            Collect::Off => {}
+            Collect::Record(seen) => seen.extend(triples.iter().map(|(t, _)| t.clone())),
+            Collect::Peek(seen) => {
+                seen.extend(triples.into_iter().map(|(t, _)| t));
+                return Ok(());
+            }
+        }
         for (triple, origin) in triples {
             if self.evaluation.insert(triple.clone()) {
                 if let Some(proofs) = self.proofs.as_mut() {
@@ -515,7 +577,7 @@ impl SrlReasoner {
                 self.inferred.push(triple);
             }
         }
-        if self.evaluation.order.len() > self.limits.max_facts {
+        if self.evaluation.sequence.len() > self.limits.max_facts {
             return Err(N3Error::Limit(format!("{} facts", self.limits.max_facts)));
         }
         Ok(())

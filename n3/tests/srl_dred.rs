@@ -1,0 +1,190 @@
+/*
+ * Copyright © 2026 Volodymyr Kadzhaia
+ * Copyright © 2026 Pieter Bonte
+ * KU Leuven — Stream Intelligence Lab, Belgium
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
+ * you can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! SPARQL 1.2 RL delete-and-rederive maintenance, checked after every change against a fresh run,
+//! starting from each W3C evaluation case
+
+mod srl_cases;
+
+use n3::srl::{parse_ruleset, SrlDredReasoner, SrlReasoner, Stratification};
+use n3::syntax::{Document, Statement};
+use n3::terms::TermStore;
+use shared::triple::Triple;
+use srl_cases::{cases, turtle, Case};
+
+const CLOCK: i64 = 1_767_225_600_000;
+const STEPS: usize = 40;
+const SEEDS: u64 = 4;
+
+/// A small xorshift generator, so each case replays the same steps
+struct Steps(u64);
+
+impl Steps {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % bound.max(1) as u64) as usize
+    }
+}
+
+fn statements(store: &TermStore, facts: impl IntoIterator<Item = Triple>) -> Vec<Statement> {
+    facts.into_iter().map(|t| store.statement(&t)).collect()
+}
+
+/// Every fact a from-scratch run derives from `base`, as statements
+fn fresh(
+    store: &TermStore,
+    set: &n3::srl::RuleSet,
+    stratification: Stratification,
+    base: &[Triple],
+) -> Result<Vec<Statement>, String> {
+    let mut reasoner = SrlReasoner::with_store(store.clone());
+    reasoner.pin_clock(CLOCK);
+    reasoner.load_triples(base);
+    reasoner
+        .infer_with(set, stratification)
+        .map_err(|e| e.to_string())?;
+    let mut facts = Vec::new();
+    reasoner.take_facts().for_each_quad_in_graph(
+        shared::dataset_index::GraphId::Default,
+        |subject, predicate, object| {
+            facts.push(Triple {
+                subject,
+                predicate,
+                object,
+            })
+        },
+    );
+    Ok(statements(&reasoner.store, facts))
+}
+
+/// Runs random base graph changes from one case's data, comparing with a fresh run every step;
+/// returns whether the case was maintained incrementally, or `None` when it has no triples to
+/// change
+fn check_case(
+    case: &Case,
+    stratification: Stratification,
+    seed: u64,
+) -> Result<Option<bool>, String> {
+    let text = std::fs::read_to_string(&case.action).map_err(|e| e.to_string())?;
+    let base_iri = format!("file://{}", case.action.display());
+    let set = parse_ruleset(&text, Some(&base_iri)).map_err(|e| e.to_string())?;
+
+    let mut reasoner = SrlReasoner::new();
+    reasoner.pin_clock(CLOCK);
+    if let Some(data) = &case.data {
+        let document = Document {
+            statements: turtle(data)?,
+            prefixes: Vec::new(),
+        };
+        reasoner.load(&document).map_err(|e| e.to_string())?;
+    }
+    let mut universe: Vec<Triple> = Vec::new();
+    if let Some(data) = &case.data {
+        universe.extend(
+            turtle(data)?
+                .iter()
+                .map(|s| reasoner.store.encode_statement(s)),
+        );
+    }
+    if let Some(result) = &case.result {
+        for statement in turtle(result)? {
+            if statement.is_ground() {
+                universe.push(reasoner.store.encode_statement(&statement));
+            }
+        }
+    }
+    if universe.is_empty() {
+        return Ok(None);
+    }
+
+    let mut maintained =
+        SrlDredReasoner::new(reasoner, &set, stratification).map_err(|e| e.to_string())?;
+    let mut steps = Steps(0x9e37_79b9_7f4a_7c15 ^ (seed << 8) ^ case.name.len() as u64 | 1);
+    for step in 0..STEPS {
+        let base: Vec<Triple> = maintained.base().iter().cloned().collect();
+        let deletions: Vec<Triple> = (0..steps.below(3))
+            .filter(|_| !base.is_empty())
+            .map(|_| base[steps.below(base.len())].clone())
+            .collect();
+        let insertions: Vec<Triple> = (0..steps.below(3))
+            .map(|_| universe[steps.below(universe.len())].clone())
+            .collect();
+        maintained
+            .maintain(&insertions, &deletions)
+            .map_err(|e| format!("step {step}: {e}"))?;
+        let base: Vec<Triple> = maintained.base().iter().cloned().collect();
+        let expected = fresh(maintained.store(), &set, stratification, &base)?;
+        let actual = statements(maintained.store(), maintained.facts());
+        if !n3::srl::iso::isomorphic(&actual, &expected) {
+            let show = |s: Vec<Statement>| {
+                s.iter()
+                    .map(|s| format!("    {s}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let readable = |facts: &[Triple]| statements(maintained.store(), facts.to_vec());
+            return Err(format!(
+                "step {step} (+{:?} -{:?})\n  extra:\n{}\n  missing:\n{}",
+                readable(&insertions),
+                readable(&deletions),
+                show(n3::srl::iso::difference(&actual, &expected)),
+                show(n3::srl::iso::difference(&expected, &actual)),
+            ));
+        }
+    }
+    Ok(Some(maintained.is_incremental()))
+}
+
+/// Checks every evaluation case in `dirs`, returning how many were maintained incrementally and
+/// how many from scratch
+fn check(dirs: &[&str], stratification: Stratification) -> (usize, usize) {
+    let mut failures = Vec::new();
+    let (mut incremental, mut from_scratch) = (0, 0);
+    for dir in dirs {
+        for case in cases(dir) {
+            if case.kind != "RulesEvalTest" {
+                continue;
+            }
+            for seed in 0..SEEDS {
+                match check_case(&case, stratification, seed) {
+                    Ok(Some(true)) => incremental += 1,
+                    Ok(Some(false)) => from_scratch += 1,
+                    Ok(None) => {}
+                    Err(reason) => {
+                        failures.push(format!("{dir}/{} seed {seed}: {reason}", case.name))
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} cases diverge from a fresh run:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    (incremental, from_scratch)
+}
+
+#[test]
+fn every_evaluation_case_follows_random_base_changes() {
+    let (incremental, from_scratch) = check(&["eval", "eval2", "examples"], Stratification::Spec);
+    assert_eq!(from_scratch, 0, "spec stratification is always incremental");
+    assert!(incremental > 0);
+}
+
+#[test]
+fn chain_stratification_rederives_from_scratch_after_every_change() {
+    let (incremental, from_scratch) = check(&["eval", "eval2", "examples"], Stratification::Chains);
+    assert_eq!(incremental, 0, "chain stratification is never incremental");
+    assert!(from_scratch > 0);
+}

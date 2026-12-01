@@ -1,0 +1,433 @@
+/*
+ * Copyright © 2026 Volodymyr Kadzhaia
+ * Copyright © 2026 Pieter Bonte
+ * KU Leuven — Stream Intelligence Lab, Belgium
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
+ * you can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! A SPARQL 1.2 RL materialisation kept up to date under base graph insertions and deletions
+
+use super::{Collect, Compiled, Graph, Run, SrlReasoner, Step};
+use crate::error::N3Error;
+use crate::matcher::{atom_constants, Delta};
+use crate::srl::analyze::{stratify, Stratification};
+use crate::syntax::srl::RuleSet;
+use crate::terms::TermStore;
+use shared::reasoning::dred::{Change, Dred, DredEngine, TripleSet};
+use shared::terms::Binding;
+use shared::triple::Triple;
+use std::collections::HashSet;
+
+/// A SPARQL 1.2 RL materialisation maintained by delete and rederive
+///
+/// Strata of rules whose bodies are triple patterns and filters are maintained by delete and
+/// rederive; strata with negation, aggregation, assignment, `GROUND` or blank node heads are
+/// recomputed when their input changes. With chain stratification every change re-derives the
+/// whole rule set from scratch.
+#[derive(Debug)]
+pub struct SrlDredReasoner {
+    mode: Mode,
+}
+
+#[derive(Debug)]
+enum Mode {
+    Dred { engine: Box<Engine>, dred: Dred },
+    FromScratch(FromScratch),
+}
+
+impl SrlDredReasoner {
+    /// Takes the facts loaded into `reasoner` as the base graph and materialises `set` over them
+    ///
+    /// # Errors
+    /// As [`SrlReasoner::infer_with`]
+    pub fn new(
+        mut reasoner: SrlReasoner,
+        set: &RuleSet,
+        stratification: Stratification,
+    ) -> Result<Self, N3Error> {
+        let base: Vec<Triple> = reasoner.evaluation.order.clone();
+        if stratification == Stratification::Chains || reasoner.proofs.is_some() {
+            let mut scratch = FromScratch {
+                set: set.clone(),
+                stratification,
+                limits: reasoner.limits.clone(),
+                clock: reasoner.context.clock.get().copied(),
+                store: std::mem::take(&mut reasoner.store),
+                base: base.into_iter().collect(),
+                facts: TripleSet::default(),
+            };
+            scratch.run()?;
+            return Ok(SrlDredReasoner {
+                mode: Mode::FromScratch(scratch),
+            });
+        }
+        let strata = stratify(set)?;
+        let (rules, run) = reasoner.prepare(set)?;
+        let mut layers = vec![Layer {
+            data: true,
+            ..Layer::default()
+        }];
+        for stratum in strata {
+            let monotone =
+                stratum.once.is_empty() && stratum.general.iter().all(|&i| monotone(&rules[i]));
+            let mut reads = Vec::new();
+            let mut reads_base = false;
+            for &i in stratum.once.iter().chain(&stratum.general) {
+                reads_of(&rules[i].steps, &mut reads);
+                reads_base |= rules[i].ground || ground_negation(&rules[i].steps);
+            }
+            layers.push(Layer {
+                once: stratum.once,
+                general: stratum.general,
+                monotone,
+                reads,
+                reads_base,
+                data: false,
+            });
+        }
+        let data = set
+            .data
+            .iter()
+            .map(|statement| reasoner.store.encode_statement(statement))
+            .collect();
+        let mut engine = Engine {
+            reasoner,
+            rules,
+            run,
+            data,
+            layers,
+            error: None,
+        };
+        let dred = Dred::load(&mut engine, base);
+        engine.check()?;
+        let engine = Box::new(engine);
+        Ok(SrlDredReasoner {
+            mode: Mode::Dred { engine, dred },
+        })
+    }
+
+    /// Removes `deletions` from and adds `insertions` to the base graph, and updates what follows
+    ///
+    /// # Errors
+    /// [`N3Error::Limit`] when evaluation outgrows the reasoner's limits; the materialisation is
+    /// then incomplete
+    pub fn maintain(
+        &mut self,
+        insertions: &[Triple],
+        deletions: &[Triple],
+    ) -> Result<Change, N3Error> {
+        match &mut self.mode {
+            Mode::Dred { engine, dred } => {
+                engine.reasoner.evaluation.compact();
+                if let Some(base) = engine.reasoner.base.as_mut() {
+                    apply(base, insertions, deletions);
+                }
+                let change = dred.maintain(engine.as_mut(), insertions, deletions);
+                engine.check()?;
+                Ok(change)
+            }
+            Mode::FromScratch(scratch) => {
+                let before = scratch.facts.clone();
+                let inserted: HashSet<&Triple> = insertions.iter().collect();
+                for fact in deletions {
+                    if !inserted.contains(fact) {
+                        scratch.base.remove(fact);
+                    }
+                }
+                scratch.base.extend(insertions.iter().cloned());
+                scratch.run()?;
+                let mut added: Vec<Triple> = scratch.facts.difference(&before).cloned().collect();
+                let mut removed: Vec<Triple> = before.difference(&scratch.facts).cloned().collect();
+                added.sort();
+                removed.sort();
+                Ok(Change { added, removed })
+            }
+        }
+    }
+
+    /// Every fact: the base graph and what is inferred from it
+    pub fn facts(&self) -> TripleSet {
+        match &self.mode {
+            Mode::Dred { dred, .. } => dred.facts(),
+            Mode::FromScratch(scratch) => scratch.facts.clone(),
+        }
+    }
+
+    /// The base graph
+    pub fn base(&self) -> &TripleSet {
+        match &self.mode {
+            Mode::Dred { dred, .. } => dred.base(),
+            Mode::FromScratch(scratch) => &scratch.base,
+        }
+    }
+
+    /// The inferred triples that are not also in the base graph
+    pub fn inferred(&self) -> TripleSet {
+        match &self.mode {
+            Mode::Dred { dred, .. } => dred.derived_only(),
+            Mode::FromScratch(scratch) => {
+                scratch.facts.difference(&scratch.base).cloned().collect()
+            }
+        }
+    }
+
+    /// Whether changes are maintained by delete and rederive rather than re-derived from scratch
+    pub fn is_incremental(&self) -> bool {
+        matches!(self.mode, Mode::Dred { .. })
+    }
+
+    /// The term store the facts are encoded against
+    pub fn store(&self) -> &TermStore {
+        match &self.mode {
+            Mode::Dred { engine, .. } => &engine.reasoner.store,
+            Mode::FromScratch(scratch) => &scratch.store,
+        }
+    }
+
+    /// The term store, to encode the terms of new base triples
+    pub fn store_mut(&mut self) -> &mut TermStore {
+        match &mut self.mode {
+            Mode::Dred { engine, .. } => &mut engine.reasoner.store,
+            Mode::FromScratch(scratch) => &mut scratch.store,
+        }
+    }
+}
+
+/// Applies a base graph change to a graph, a triple in both lists staying in
+fn apply(graph: &mut Graph, insertions: &[Triple], deletions: &[Triple]) {
+    let inserted: HashSet<&Triple> = insertions.iter().collect();
+    for fact in deletions {
+        if !inserted.contains(fact) {
+            graph.remove(fact);
+        }
+    }
+    for fact in insertions {
+        graph.insert(fact.clone());
+    }
+}
+
+/// Whether a rule's conclusions only grow with its input and a new fact can seed it
+fn monotone(rule: &Compiled) -> bool {
+    !rule.ground
+        && !rule.head.iter().any(|atom| atom.has_exists())
+        && rule
+            .steps
+            .iter()
+            .all(|step| matches!(step, Step::Match(_) | Step::Filter(_)))
+        && rule
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Match(atoms) if !atoms.is_empty()))
+}
+
+/// The constants of every pattern a body reads, inside negations and groups too
+fn reads_of(steps: &[Step], out: &mut Vec<[Option<u32>; 3]>) {
+    for step in steps {
+        match step {
+            Step::Match(atoms) => out.extend(atoms.iter().map(atom_constants)),
+            Step::Not { steps, .. } | Step::Group { steps, .. } => reads_of(steps, out),
+            Step::Filter(_) | Step::Assign(..) => {}
+        }
+    }
+}
+
+/// Whether a body has a `NOT GROUND` anywhere
+fn ground_negation(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step {
+        Step::Not { ground, steps } => *ground || ground_negation(steps),
+        Step::Group { steps, .. } => ground_negation(steps),
+        Step::Match(_) | Step::Filter(_) | Step::Assign(..) => false,
+    })
+}
+
+/// One stratum as delete and rederive sees it; the first holds the rule set's DATA triples
+#[derive(Debug, Default)]
+struct Layer {
+    once: Vec<usize>,
+    general: Vec<usize>,
+    monotone: bool,
+    reads: Vec<[Option<u32>; 3]>,
+    reads_base: bool,
+    data: bool,
+}
+
+#[derive(Debug)]
+struct Engine {
+    reasoner: SrlReasoner,
+    rules: Vec<Compiled>,
+    run: Run,
+    data: Vec<Triple>,
+    layers: Vec<Layer>,
+    error: Option<N3Error>,
+}
+
+impl Engine {
+    /// The first error evaluation ran into since the last check
+    fn check(&mut self) -> Result<(), N3Error> {
+        match self.error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs `evaluate` with `collect` in place and returns what it collected
+    fn collecting(
+        &mut self,
+        collect: Collect,
+        evaluate: impl FnOnce(&mut Engine) -> Result<(), N3Error>,
+    ) -> HashSet<Triple> {
+        self.reasoner.collect = collect;
+        if let Err(error) = evaluate(self) {
+            self.error.get_or_insert(error);
+        }
+        match std::mem::take(&mut self.reasoner.collect) {
+            Collect::Record(seen) | Collect::Peek(seen) => seen,
+            Collect::Off => HashSet::new(),
+        }
+    }
+}
+
+impl DredEngine for Engine {
+    fn strata(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn is_monotone(&self, stratum: usize) -> bool {
+        self.layers[stratum].monotone
+    }
+
+    fn affected_by(&self, stratum: usize, fact: &Triple) -> bool {
+        let fits = |constant: Option<u32>, id: u32| constant.is_none_or(|c| c == id);
+        self.layers[stratum].reads.iter().any(|[s, p, o]| {
+            fits(*s, fact.subject) && fits(*p, fact.predicate) && fits(*o, fact.object)
+        })
+    }
+
+    fn reads_base(&self, stratum: usize) -> bool {
+        self.layers[stratum].reads_base
+    }
+
+    fn fire_seeded(&mut self, stratum: usize, delta: &[Triple]) -> Vec<Triple> {
+        let general = self.layers[stratum].general.clone();
+        self.collecting(Collect::Peek(HashSet::new()), |engine| {
+            engine
+                .reasoner
+                .fire_delta(&engine.rules, &general, delta, &engine.run)
+        })
+        .into_iter()
+        .collect()
+    }
+
+    fn rederivable(&mut self, stratum: usize, fact: &Triple) -> bool {
+        let general = self.layers[stratum].general.clone();
+        let concluded = self.collecting(Collect::Peek(HashSet::new()), |engine| {
+            let reasoner = &mut engine.reasoner;
+            for &index in &general {
+                let rule = &engine.rules[index];
+                for atom in &rule.head {
+                    let bindings: Vec<Binding> = reasoner
+                        .context
+                        .matcher(
+                            &mut reasoner.store,
+                            &reasoner.evaluation.index,
+                            &reasoner.evaluation.sequence,
+                        )
+                        .solve(
+                            std::slice::from_ref(atom),
+                            Some((0, Delta::Facts(std::slice::from_ref(fact)))),
+                            Binding::new(),
+                        );
+                    if bindings.is_empty() {
+                        continue;
+                    }
+                    let solutions =
+                        reasoner.run_steps(&rule.steps, rule.ground, bindings, None, &engine.run);
+                    reasoner.fire(index, rule, solutions, &engine.run)?;
+                    if matches!(&reasoner.collect, Collect::Peek(seen) if seen.contains(fact)) {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        });
+        concluded.contains(fact)
+    }
+
+    fn recompute(&mut self, stratum: usize) -> Vec<Triple> {
+        if self.layers[stratum].data {
+            for triple in self.data.clone() {
+                self.reasoner.evaluation.insert(triple);
+            }
+            return self.data.clone();
+        }
+        let once = self.layers[stratum].once.clone();
+        let general = self.layers[stratum].general.clone();
+        self.collecting(Collect::Record(HashSet::new()), |engine| {
+            let reasoner = &mut engine.reasoner;
+            for &index in &once {
+                let rule = &engine.rules[index];
+                let solutions = reasoner.solutions(rule, None, &engine.run);
+                reasoner.fire(index, rule, solutions, &engine.run)?;
+            }
+            reasoner.saturate(&engine.rules, &general, &general, &engine.run)
+        })
+        .into_iter()
+        .collect()
+    }
+
+    fn contains(&self, fact: &Triple) -> bool {
+        self.reasoner.evaluation.sequence.contains_key(fact)
+    }
+
+    fn insert(&mut self, fact: &Triple) -> bool {
+        self.reasoner.evaluation.insert(fact.clone())
+    }
+
+    fn remove(&mut self, fact: &Triple) -> bool {
+        self.reasoner.evaluation.remove(fact)
+    }
+}
+
+/// A rule set re-derived from scratch on every change
+#[derive(Debug)]
+struct FromScratch {
+    set: RuleSet,
+    stratification: Stratification,
+    limits: crate::reasoner::Limits,
+    clock: Option<(i64, u32)>,
+    store: TermStore,
+    base: TripleSet,
+    facts: TripleSet,
+}
+
+impl FromScratch {
+    fn run(&mut self) -> Result<(), N3Error> {
+        let mut reasoner = SrlReasoner::with_store(std::mem::take(&mut self.store));
+        reasoner.limits = self.limits.clone();
+        if let Some(clock) = self.clock {
+            let _ = reasoner.context.clock.set(clock);
+        }
+        let base: Vec<Triple> = self.base.iter().cloned().collect();
+        reasoner.load_triples(&base);
+        let result = reasoner
+            .infer_with(&self.set, self.stratification)
+            .map(|_| ());
+        let mut facts = TripleSet::default();
+        reasoner.take_facts().for_each_quad_in_graph(
+            shared::dataset_index::GraphId::Default,
+            |s, p, o| {
+                facts.insert(Triple {
+                    subject: s,
+                    predicate: p,
+                    object: o,
+                });
+            },
+        );
+        self.store = std::mem::take(&mut reasoner.store);
+        self.facts = facts;
+        result
+    }
+}
