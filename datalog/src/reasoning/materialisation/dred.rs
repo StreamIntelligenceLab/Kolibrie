@@ -21,6 +21,7 @@ use shared::term_encoder::SharedTerms;
 use shared::terms::{Term, TriplePattern};
 use shared::triple::Triple;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 type Binding = HashMap<String, u32>;
 
@@ -310,6 +311,23 @@ impl Engine {
         bindings
     }
 
+    /// Calls `visit` with each extension of `binding` that satisfies `premises` over the store,
+    /// joining depth first so that a break stops the join at once
+    fn each_solution(
+        &self,
+        premises: &[TriplePattern],
+        binding: Binding,
+        visit: &mut dyn FnMut(&Binding) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let Some((first, rest)) = premises.split_first() else {
+            return visit(&binding);
+        };
+        for binding in join(self.facts(), first, vec![binding]) {
+            self.each_solution(rest, binding, visit)?;
+        }
+        ControlFlow::Continue(())
+    }
+
     /// Every binding satisfying all of a rule's premises over the store
     fn solutions(&self, rule: &Rule) -> Vec<Binding> {
         match rule.premise.first() {
@@ -401,52 +419,53 @@ impl DredEngine for Engine {
         stratum: usize,
         fact: &Triple,
         rules: Rules,
-        limit: usize,
-    ) -> Vec<Vec<Triple>> {
-        let mut bodies = Vec::new();
+        visit: &mut dyn FnMut(&[Triple]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let recursive = self.strata[stratum].recursive;
         let wanted = match rules {
             Rules::All => true,
             Rules::Recursive => recursive,
             Rules::Nonrecursive => !recursive,
         };
-        if !wanted || limit == 0 {
-            return bodies;
+        if !wanted {
+            return ControlFlow::Continue(());
         }
-        for &r in &self.strata[stratum].rules {
-            let rule = &self.reasoner.rules[r];
-            let body: HashSet<&str> = rule.premise.iter().flat_map(pattern_variables).collect();
-            for head in &rule.conclusion {
-                let mut binding = Binding::new();
-                if !matches_rule_pattern(head, fact, &mut binding) {
-                    continue;
-                }
-                binding.retain(|variable, _| body.contains(variable.as_str()));
-                let mut bindings = vec![binding];
-                for pattern in &rule.premise {
-                    bindings = join(self.facts(), pattern, bindings);
-                }
-                for binding in bindings {
-                    let mut concluded = Vec::new();
-                    self.with_dictionary(|dictionary| {
-                        self.conclude(rule, vec![binding.clone()], dictionary, &mut concluded)
-                    });
-                    if !concluded.contains(fact) {
-                        continue;
+        let engine = &*self;
+        engine
+            .with_dictionary(|dictionary| {
+                for &r in &engine.strata[stratum].rules {
+                    let rule = &engine.reasoner.rules[r];
+                    let body: HashSet<&str> =
+                        rule.premise.iter().flat_map(pattern_variables).collect();
+                    for head in &rule.conclusion {
+                        let mut binding = Binding::new();
+                        if !matches_rule_pattern(head, fact, &mut binding) {
+                            continue;
+                        }
+                        binding.retain(|variable, _| body.contains(variable.as_str()));
+                        engine.each_solution(&rule.premise, binding, &mut |binding| {
+                            let mut concluded = Vec::new();
+                            engine.conclude(
+                                rule,
+                                vec![binding.clone()],
+                                dictionary,
+                                &mut concluded,
+                            );
+                            let premises: Option<Vec<Triple>> = rule
+                                .premise
+                                .iter()
+                                .map(|pattern| instantiate(pattern, binding))
+                                .collect();
+                            match premises {
+                                Some(premises) if concluded.contains(fact) => visit(&premises),
+                                _ => ControlFlow::Continue(()),
+                            }
+                        })?;
                     }
-                    let premises: Option<Vec<Triple>> = rule
-                        .premise
-                        .iter()
-                        .map(|pattern| instantiate(pattern, &binding))
-                        .collect();
-                    bodies.extend(premises);
-                    if bodies.len() >= limit {
-                        return bodies;
-                    }
                 }
-            }
-        }
-        bodies
+                ControlFlow::Continue(())
+            })
+            .unwrap_or(ControlFlow::Continue(()))
     }
 
     fn recompute(&mut self, stratum: usize) -> Vec<Triple> {

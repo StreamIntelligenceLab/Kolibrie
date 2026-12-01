@@ -24,6 +24,7 @@ use shared::reasoning::dred::{Change, Dred, DredEngine, Rules, TripleSet};
 use shared::terms::Binding;
 use shared::triple::Triple;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 /// A SPARQL 1.2 RL materialisation maintained by delete and rederive
 ///
@@ -351,45 +352,59 @@ impl DredEngine for Engine {
         stratum: usize,
         fact: &Triple,
         rules: Rules,
-        limit: usize,
-    ) -> Vec<Vec<Triple>> {
-        let mut bodies = Vec::new();
+        visit: &mut dyn FnMut(&[Triple]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         for &index in &self.layers[stratum].general {
             let wanted = match rules {
                 Rules::All => true,
                 Rules::Recursive => self.recursive[index],
                 Rules::Nonrecursive => !self.recursive[index],
             };
-            if !wanted || bodies.len() >= limit {
+            if !wanted {
                 continue;
             }
             let rule = &self.rules[index];
             let reasoner = &mut self.reasoner;
             if let Some(rows) = &rule.rows {
-                let join = RowJoin {
-                    facts: &reasoner.evaluation.index,
-                    sequence: &reasoner.evaluation.sequence,
-                    ordered: false,
-                };
-                let found: Vec<Vec<u32>> = rows
-                    .plan
-                    .rows_concluding(fact)
-                    .into_iter()
-                    .flat_map(|row| join.extending(&rows.plan, row))
-                    .filter(|row| rows.plan.conclusion(row).contains(fact))
-                    .collect();
-                for row in found {
-                    let solution = RowSolution {
-                        plan: &rows.plan,
-                        row: &row,
+                for start in rows.plan.rows_concluding(fact) {
+                    let join = RowJoin {
+                        facts: &reasoner.evaluation.index,
+                        sequence: &reasoner.evaluation.sequence,
+                        ordered: false,
                     };
-                    let kept = rows.filters.iter().all(|filter| {
-                        reasoner
-                            .value(filter, &solution, &self.run)
-                            .is_some_and(|v| ebv(&v) == Ok(true))
+                    let concludes = |row: &[u32]| rows.plan.conclusion(row).contains(fact);
+                    if rows.filters.is_empty() {
+                        join.each_extending(&rows.plan, start, &mut |row| {
+                            if concludes(row) {
+                                visit(&rows.plan.premises(row))
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        })?;
+                        continue;
+                    }
+                    // Filters need the reasoner while the join holds its index, so the rows
+                    // are gathered first
+                    let mut found = Vec::new();
+                    let _ = join.each_extending(&rows.plan, start, &mut |row| {
+                        if concludes(row) {
+                            found.push(row.to_vec());
+                        }
+                        ControlFlow::Continue(())
                     });
-                    if kept {
-                        bodies.push(rows.plan.premises(&row));
+                    for row in found {
+                        let solution = RowSolution {
+                            plan: &rows.plan,
+                            row: &row,
+                        };
+                        let kept = rows.filters.iter().all(|filter| {
+                            reasoner
+                                .value(filter, &solution, &self.run)
+                                .is_some_and(|v| ebv(&v) == Ok(true))
+                        });
+                        if kept {
+                            visit(&rows.plan.premises(&row))?;
+                        }
                     }
                 }
                 continue;
@@ -446,12 +461,13 @@ impl DredEngine for Engine {
                         })
                         .map(&mut ground)
                         .collect();
-                    bodies.extend(body);
+                    if let Some(body) = body {
+                        visit(&body)?;
+                    }
                 }
             }
         }
-        bodies.truncate(limit);
-        bodies
+        ControlFlow::Continue(())
     }
 
     fn recompute(&mut self, stratum: usize) -> Vec<Triple> {

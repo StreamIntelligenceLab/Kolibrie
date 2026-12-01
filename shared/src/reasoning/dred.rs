@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::ControlFlow;
 
 use crate::id_hash::TermBuildHasher;
 use crate::triple::Triple;
@@ -53,15 +54,15 @@ pub trait DredEngine {
     /// `delta` and the others in the store
     fn fire_seeded(&mut self, stratum: usize, delta: &[Triple]) -> Vec<Triple>;
 
-    /// The body facts of instances of a monotone stratum's `rules` that conclude `fact` from facts
-    /// now in the store, at most `limit` of them
+    /// Calls `visit` with the body facts of each instance of a monotone stratum's `rules` that
+    /// concludes `fact` from facts now in the store, one at a time, stopping once `visit` breaks
     fn derivations(
         &mut self,
         stratum: usize,
         fact: &Triple,
         rules: Rules,
-        limit: usize,
-    ) -> Vec<Vec<Triple>>;
+        visit: &mut dyn FnMut(&[Triple]) -> ControlFlow<()>,
+    ) -> ControlFlow<()>;
 
     /// Saturates a stratum over the store, inserting what it derives, and returns every
     /// conclusion its rules reach, including those already stored
@@ -405,7 +406,9 @@ impl Dred {
             .collect();
         for fact in given_up {
             let holds = proof.proved.contains(&fact)
-                || !engine.derivations(stratum, &fact, Rules::All, 1).is_empty();
+                || engine
+                    .derivations(stratum, &fact, Rules::All, &mut |_| ControlFlow::Break(()))
+                    .is_break();
             if holds {
                 self.own(&fact, stratum);
                 if engine.insert(&fact) {
@@ -452,19 +455,17 @@ impl Dred {
             }
             if search.instance == search.bodies.len() {
                 // A derivation passed over while a premise was still being searched may hold now
-                let holds = search.bodies.iter().any(|body| {
-                    body.iter().all(|premise| {
-                        proof.proved.contains(premise) || !self.needs_proof(premise, stratum)
-                    })
-                });
-                let (fact, blocked) = (search.fact.clone(), search.blocked);
-                stack.pop();
+                let holds = search
+                    .bodies
+                    .iter()
+                    .any(|body| self.body_holds(body, stratum, proof));
+                let Some(search) = stack.pop() else { break };
                 if holds {
-                    self.saturate(engine, stratum, fact, proof);
-                } else if blocked {
-                    proof.blocked.insert(fact);
+                    self.saturate(stratum, search.fact, proof);
+                } else if search.blocked {
+                    proof.blocked.insert(search.fact);
                 } else {
-                    proof.failed.insert(fact);
+                    self.fail(stratum, search, proof);
                 }
                 continue;
             }
@@ -473,7 +474,7 @@ impl Dred {
                 if search.holds {
                     let proved = search.fact.clone();
                     stack.pop();
-                    self.saturate(engine, stratum, proved, proof);
+                    self.saturate(stratum, proved, proof);
                 } else {
                     search.instance += 1;
                     search.premise = 0;
@@ -484,7 +485,7 @@ impl Dred {
             // Every premise is searched even once the derivation fails, so a later proof can
             // complete it
             let premise = &body[search.premise];
-            if proof.proved.contains(premise) || !self.needs_proof(premise, stratum) {
+            if self.premise_holds(premise, stratum, proof) {
                 search.premise += 1;
                 continue;
             }
@@ -502,8 +503,9 @@ impl Dred {
     }
 
     /// Starts the search for `fact`: gives it up as blocked when it has more recursive
-    /// derivations than the budget allows, proves it at once when a nonrecursive rule derives it,
-    /// and otherwise returns its recursive derivations that use nothing pending deletion
+    /// derivations than the budget allows, proves it at once when a nonrecursive rule derives it
+    /// or a recursive derivation already holds, and otherwise returns its recursive derivations
+    /// that use nothing pending deletion
     fn open(
         &mut self,
         engine: &mut impl DredEngine,
@@ -512,65 +514,100 @@ impl Dred {
         proof: &mut Proof,
         pending: &TripleSet,
     ) -> Option<Search> {
-        let limit = self.backward_budget.map_or(usize::MAX, |budget| budget + 1);
-        let bodies = engine.derivations(stratum, fact, Rules::Recursive, limit);
-        if self
-            .backward_budget
-            .is_some_and(|budget| bodies.len() > budget)
-        {
-            proof.blocked.insert(fact.clone());
-            return None;
+        if let Some(budget) = self.backward_budget {
+            let mut seen = 0;
+            let over = engine
+                .derivations(stratum, fact, Rules::Recursive, &mut |_| {
+                    seen += 1;
+                    if seen > budget {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break();
+            if over {
+                proof.blocked.insert(fact.clone());
+                return None;
+            }
         }
         proof.checked.insert(fact.clone());
-        if !engine
-            .derivations(stratum, fact, Rules::Nonrecursive, 1)
-            .is_empty()
-        {
-            self.saturate(engine, stratum, fact.clone(), proof);
+        let mut bodies = Vec::new();
+        let derived = engine
+            .derivations(stratum, fact, Rules::Nonrecursive, &mut |_| {
+                ControlFlow::Break(())
+            })
+            .is_break()
+            || engine
+                .derivations(stratum, fact, Rules::Recursive, &mut |body| {
+                    if self.body_holds(body, stratum, proof) {
+                        return ControlFlow::Break(());
+                    }
+                    let usable = !body.iter().any(|premise| {
+                        pending.contains(premise) && !proof.blocked.contains(premise)
+                    });
+                    if usable {
+                        bodies.push(body.to_vec());
+                    }
+                    ControlFlow::Continue(())
+                })
+                .is_break();
+        if derived {
+            self.saturate(stratum, fact.clone(), proof);
             return None;
         }
-        let bodies = bodies
-            .into_iter()
-            .filter(|body| {
-                !body
-                    .iter()
-                    .any(|premise| pending.contains(premise) && !proof.blocked.contains(premise))
-            })
-            .collect();
         Some(Search::new(fact.clone(), bodies))
     }
 
     /// Proves `fact`, then every failed fact that a derivation now proves in turn
-    fn saturate(
-        &mut self,
-        engine: &mut impl DredEngine,
-        stratum: usize,
-        fact: Triple,
-        proof: &mut Proof,
-    ) {
+    ///
+    /// The store only shrinks while deletion runs, so a failed fact's derivations are among those
+    /// its search saw; only the failed facts waiting on a newly proved fact are looked at again.
+    fn saturate(&self, stratum: usize, fact: Triple, proof: &mut Proof) {
         let mut queue = vec![fact];
         while let Some(fact) = queue.pop() {
             proof.failed.remove(&fact);
-            if !proof.proved.insert(fact.clone()) || proof.failed.is_empty() {
+            if !proof.proved.insert(fact.clone()) {
                 continue;
             }
-            for next in engine.fire_seeded(stratum, std::slice::from_ref(&fact)) {
-                if !proof.failed.contains(&next) {
-                    continue;
-                }
-                let derived = engine
-                    .derivations(stratum, &next, Rules::All, usize::MAX)
-                    .iter()
-                    .any(|body| {
-                        body.iter().all(|premise| {
-                            proof.proved.contains(premise) || !self.needs_proof(premise, stratum)
-                        })
-                    });
-                if derived {
+            for next in proof.waiting.remove(&fact).unwrap_or_default() {
+                let completed = proof.failed.get(&next).is_some_and(|bodies| {
+                    bodies
+                        .iter()
+                        .any(|body| self.body_holds(body, stratum, proof))
+                });
+                if completed {
                     queue.push(next);
                 }
             }
         }
+    }
+
+    /// Records that `search` found no derivation, and which facts a later proof of could
+    /// complete one
+    fn fail(&self, stratum: usize, search: Search, proof: &mut Proof) {
+        for body in &search.bodies {
+            for premise in body {
+                if !self.premise_holds(premise, stratum, proof) {
+                    let waiting = proof.waiting.entry(premise.clone()).or_default();
+                    if waiting.last() != Some(&search.fact) {
+                        waiting.push(search.fact.clone());
+                    }
+                }
+            }
+        }
+        proof.failed.insert(search.fact, search.bodies);
+    }
+
+    /// Whether a premise is still in the store and either proved or in need of no proof
+    fn premise_holds(&self, premise: &Triple, stratum: usize, proof: &Proof) -> bool {
+        !proof.deleted.contains(premise)
+            && (proof.proved.contains(premise) || !self.needs_proof(premise, stratum))
+    }
+
+    fn body_holds(&self, body: &[Triple], stratum: usize, proof: &Proof) -> bool {
+        body.iter()
+            .all(|premise| self.premise_holds(premise, stratum, proof))
     }
 
     fn recompute(
@@ -626,8 +663,11 @@ struct Proof {
     proved: TripleSet,
     /// Checked facts found to have no derivation and taken out, which nothing can prove again
     deleted: TripleSet,
-    /// Checked facts whose search ended without a derivation, which a later proof may complete
-    failed: TripleSet,
+    /// Checked facts whose search ended without a derivation, with the derivations it saw, which
+    /// a later proof may complete
+    failed: HashMap<Triple, Vec<Vec<Triple>>, TermBuildHasher>,
+    /// For each unproved premise of a failed fact's derivation, the failed facts it could complete
+    waiting: HashMap<Triple, Vec<Triple>, TermBuildHasher>,
     /// Facts whose search was given up, or rested on one that was, so their status is unknown
     blocked: TripleSet,
 }
@@ -783,23 +823,22 @@ mod tests {
             stratum: usize,
             fact: &Triple,
             rules: Rules,
-            limit: usize,
-        ) -> Vec<Vec<Triple>> {
+            visit: &mut dyn FnMut(&[Triple]) -> ControlFlow<()>,
+        ) -> ControlFlow<()> {
             let heads: Vec<u32> = self.strata[stratum].iter().map(|r| r.head).collect();
-            self.strata[stratum]
-                .iter()
-                .filter(|r| {
-                    let recursive = r.positive.iter().any(|a| heads.contains(a));
-                    match rules {
-                        Rules::All => true,
-                        Rules::Recursive => recursive,
-                        Rules::Nonrecursive => !recursive,
-                    }
-                })
-                .filter(|r| atom(r.head) == *fact && self.holds(r))
-                .take(limit)
-                .map(|r| r.positive.iter().map(|a| atom(*a)).collect())
-                .collect()
+            for rule in &self.strata[stratum] {
+                let recursive = rule.positive.iter().any(|a| heads.contains(a));
+                let wanted = match rules {
+                    Rules::All => true,
+                    Rules::Recursive => recursive,
+                    Rules::Nonrecursive => !recursive,
+                };
+                if wanted && atom(rule.head) == *fact && self.holds(rule) {
+                    let body: Vec<Triple> = rule.positive.iter().map(|a| atom(*a)).collect();
+                    visit(&body)?;
+                }
+            }
+            ControlFlow::Continue(())
         }
 
         fn recompute(&mut self, stratum: usize) -> Vec<Triple> {

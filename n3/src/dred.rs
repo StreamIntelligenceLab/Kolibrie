@@ -21,6 +21,7 @@ use shared::dataset_index::{DatasetIndex, GraphId};
 use shared::reasoning::dred::{Change, Dred, DredEngine, Rules, TripleSet};
 use shared::triple::Triple;
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 
 /// An N3 materialisation maintained by delete and rederive when its rules are plain Datalog
 ///
@@ -322,10 +323,9 @@ impl DredEngine for Engine {
         _stratum: usize,
         fact: &Triple,
         rules: Rules,
-        limit: usize,
-    ) -> Vec<Vec<Triple>> {
+        visit: &mut dyn FnMut(&[Triple]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let join = self.join();
-        let mut bodies = Vec::new();
         for (plan, &recursive) in self.plans.iter().zip(&self.recursive) {
             let wanted = match rules {
                 Rules::All => true,
@@ -336,17 +336,16 @@ impl DredEngine for Engine {
                 continue;
             }
             for row in plan.rows_concluding(fact) {
-                for row in join.extending(plan, row) {
-                    if bodies.len() >= limit {
-                        return bodies;
+                join.each_extending(plan, row, &mut |row| {
+                    if plan.conclusion(row).contains(fact) {
+                        visit(&plan.premises(row))
+                    } else {
+                        ControlFlow::Continue(())
                     }
-                    if plan.conclusion(&row).contains(fact) {
-                        bodies.push(plan.premises(&row));
-                    }
-                }
+                })?;
             }
         }
-        bodies
+        ControlFlow::Continue(())
     }
 
     fn recompute(&mut self, stratum: usize) -> Vec<Triple> {

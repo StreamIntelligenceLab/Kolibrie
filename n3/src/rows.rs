@@ -16,6 +16,7 @@ use shared::dataset_index::{DatasetIndex, GraphId};
 use shared::id_hash::TermBuildHasher;
 use shared::triple::Triple;
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 
 /// A slot of a row that holds no value yet
 const UNBOUND: u32 = u32::MAX;
@@ -201,13 +202,13 @@ impl RowJoin<'_> {
         if starts.len() == 1 || !self.ordered {
             return starts
                 .into_iter()
-                .flat_map(|start| self.solve(plan, start.map(|i| (i, delta)), None))
+                .flat_map(|start| self.solve(plan, start.map(|i| (i, delta))))
                 .collect();
         }
         let mut seen: HashSet<Vec<u32>, TermBuildHasher> = HashSet::default();
         let mut out = Vec::new();
         for start in starts {
-            for row in self.solve(plan, start.map(|i| (i, delta)), None) {
+            for row in self.solve(plan, start.map(|i| (i, delta))) {
                 if seen.insert(row.clone()) {
                     out.push(row);
                 }
@@ -216,21 +217,45 @@ impl RowJoin<'_> {
         out
     }
 
-    /// Every solution of `plan` that extends `row`, a row with some columns already bound
-    pub(crate) fn extending(&self, plan: &RowPlan, row: Vec<u32>) -> Vec<Vec<u32>> {
-        self.solve(plan, None, Some(row))
-    }
-
-    fn solve(
+    /// Calls `visit` with each solution of `plan` that extends `row`, a row with some columns
+    /// already bound, joining depth first so that a break stops the join at once
+    pub(crate) fn each_extending(
         &self,
         plan: &RowPlan,
-        seed: Option<(usize, Delta<'_>)>,
-        start: Option<Vec<u32>>,
-    ) -> Vec<Vec<u32>> {
+        row: Vec<u32>,
+        visit: &mut dyn FnMut(&[u32]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let mut bound: Vec<bool> = row.iter().map(|&value| value != UNBOUND).collect();
         let mut remaining: Vec<usize> = (0..plan.body.len()).collect();
-        let start = start.unwrap_or_else(|| vec![UNBOUND; plan.width]);
-        let mut bound: Vec<bool> = start.iter().map(|&value| value != UNBOUND).collect();
-        let mut rows = vec![start];
+        let mut order = Vec::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let next = remaining.remove(most_bound(plan, &remaining, &bound));
+            mark(&plan.body[next], &mut bound);
+            order.push(next);
+        }
+        self.depth_first(plan, &order, row, visit)
+    }
+
+    fn depth_first(
+        &self,
+        plan: &RowPlan,
+        order: &[usize],
+        row: Vec<u32>,
+        visit: &mut dyn FnMut(&[u32]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let Some((&next, rest)) = order.split_first() else {
+            return visit(&row);
+        };
+        for row in self.extend(&plan.body[next], self.facts, vec![row]) {
+            self.depth_first(plan, rest, row, visit)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn solve(&self, plan: &RowPlan, seed: Option<(usize, Delta<'_>)>) -> Vec<Vec<u32>> {
+        let mut remaining: Vec<usize> = (0..plan.body.len()).collect();
+        let mut bound = vec![false; plan.width];
+        let mut rows = vec![vec![UNBOUND; plan.width]];
         if let Some((first, delta)) = seed {
             remaining.retain(|&i| i != first);
             let atom = &plan.body[first];
@@ -242,23 +267,7 @@ impl RowJoin<'_> {
             mark(atom, &mut bound);
         }
         while !remaining.is_empty() && !rows.is_empty() {
-            // The most-bound premise next, the earliest on a tie, as the general join picks.
-            let pick = remaining
-                .iter()
-                .enumerate()
-                .min_by_key(|(position, &i)| {
-                    let fixed = plan.body[i]
-                        .iter()
-                        .filter(|slot| match slot {
-                            Slot::Const(_) => true,
-                            Slot::Var(v) => bound[*v],
-                        })
-                        .count();
-                    (std::cmp::Reverse(fixed), *position)
-                })
-                .map(|(position, _)| position)
-                .unwrap_or(0);
-            let next = remaining.remove(pick);
+            let next = remaining.remove(most_bound(plan, &remaining, &bound));
             let atom = &plan.body[next];
             rows = self.extend(atom, self.facts, rows);
             mark(atom, &mut bound);
@@ -333,6 +342,26 @@ fn matched(atom: &[Slot; 3], fact: &Triple, row: &[u32]) -> Option<Vec<u32>> {
         }
     }
     Some(extended.unwrap_or_else(|| row.to_vec()))
+}
+
+/// The position in `remaining` of the premise with the most fixed slots, the earliest on a tie,
+/// as the general join picks
+fn most_bound(plan: &RowPlan, remaining: &[usize], bound: &[bool]) -> usize {
+    remaining
+        .iter()
+        .enumerate()
+        .min_by_key(|(position, &i)| {
+            let fixed = plan.body[i]
+                .iter()
+                .filter(|slot| match slot {
+                    Slot::Const(_) => true,
+                    Slot::Var(v) => bound[*v],
+                })
+                .count();
+            (std::cmp::Reverse(fixed), *position)
+        })
+        .map(|(position, _)| position)
+        .unwrap_or(0)
 }
 
 fn mark(atom: &[Slot; 3], bound: &mut [bool]) {
