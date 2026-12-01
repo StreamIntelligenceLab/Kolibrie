@@ -131,3 +131,59 @@ fn rules_still_derive_within_a_window() {
         );
     }
 }
+
+/// Under the default `Wait` policy a window reporting two periods before the other reports the
+/// first still has its first report joined, rather than only its latest
+#[test]
+fn a_window_reporting_ahead_is_joined_with_the_same_period() {
+    let (mut engine, results) = engine(None, OperationMode::MultiThread);
+    let hot = |s: &str| format!("<http://test/{s}> <http://test/hot> \"1\" .");
+    push(&mut engine, "stream1", &hot("a"), 1);
+    push(
+        &mut engine,
+        "stream2",
+        "<http://test/a> <http://test/at> <http://test/room1> .",
+        2,
+    );
+    push(&mut engine, "stream1", &hot("b"), 15);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    push(&mut engine, "stream1", &hot("c"), 25);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    engine.advance_time(30);
+    engine.stop();
+    let rows = results.lock().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.iter().any(|(k, v)| k == "s" && v.ends_with("/a"))),
+        "{rows:?}"
+    );
+}
+
+/// A window that reports twice before the others is joined with its latest report only, not with
+/// the rows of both
+#[test]
+fn a_join_uses_each_windows_latest_report() {
+    for mode in [OperationMode::SingleThread, OperationMode::MultiThread] {
+        let (mut engine, results) = engine(None, mode);
+        let hot = |s: &str| format!("<http://test/{s}> <http://test/hot> \"1\" .");
+        push(&mut engine, "stream1", &hot("a"), 1);
+        push(
+            &mut engine,
+            "stream2",
+            "<http://test/a> <http://test/at> <http://test/room1> .\n\
+             <http://test/b> <http://test/at> <http://test/room1> .",
+            12,
+        );
+        push(&mut engine, "stream1", &hot("b"), 15);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        engine.advance_time(20);
+        engine.stop();
+        let subjects: Vec<String> = results
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.iter().filter(|(k, _)| k == "s").map(|(_, v)| v.clone()))
+            .collect();
+        assert_eq!(subjects, ["http://test/b"], "{mode:?}");
+    }
+}

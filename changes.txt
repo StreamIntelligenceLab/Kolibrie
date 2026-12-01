@@ -16,6 +16,7 @@ Changed
 - `RSPEngine::advance_time` also closes the window of a stream no item reached, which reports its empty content, so a query or rule reading a silent window, as a negation does, reports instead of waiting for it; windows reporting on `NON_EMPTY_CONTENT` stay quiet
 - The N-Triples reader takes a bare number or boolean, such as `12` or `true`, as the typed literal Turtle reads it as, rather than as a plain string
 Fixed
+- A multi-window RSP query takes its windows' reports in time order: under the `wait` (default) or `timeout` sync policy a window that reported again before the others reported was joined with its latest report only, losing the earlier one, and in single-thread mode a window's results from several reports were joined together
 - A literal constant in a SPARQL triple pattern or VALUES block matches the literal it names: typed and language-tagged literals kept their lexical form only, and bare numbers and booleans such as `12` and `true` were not read as typed literals, so none of them matched anything; `MIN`, `MAX` and a `VALUES` row now return such a value as the typed literal it is
 
 0.3.2
