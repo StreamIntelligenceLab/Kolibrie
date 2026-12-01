@@ -447,3 +447,12 @@ RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE {
     .expect("incremental reasoning writes no proofs");
     assert!(refused.contains("proofs"), "{refused}");
 }
+
+/// A window no item reached still reports when time passes, so a negation over it holds rather
+/// than the report waiting for that window
+#[test]
+fn negation_over_a_silent_window_holds() {
+    let (mut engine, results) = build(STALE_QUERY, STALE, None).expect("builds");
+    used(&mut engine, "t1", 1);
+    assert_eq!(report(&mut engine, &results, "t", 10), ["t1"]);
+}
