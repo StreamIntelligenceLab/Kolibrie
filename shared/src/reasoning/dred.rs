@@ -112,10 +112,26 @@ impl Net {
 /// The base facts and which strata derive each stored fact, kept beside an engine's store
 ///
 /// The store holds exactly the base facts and the facts some stratum derives.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Dred {
     base: TripleSet,
     owners: HashMap<Triple, Vec<usize>, TermBuildHasher>,
+    /// How many facts each stratum derives
+    owned: Vec<usize>,
+    cutoff_share: f64,
+    cutoff_floor: usize,
+}
+
+impl Default for Dred {
+    fn default() -> Self {
+        Dred {
+            base: TripleSet::default(),
+            owners: HashMap::default(),
+            owned: Vec::new(),
+            cutoff_share: 0.5,
+            cutoff_floor: 64,
+        }
+    }
 }
 
 impl Dred {
@@ -132,6 +148,16 @@ impl Dred {
             }
         }
         dred
+    }
+
+    /// Sets when a stratum is recomputed instead: once overdeletion reaches more than `share` of
+    /// the facts it derives, and more than `floor` facts; half and 64 unless set
+    ///
+    /// Overdeletion can spread through facts that are derived again at once, as reflexive
+    /// equality makes it reach most of a graph; recomputing is cheaper then.
+    pub fn set_overdeletion_cutoff(&mut self, share: f64, floor: usize) {
+        self.cutoff_share = share;
+        self.cutoff_floor = floor;
     }
 
     /// The base facts
@@ -225,6 +251,10 @@ impl Dred {
             return false;
         }
         owners.push(stratum);
+        if self.owned.len() <= stratum {
+            self.owned.resize(stratum + 1, 0);
+        }
+        self.owned[stratum] += 1;
         true
     }
 
@@ -234,13 +264,28 @@ impl Dred {
             .is_some_and(|owners| owners.contains(&stratum))
     }
 
+    /// Whether `fact` stays in the store whatever this stratum decides: it is a base fact, or a
+    /// lower stratum, already brought up to date, derives it; what rests on it then still holds,
+    /// so overdeletion need not follow it
+    fn stays(&self, fact: &Triple, stratum: usize) -> bool {
+        self.base.contains(fact)
+            || self
+                .owners
+                .get(fact)
+                .is_some_and(|owners| owners.iter().any(|owner| *owner < stratum))
+    }
+
     /// Drops a stratum's claim on `fact`, returning whether nothing keeps it in the store; a
     /// higher stratum that also claims it must check that claim again, as it may rest on this one
     fn disown(&mut self, fact: &Triple, stratum: usize, suspects: &mut [TripleSet]) -> bool {
         let Some(owners) = self.owners.get_mut(fact) else {
             return false;
         };
+        let before = owners.len();
         owners.retain(|owner| *owner != stratum);
+        if owners.len() < before {
+            self.owned[stratum] -= 1;
+        }
         if owners.is_empty() {
             self.owners.remove(fact);
             return !self.base.contains(fact);
@@ -259,7 +304,10 @@ impl Dred {
         suspects: &mut [TripleSet],
         net: &mut Net,
     ) {
-        let overdeleted = self.overdelete(engine, stratum, &net.removed, own);
+        let Some(overdeleted) = self.overdelete(engine, stratum, &net.removed, own) else {
+            self.recompute(engine, stratum, suspects, net);
+            return;
+        };
         let mut gone = Vec::new();
         for fact in &overdeleted {
             if self.disown(fact, stratum, suspects) && engine.remove(fact) {
@@ -296,14 +344,17 @@ impl Dred {
     }
 
     /// The facts a stratum derived from something now removed or in doubt, found over the store
-    /// as it was; the facts in doubt are among them
+    /// as it was; the facts in doubt are among them. `None` once they pass the cutoff, when
+    /// recomputing the stratum is cheaper
     fn overdelete(
         &mut self,
         engine: &mut impl DredEngine,
         stratum: usize,
         removed: &TripleSet,
         suspects: TripleSet,
-    ) -> TripleSet {
+    ) -> Option<TripleSet> {
+        let owned = self.owned.get(stratum).copied().unwrap_or(0);
+        let limit = ((owned as f64 * self.cutoff_share) as usize).max(self.cutoff_floor);
         let restored: Vec<Triple> = removed
             .iter()
             .filter(|fact| engine.insert(fact))
@@ -311,10 +362,13 @@ impl Dred {
             .collect();
         let mut frontier: Vec<Triple> = removed.iter().chain(suspects.iter()).cloned().collect();
         let mut overdeleted = suspects;
-        while !frontier.is_empty() {
+        while !frontier.is_empty() && overdeleted.len() <= limit {
             let mut next = Vec::new();
             for fact in engine.fire_seeded(stratum, &frontier) {
-                if self.owned_by(&fact, stratum) && overdeleted.insert(fact.clone()) {
+                if self.owned_by(&fact, stratum)
+                    && overdeleted.insert(fact.clone())
+                    && !self.stays(&fact, stratum)
+                {
                     next.push(fact);
                 }
             }
@@ -323,7 +377,7 @@ impl Dred {
         for fact in &restored {
             engine.remove(fact);
         }
-        overdeleted
+        (overdeleted.len() <= limit).then_some(overdeleted)
     }
 
     fn recompute(
@@ -534,8 +588,21 @@ mod tests {
 
     /// Applies each step, checking after every one against a fresh run on the same base
     fn check_each_step(program: Program, initial: &[u32], steps: &[(&[u32], &[u32])]) {
+        check_each_step_with(program, initial, steps, None);
+    }
+
+    /// As [`check_each_step`], with the overdeletion cutoff set when given
+    fn check_each_step_with(
+        program: Program,
+        initial: &[u32],
+        steps: &[(&[u32], &[u32])],
+        cutoff: Option<(f64, usize)>,
+    ) {
         let mut engine = Toy::new(program());
         let mut dred = Dred::load(&mut engine, initial.iter().map(|a| atom(*a)));
+        if let Some((share, floor)) = cutoff {
+            dred.set_overdeletion_cutoff(share, floor);
+        }
         for (number, (insert, delete)) in steps.iter().enumerate() {
             let insert: Vec<Triple> = insert.iter().map(|a| atom(*a)).collect();
             let delete: Vec<Triple> = delete.iter().map(|a| atom(*a)).collect();
@@ -678,7 +745,9 @@ mod tests {
                     .iter()
                     .map(|(i, d)| (i.as_slice(), d.as_slice()))
                     .collect();
-                check_each_step(program, &[1, 3, 7], &steps);
+                for cutoff in [None, Some((0.0, 0)), Some((f64::INFINITY, usize::MAX))] {
+                    check_each_step_with(program, &[1, 3, 7], &steps, cutoff);
+                }
             }
         }
     }
