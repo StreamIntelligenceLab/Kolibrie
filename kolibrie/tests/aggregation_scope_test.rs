@@ -104,7 +104,16 @@ fn each_group_aggregates_only_its_own_rows() {
                 STAFF_PATTERN
             ),
         ),
-        rows2(&[("urn:eng", "500"), ("urn:sales", "200")])
+        rows2(&[
+            (
+                "urn:eng",
+                "\"500\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            ),
+            (
+                "urn:sales",
+                "\"200\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            )
+        ])
     );
 }
 
@@ -134,7 +143,7 @@ fn min_over_numbers_compares_numerically() {
             &mut database,
             &format!("SELECT (MIN(?salary) AS ?m) WHERE {{ {} }}", STAFF_PATTERN),
         ),
-        rows1(&["100"])
+        rows1(&["\"100\"^^<http://www.w3.org/2001/XMLSchema#integer>"])
     );
 }
 
@@ -146,7 +155,7 @@ fn max_over_numbers_compares_numerically() {
             &mut database,
             &format!("SELECT (MAX(?salary) AS ?m) WHERE {{ {} }}", STAFF_PATTERN),
         ),
-        rows1(&["500"])
+        rows1(&["\"500\"^^<http://www.w3.org/2001/XMLSchema#integer>"])
     );
 }
 

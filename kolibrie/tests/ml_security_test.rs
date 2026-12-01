@@ -44,7 +44,7 @@ fn restrictive_default_still_runs_ordinary_queries() {
     let mut db = KolibrieDB::new();
     assert_eq!(
         execute_sparql_query("SELECT ?x WHERE { VALUES ?x { 7 } }", &mut db).unwrap(),
-        vec![vec!["7"]]
+        vec![vec!["\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>"]]
     );
     assert!(MlExecutionContext::disabled()
         .approved_model("anything")
@@ -161,7 +161,7 @@ mod enabled {
         assert!(db.ml_context().require_local().is_ok());
         assert_eq!(
             execute_sparql_query("SELECT ?x WHERE { VALUES ?x { 7 } }", &mut db).unwrap(),
-            vec![vec!["7"]]
+            vec![vec!["\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>"]]
         );
     }
 

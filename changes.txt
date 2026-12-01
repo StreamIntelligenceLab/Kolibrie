@@ -13,6 +13,9 @@ Changed
 - `/rsp/register` and `/rsp-query` say why the engine could not be built, after `RSP_BUILD_FAILED:`
 - `/rsp-query` returns every report of a query across windows, as `/rsp/push` does, instead of only the last
 - An `N3Error` can also be `NotWellFormed` or `Unstratifiable`, for SPARQL 1.2 RL rule sets the specification gives no outcome
+- The N-Triples reader takes a bare number or boolean, such as `12` or `true`, as the typed literal Turtle reads it as, rather than as a plain string
+Fixed
+- A literal constant in a SPARQL triple pattern or VALUES block matches the literal it names: typed and language-tagged literals kept their lexical form only, and bare numbers and booleans such as `12` and `true` were not read as typed literals, so none of them matched anything; `MIN`, `MAX` and a `VALUES` row now return such a value as the typed literal it is
 
 0.3.2
 Added

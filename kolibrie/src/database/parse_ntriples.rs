@@ -336,6 +336,7 @@ impl KolibrieDB {
             }
         }
 
-        term.to_string()
+        // A bare number or boolean, which strict N-Triples lacks, read as Turtle reads it
+        rdf_term::bare_literal(term).unwrap_or_else(|| term.to_string())
     }
 }

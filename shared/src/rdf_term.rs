@@ -65,6 +65,31 @@ pub fn spell_literal(lexical: &str, datatype: Option<&str>, language: Option<&st
     }
 }
 
+/// The typed literal a bare number or boolean token is read as, as SPARQL and Turtle read `12`,
+/// `1.5`, `1e3` and `true`, in canonical spelling; `None` for any other token
+pub fn bare_literal(token: &str) -> Option<String> {
+    let datatype = match token {
+        "true" | "false" => "boolean",
+        _ if token.contains(['e', 'E']) && token.parse::<f64>().is_ok() => "double",
+        _ if token.contains('.') && token.parse::<f64>().is_ok() => "decimal",
+        _ if token
+            .trim_start_matches(['+', '-'])
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            && token.bytes().any(|b| b.is_ascii_digit()) =>
+        {
+            "integer"
+        }
+        _ => return None,
+    };
+    let spelled = spell_literal(
+        token,
+        Some(&format!("http://www.w3.org/2001/XMLSchema#{datatype}")),
+        None,
+    );
+    Some(canonicalise_literal(&spelled).unwrap_or(spelled))
+}
+
 /// Which kind of term this spelling denotes
 pub fn kind_of(spelling: &str) -> TermKind {
     if spelling.starts_with('"') {
