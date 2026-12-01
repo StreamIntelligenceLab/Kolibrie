@@ -6,6 +6,8 @@ Added
 - `KolibrieDB::set_entailment` keeps what Datalog, SPARQL 1.2 RL or N3 rules entail in the default graph up to date as triples are added and removed by any means, SPARQL Update included: changes are maintained before the next query or on `maintain_entailment`, deleting a triple that is only entailed leaves it in place, and `clear_entailment` takes the entailed triples out again
 - `CrossWindowReasoningMode::Dred` maintains cross-window rules by delete and rederive as windows slide and static data changes, for N3 and SPARQL 1.2 RL rules with negation or aggregation too, which were otherwise derived again on every report
 - `RSPBuilder::set_window_reasoning_mode` keeps what rules over each window's content derive across firings: `WindowReasoningMode::Dred` for any rules, `ExpirationTime` for Datalog rules without negation; `FromScratch` stays the default
+- `/rsp/register` and `/rsp-query` take `cross_window_reasoning` (`incremental`, `naive` or `dred`) and `window_reasoning` (`from_scratch`, `dred` or `expiration_time`)
+- The Python `KolibrieDB` has `set_entailment(rules, language="srl", strategy="spec")` for SPARQL 1.2 RL or N3 rules, with `maintain_entailment`, `clear_entailment` and `has_entailment`
 
 0.3.3
 Added

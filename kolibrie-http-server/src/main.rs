@@ -28,7 +28,8 @@ use datalogmtl::syntax::{DatalogMTLRule, Mode};
 use kolibrie::database::KolibrieDB;
 use kolibrie::execute_query::QueryError;
 use kolibrie::rsp_engine::{
-    OperationMode, QueryExecutionMode, RSPBuilder, ResultConsumer, SimpleR2R,
+    CrossWindowReasoningMode, OperationMode, QueryExecutionMode, RSPBuilder, ResultConsumer,
+    SimpleR2R, WindowReasoningMode,
 };
 use kolibrie::rule_execution::process_rule_definition;
 use serde::{Deserialize, Serialize};
@@ -140,6 +141,14 @@ struct RspQueryRequest {
     /// `chains` for chain stratification of `srl`; the specification's algorithm otherwise
     #[serde(default)]
     srl_strategy: Option<String>,
+    /// `incremental`, `naive` or `dred`: how cross-window rules are kept as windows slide; the
+    /// engine chooses by the rules otherwise
+    #[serde(default)]
+    cross_window_reasoning: Option<String>,
+    /// `from_scratch` (the default), `dred` or `expiration_time`: how rules over each window's
+    /// content are kept across its firings
+    #[serde(default)]
+    window_reasoning: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,6 +176,14 @@ struct RspRegisterRequest {
     /// `chains` for chain stratification of `srl`; the specification's algorithm otherwise
     #[serde(default)]
     srl_strategy: Option<String>,
+    /// `incremental`, `naive` or `dred`: how cross-window rules are kept as windows slide; the
+    /// engine chooses by the rules otherwise
+    #[serde(default)]
+    cross_window_reasoning: Option<String>,
+    /// `from_scratch` (the default), `dred` or `expiration_time`: how rules over each window's
+    /// content are kept across its firings
+    #[serde(default)]
+    window_reasoning: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -895,6 +912,14 @@ fn rsp_register(body: &str, sessions: &Sessions) -> String {
     if let Some(srl) = srl {
         builder = builder.add_srl_rules(srl);
     }
+    let builder = match reasoning_modes(
+        builder,
+        req.cross_window_reasoning.as_deref(),
+        req.window_reasoning.as_deref(),
+    ) {
+        Ok(builder) => builder,
+        Err(error) => return json_error_response(&error),
+    };
     let mut engine: kolibrie::rsp_engine::RSPEngine<Triple, Vec<(String, String)>> =
         match builder.build() {
             Ok(e) => e,
@@ -1359,6 +1384,14 @@ fn execute_rsp_query(body: &str) -> String {
     {
         builder = builder.add_srl_rules(srl);
     }
+    let builder = match reasoning_modes(
+        builder,
+        request.cross_window_reasoning.as_deref(),
+        request.window_reasoning.as_deref(),
+    ) {
+        Ok(builder) => builder,
+        Err(error) => return json_error_response(&error),
+    };
     let mut engine: kolibrie::rsp_engine::RSPEngine<Triple, Vec<(String, String)>> =
         match builder.build() {
             Ok(e) => e,
@@ -1658,6 +1691,72 @@ mod tests {
         let response = super::execute_rsp_query(&refused.to_string());
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
         assert!(response.contains("names no window"), "{response}");
+    }
+
+    /// The rows of every report an `/rsp-query` response carries
+    fn reported(response: &str) -> serde_json::Value {
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body = response.split("\r\n\r\n").nth(1).expect("a body");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("JSON");
+        parsed["data"].clone()
+    }
+
+    /// Reasoning modes kept across firings report what deriving from scratch reports
+    #[test]
+    fn rsp_query_reasoning_modes_report_what_deriving_from_scratch_does() {
+        let event = |stream: &str, ts: usize, triple: &str| serde_json::json!({"stream": stream, "timestamp": ts, "ntriples": triple});
+        let mut events = Vec::new();
+        for tick in 0..6usize {
+            for train in 0..3usize {
+                if (train + tick) % 2 == 0 {
+                    events.push(event(
+                        "stream1",
+                        tick * 10 + 1 + train,
+                        &format!("<http://test/t{train}> <http://test/used> <http://test/j> ."),
+                    ));
+                }
+                if (train + tick) % 3 == 0 {
+                    events.push(event(
+                        "stream2",
+                        tick * 10 + 2 + train,
+                        &format!("<http://test/t{train}> <http://test/read> <http://test/r> ."),
+                    ));
+                }
+            }
+        }
+        let across = r#"
+RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE {
+  WINDOW :used { ?t <http://test/used> ?j }
+  NOT { WINDOW :reads { ?t <http://test/read> ?r } } }"#;
+        let run = |srl: &str, field: &str, mode: Option<&str>| {
+            let mut body = serde_json::json!({"query": STALE_QUERY, "events": events, "srl": srl});
+            if let Some(mode) = mode {
+                body[field] = serde_json::Value::String(mode.to_string());
+            }
+            reported(&super::execute_rsp_query(&body.to_string()))
+        };
+        let naive = run(across, "cross_window_reasoning", None);
+        assert!(naive.to_string().contains("http://test/t"), "{naive}");
+        assert_eq!(run(across, "cross_window_reasoning", Some("dred")), naive);
+
+        let over_each = r#"
+RULE { ?t <http://test/stale> <http://test/yes> } WHERE { ?t <http://test/used> ?j }"#;
+        let from_scratch = run(over_each, "window_reasoning", None);
+        assert!(
+            from_scratch.to_string().contains("http://test/t"),
+            "{from_scratch}"
+        );
+        assert_eq!(
+            run(over_each, "window_reasoning", Some("dred")),
+            from_scratch
+        );
+
+        let unknown = serde_json::json!({
+            "query": STALE_QUERY, "srl": over_each, "window_reasoning": "lazy"
+        });
+        let response = super::execute_rsp_query(&unknown.to_string());
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("expiration_time"), "{response}");
     }
 
     #[test]
@@ -2287,6 +2386,40 @@ fn srl_stratification(strategy: Option<&str>) -> n3::srl::Stratification {
         Some("chains") => n3::srl::Stratification::Chains,
         _ => n3::srl::Stratification::Spec,
     }
+}
+
+/// Applies the requested reasoning modes to an RSP builder, or says which value is unknown
+fn reasoning_modes<'a>(
+    builder: RSPBuilder<'a, Triple, Vec<(String, String)>>,
+    cross_window: Option<&str>,
+    window: Option<&str>,
+) -> Result<RSPBuilder<'a, Triple, Vec<(String, String)>>, String> {
+    let builder = match cross_window {
+        None => builder,
+        Some("incremental") => {
+            builder.set_cross_window_reasoning_mode(CrossWindowReasoningMode::Incremental)
+        }
+        Some("naive") => builder.set_cross_window_reasoning_mode(CrossWindowReasoningMode::Naive),
+        Some("dred") => builder.set_cross_window_reasoning_mode(CrossWindowReasoningMode::Dred),
+        Some(other) => {
+            return Err(format!(
+                "unknown cross_window_reasoning {other:?}: use \"incremental\", \"naive\" or \
+                 \"dred\""
+            ))
+        }
+    };
+    let mode = match window {
+        None | Some("from_scratch") => WindowReasoningMode::FromScratch,
+        Some("dred") => WindowReasoningMode::Dred,
+        Some("expiration_time") => WindowReasoningMode::ExpirationTime,
+        Some(other) => {
+            return Err(format!(
+                "unknown window_reasoning {other:?}: use \"from_scratch\", \"dred\" or \
+                 \"expiration_time\""
+            ))
+        }
+    };
+    Ok(builder.set_window_reasoning_mode(mode))
 }
 
 /// Evaluates a SPARQL 1.2 RL rule set over Turtle data and returns its inference graph
