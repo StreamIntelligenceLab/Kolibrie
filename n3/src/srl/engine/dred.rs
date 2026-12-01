@@ -20,7 +20,7 @@ use crate::srl::analyze::{stratify, Stratification};
 use crate::srl::expr::ebv;
 use crate::syntax::srl::RuleSet;
 use crate::terms::TermStore;
-use shared::reasoning::dred::{Change, Dred, DredEngine, TripleSet};
+use shared::reasoning::dred::{Change, Dred, DredEngine, Rules, TripleSet};
 use shared::terms::Binding;
 use shared::triple::Triple;
 use std::collections::{HashMap, HashSet};
@@ -97,9 +97,28 @@ impl SrlDredReasoner {
             .iter()
             .map(|statement| reasoner.store.encode_statement(statement))
             .collect();
+        let mut recursive = vec![false; rules.len()];
+        for layer in &layers {
+            let members: Vec<usize> = layer.once.iter().chain(&layer.general).copied().collect();
+            for &rule in &members {
+                let mut reads = Vec::new();
+                reads_of(&rules[rule].steps, &mut reads);
+                recursive[rule] = members.iter().any(|&other| {
+                    rules[other].head.iter().any(|head| {
+                        let head = atom_constants(head);
+                        reads.iter().any(|body| {
+                            head.iter()
+                                .zip(body)
+                                .all(|(a, b)| a.is_none() || b.is_none() || a == b)
+                        })
+                    })
+                });
+            }
+        }
         let mut engine = Engine {
             reasoner,
             rules,
+            recursive,
             run,
             data,
             layers,
@@ -262,6 +281,8 @@ struct Layer {
 struct Engine {
     reasoner: SrlReasoner,
     rules: Vec<Compiled>,
+    /// Whether each rule reads what a rule of its own stratum concludes
+    recursive: Vec<bool>,
     run: Run,
     data: Vec<Triple>,
     layers: Vec<Layer>,
@@ -325,9 +346,23 @@ impl DredEngine for Engine {
         .collect()
     }
 
-    fn derivations(&mut self, stratum: usize, fact: &Triple) -> Vec<Vec<Triple>> {
+    fn derivations(
+        &mut self,
+        stratum: usize,
+        fact: &Triple,
+        rules: Rules,
+        limit: usize,
+    ) -> Vec<Vec<Triple>> {
         let mut bodies = Vec::new();
         for &index in &self.layers[stratum].general {
+            let wanted = match rules {
+                Rules::All => true,
+                Rules::Recursive => self.recursive[index],
+                Rules::Nonrecursive => !self.recursive[index],
+            };
+            if !wanted || bodies.len() >= limit {
+                continue;
+            }
             let rule = &self.rules[index];
             let reasoner = &mut self.reasoner;
             if let Some(rows) = &rule.rows {
@@ -415,6 +450,7 @@ impl DredEngine for Engine {
                 }
             }
         }
+        bodies.truncate(limit);
         bodies
     }
 

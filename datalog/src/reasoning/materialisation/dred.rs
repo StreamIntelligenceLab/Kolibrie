@@ -15,7 +15,7 @@ use crate::reasoning::rules::{evaluate_filters, join_order, matches_rule_pattern
 use crate::reasoning::Reasoner;
 use shared::dataset_index::{DatasetIndex, GraphId};
 use shared::dictionary::Dictionary;
-use shared::reasoning::dred::{Change, Dred, DredEngine, TripleSet};
+use shared::reasoning::dred::{Change, Dred, DredEngine, Rules, TripleSet};
 use shared::rule::{pattern_variables, Rule};
 use shared::term_encoder::SharedTerms;
 use shared::terms::{Term, TriplePattern};
@@ -88,6 +88,9 @@ struct Stratum {
     rules: Vec<usize>,
     monotone: bool,
     reads: Vec<TriplePattern>,
+    /// Whether the rules read what they conclude: a component of several rules, or one rule
+    /// feeding itself
+    recursive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -165,10 +168,15 @@ fn stratify(rules: &[Rule]) -> Result<Vec<Stratum>, String> {
                 .flat_map(|&r| rules[r].premise.iter().chain(&rules[r].negative_premise))
                 .cloned()
                 .collect();
+            let recursive = component.len() > 1
+                || edges[component[0]]
+                    .iter()
+                    .any(|&(to, _)| to == component[0]);
             Stratum {
                 rules: component,
                 monotone,
                 reads,
+                recursive,
             }
         })
         .collect())
@@ -388,8 +396,23 @@ impl DredEngine for Engine {
         .unwrap_or_default()
     }
 
-    fn derivations(&mut self, stratum: usize, fact: &Triple) -> Vec<Vec<Triple>> {
+    fn derivations(
+        &mut self,
+        stratum: usize,
+        fact: &Triple,
+        rules: Rules,
+        limit: usize,
+    ) -> Vec<Vec<Triple>> {
         let mut bodies = Vec::new();
+        let recursive = self.strata[stratum].recursive;
+        let wanted = match rules {
+            Rules::All => true,
+            Rules::Recursive => recursive,
+            Rules::Nonrecursive => !recursive,
+        };
+        if !wanted || limit == 0 {
+            return bodies;
+        }
         for &r in &self.strata[stratum].rules {
             let rule = &self.reasoner.rules[r];
             let body: HashSet<&str> = rule.premise.iter().flat_map(pattern_variables).collect();
@@ -417,6 +440,9 @@ impl DredEngine for Engine {
                         .map(|pattern| instantiate(pattern, &binding))
                         .collect();
                     bodies.extend(premises);
+                    if bodies.len() >= limit {
+                        return bodies;
+                    }
                 }
             }
         }

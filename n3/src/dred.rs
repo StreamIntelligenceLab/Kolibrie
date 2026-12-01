@@ -18,7 +18,7 @@ use crate::rules::PTerm;
 use crate::syntax::{Document, Node, Statement, LOG_IMPLIED_BY, LOG_IMPLIES, LOG_QUERY};
 use crate::terms::TermStore;
 use shared::dataset_index::{DatasetIndex, GraphId};
-use shared::reasoning::dred::{Change, Dred, DredEngine, TripleSet};
+use shared::reasoning::dred::{Change, Dred, DredEngine, Rules, TripleSet};
 use shared::triple::Triple;
 use std::collections::HashSet;
 
@@ -74,8 +74,13 @@ impl N3DredReasoner {
         let rule_fact = base.iter().any(|triple| rule_triple(&store, triple));
         let mode = match plans {
             Some(plans) if !rule_fact => {
+                let recursive = plans
+                    .iter()
+                    .map(|plan| plans.iter().any(|other| other.feeds(plan)))
+                    .collect();
                 let mut engine = Engine {
                     plans,
+                    recursive,
                     facts: DatasetIndex::new(),
                     sequence: Sequence::default(),
                 };
@@ -270,6 +275,8 @@ fn plans_of(reasoner: &N3Reasoner) -> Option<Vec<RowPlan>> {
 #[derive(Debug)]
 struct Engine {
     plans: Vec<RowPlan>,
+    /// Whether each plan reads what some plan concludes
+    recursive: Vec<bool>,
     facts: DatasetIndex,
     sequence: Sequence,
 }
@@ -310,19 +317,36 @@ impl DredEngine for Engine {
             .collect()
     }
 
-    fn derivations(&mut self, _stratum: usize, fact: &Triple) -> Vec<Vec<Triple>> {
+    fn derivations(
+        &mut self,
+        _stratum: usize,
+        fact: &Triple,
+        rules: Rules,
+        limit: usize,
+    ) -> Vec<Vec<Triple>> {
         let join = self.join();
-        self.plans
-            .iter()
-            .flat_map(|plan| {
-                plan.rows_concluding(fact)
-                    .into_iter()
-                    .flat_map(|row| join.extending(plan, row))
-                    .filter(|row| plan.conclusion(row).contains(fact))
-                    .map(|row| plan.premises(&row))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+        let mut bodies = Vec::new();
+        for (plan, &recursive) in self.plans.iter().zip(&self.recursive) {
+            let wanted = match rules {
+                Rules::All => true,
+                Rules::Recursive => recursive,
+                Rules::Nonrecursive => !recursive,
+            };
+            if !wanted {
+                continue;
+            }
+            for row in plan.rows_concluding(fact) {
+                for row in join.extending(plan, row) {
+                    if bodies.len() >= limit {
+                        return bodies;
+                    }
+                    if plan.conclusion(&row).contains(fact) {
+                        bodies.push(plan.premises(&row));
+                    }
+                }
+            }
+        }
+        bodies
     }
 
     fn recompute(&mut self, stratum: usize) -> Vec<Triple> {

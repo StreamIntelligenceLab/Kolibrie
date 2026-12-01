@@ -108,6 +108,20 @@ impl RowPlan {
             .collect()
     }
 
+    /// Whether a conclusion of this plan could match a premise of `other`
+    pub(crate) fn feeds(&self, other: &RowPlan) -> bool {
+        let fits = |a: &Slot, b: &Slot| match (a, b) {
+            (Slot::Const(x), Slot::Const(y)) => x == y,
+            _ => true,
+        };
+        self.head.iter().flatten().any(|head| {
+            other
+                .body
+                .iter()
+                .any(|body| head.iter().zip(body).all(|(a, b)| fits(a, b)))
+        })
+    }
+
     /// The premise triples one solution matched, in the order the body writes them
     pub(crate) fn premises(&self, row: &[u32]) -> Vec<Triple> {
         let value = |slot: Slot| match slot {
