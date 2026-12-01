@@ -13,7 +13,7 @@
 
 use kolibrie::rsp_engine::{
     CrossWindowReasoningMode, OperationMode, QueryExecutionMode, RSPBuilder, RSPEngine,
-    ResultConsumer, SimpleR2R,
+    ResultConsumer, SimpleR2R, WindowReasoningMode,
 };
 use n3::srl::Stratification;
 use shared::triple::Triple;
@@ -445,6 +445,32 @@ RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE {
     })
     .err()
     .expect("incremental reasoning writes no proofs");
+    assert!(refused.contains("proofs"), "{refused}");
+}
+
+/// Proofs are written by deriving from scratch, so delete and rederive refuses them, across
+/// windows and over each window alike
+#[test]
+fn delete_and_rederive_refuses_proofs() {
+    let across = r#"
+RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE {
+  WINDOW :used { ?t <http://test/used> ?j }
+  WINDOW :reads { ?t <http://test/read> ?r } }"#;
+    let refused = build_with(STALE_QUERY, across, |b| {
+        b.enable_srl_proofs()
+            .set_cross_window_reasoning_mode(CrossWindowReasoningMode::Dred)
+    })
+    .err()
+    .expect("delete and rederive writes no proofs across windows");
+    assert!(refused.contains("proofs"), "{refused}");
+    let over_each =
+        "RULE { ?t <http://test/stale> <http://test/yes> } WHERE { ?t <http://test/used> ?j }";
+    let refused = build_with(STALE_QUERY, over_each, |b| {
+        b.enable_srl_proofs()
+            .set_window_reasoning_mode(WindowReasoningMode::Dred)
+    })
+    .err()
+    .expect("delete and rederive writes no proofs over each window");
     assert!(refused.contains("proofs"), "{refused}");
 }
 
