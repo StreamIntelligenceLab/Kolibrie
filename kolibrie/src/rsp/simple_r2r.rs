@@ -14,6 +14,7 @@ use crate::rsp::r2r::{AsAnyMut, R2ROperator};
 use crate::streamertail_optimizer::{ExecutionEngine, PhysicalOperator};
 use datalog::parser_n3_logic::parse_n3_rule;
 use datalog::reasoning::Reasoner;
+use n3::srl::{RuleSet, Stratification};
 use shared::hybrid::{
     encode_hybrid_results_as_rdf_star, HybridConfig, HybridError, HybridProbabilityResult,
     SeedSnapshot,
@@ -26,6 +27,21 @@ use std::collections::HashMap;
 use log::{debug, error};
 #[cfg(test)]
 use std::{println as debug, println as error};
+
+/// A proof of what a SPARQL 1.2 RL rule set inferred for one report
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrlProof {
+    /// The time of the report, in the stream's time units
+    pub time: u64,
+    /// The window whose content the rules ran over, or `None` for rules across windows, whose
+    /// proof names each triple's window in its predicate
+    pub window: Option<String>,
+    /// The proof, in the `pe:` proof vocabulary
+    pub proof: String,
+}
+
+/// Where the engine keeps proofs until [`crate::rsp_engine::RSPEngine::srl_proofs`] takes them
+pub(crate) type SrlProofLog = std::sync::Arc<std::sync::Mutex<Vec<SrlProof>>>;
 
 /// Which evaluation path a window's query takes
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +60,10 @@ pub struct SimpleR2R {
     pub execution_mode: QueryExecutionMode,
     /// Reasoning rules applied to each window's content
     pub rules: Vec<Rule>,
+    /// A SPARQL 1.2 RL rule set evaluated over each window's content after [`Self::rules`]
+    srl: Option<(RuleSet, Stratification)>,
+    srl_proofs: Option<SrlProofLog>,
+    last_srl_proof: Option<String>,
     derived_triples: Vec<Triple>,
     holders: HashMap<Triple, usize>,
     document: u64,
@@ -59,6 +79,10 @@ impl std::fmt::Debug for SimpleR2R {
             .field("quads", &self.item.quad_count())
             .field("execution_mode", &self.execution_mode)
             .field("rules", &self.rules.len())
+            .field(
+                "srl_rules",
+                &self.srl.as_ref().map_or(0, |(set, _)| set.rules.len()),
+            )
             .field("derived_triples", &self.derived_triples.len())
             .field("hybrid", &self.hybrid_config.is_some())
             .field("last_hybrid_error", &self.last_hybrid_error)
@@ -67,12 +91,43 @@ impl std::fmt::Debug for SimpleR2R {
 }
 
 impl SimpleR2R {
+    /// Evaluates the SPARQL 1.2 RL rule set over the store, keeping what it adds as derived; a
+    /// run that stops, at a limit, derives nothing
+    fn materialize_srl(&mut self) -> Vec<Triple> {
+        let Some((rules, stratification)) = &self.srl else {
+            return Vec::new();
+        };
+        let ran = if self.srl_proofs.is_some() {
+            self.item
+                .materialize_srl_proved(rules, *stratification, "the window's content", Vec::new())
+                .map(|(derived, proof)| {
+                    self.last_srl_proof = Some(proof);
+                    derived
+                })
+        } else {
+            self.item.materialize_srl_triples(rules, *stratification)
+        };
+        match ran {
+            Ok(derived) => {
+                self.derived_triples.extend(derived.iter().cloned());
+                derived
+            }
+            Err(stopped) => {
+                error!("SPARQL 1.2 RL rules derived nothing for this window: {stopped}");
+                Vec::new()
+            }
+        }
+    }
+
     /// An operator with an empty store and no rules
     pub fn new() -> Self {
         SimpleR2R {
             item: KolibrieDB::new(),
             execution_mode: QueryExecutionMode::Standard,
             rules: Vec::new(),
+            srl: None,
+            srl_proofs: None,
+            last_srl_proof: None,
             derived_triples: Vec::new(),
             holders: HashMap::new(),
             document: shared::rdf_term::next_document_scope(),
@@ -89,6 +144,9 @@ impl SimpleR2R {
             item: KolibrieDB::new(),
             execution_mode,
             rules: Vec::new(),
+            srl: None,
+            srl_proofs: None,
+            last_srl_proof: None,
             derived_triples: Vec::new(),
             holders: HashMap::new(),
             document: shared::rdf_term::next_document_scope(),
@@ -102,6 +160,27 @@ impl SimpleR2R {
     /// Replaces the rules applied to each window's content
     pub fn add_reasoning_rules(&mut self, rules: Vec<Rule>) {
         self.rules.extend(rules);
+    }
+
+    /// Sets a SPARQL 1.2 RL rule set evaluated over each window's content, after the other rules
+    pub fn set_srl_rules(&mut self, rules: RuleSet, stratification: Stratification) {
+        self.srl = Some((rules, stratification));
+    }
+
+    /// Keeps a proof of every run of the SPARQL 1.2 RL rule set in `log`
+    pub(crate) fn keep_srl_proofs(&mut self, log: SrlProofLog) {
+        self.srl_proofs = Some(log);
+    }
+
+    /// Files the proof of the last run, as made over `window`'s content at `time`
+    pub(crate) fn file_srl_proof(&mut self, window: &str, time: u64) {
+        if let (Some(log), Some(proof)) = (&self.srl_proofs, self.last_srl_proof.take()) {
+            log.lock().unwrap().push(SrlProof {
+                time,
+                window: Some(window.to_string()),
+                proof,
+            });
+        }
     }
 
     /// Enables probabilistic evaluation with this configuration
@@ -206,7 +285,7 @@ impl R2ROperator<Triple, Vec<PhysicalOperator>, Vec<(String, String)>> for Simpl
         self.derived_triples.clear();
 
         if self.rules.is_empty() {
-            return Vec::new();
+            return self.materialize_srl();
         }
 
         let mut reasoner = Reasoner::new();
@@ -250,6 +329,8 @@ impl R2ROperator<Triple, Vec<PhysicalOperator>, Vec<(String, String)>> for Simpl
                 self.derived_triples.push(annotation);
             }
         }
+        let mut derived = derived;
+        derived.extend(self.materialize_srl());
         derived
     }
 

@@ -258,6 +258,45 @@ pub(crate) struct Matcher<'a> {
     pub(crate) in_rule: Cell<bool>,
 }
 
+/// The state a [`Matcher`] borrows besides facts and terms, for a join with no backward rules
+#[derive(Debug, Default)]
+pub(crate) struct MatchContext {
+    rule_facts: DatasetIndex,
+    list_terms: BTreeSet<u32>,
+    cut_off: Cell<bool>,
+    proofs: RefCell<HashMap<[Option<u32>; 3], Vec<Triple>>>,
+    cuts: Cell<usize>,
+    pub(crate) clock: OnceCell<(i64, u32)>,
+}
+
+impl MatchContext {
+    /// A matcher over `facts`, ordered by `sequence`
+    pub(crate) fn matcher<'a>(
+        &'a self,
+        store: &'a mut TermStore,
+        facts: &'a DatasetIndex,
+        sequence: &'a Sequence,
+    ) -> Matcher<'a> {
+        let vocabulary = Vocabulary::of(store);
+        Matcher {
+            store,
+            facts,
+            rule_facts: &self.rule_facts,
+            list_terms: &self.list_terms,
+            sequence,
+            vocabulary,
+            backward: &[],
+            goals: Vec::new(),
+            cut_off: &self.cut_off,
+            proofs: &self.proofs,
+            cuts: &self.cuts,
+            max_depth: 0,
+            clock: &self.clock,
+            in_rule: Cell::new(false),
+        }
+    }
+}
+
 /// The prefix of the binding keys for a stored rule's variables during one match
 const RULE_VAR: &str = "?rule ";
 

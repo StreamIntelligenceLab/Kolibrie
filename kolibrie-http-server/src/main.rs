@@ -81,6 +81,12 @@ struct QueryRequest {
     rdf: Option<String>,
     #[serde(default)]
     n3logic: Option<String>,
+    /// A SPARQL 1.2 RL rule set, materialised into the data before the queries run
+    #[serde(default)]
+    srl: Option<String>,
+    /// `chains` for chain stratification; the specification's algorithm otherwise
+    #[serde(default)]
+    srl_strategy: Option<String>,
     #[serde(default)]
     rule: Option<String>,
     #[serde(default)]
@@ -127,6 +133,13 @@ struct RspQueryRequest {
     static_rdf: Option<String>,
     #[serde(default = "default_format")]
     static_format: String,
+    /// A SPARQL 1.2 RL rule set: with `WINDOW` blocks it reasons across windows, otherwise over
+    /// each window's content
+    #[serde(default)]
+    srl: Option<String>,
+    /// `chains` for chain stratification of `srl`; the specification's algorithm otherwise
+    #[serde(default)]
+    srl_strategy: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,6 +160,13 @@ struct RspRegisterRequest {
     n3logic: Option<String>,
     #[serde(default)]
     sparql_rules: Option<Vec<String>>,
+    /// A SPARQL 1.2 RL rule set: with `WINDOW` blocks it reasons across windows, otherwise over
+    /// each window's content
+    #[serde(default)]
+    srl: Option<String>,
+    /// `chains` for chain stratification of `srl`; the specification's algorithm otherwise
+    #[serde(default)]
+    srl_strategy: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,6 +226,29 @@ struct DmtlStaticRequest {
     queries: Option<String>,
     #[serde(default)]
     syntax: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SrlReasonRequest {
+    rules: String,
+    #[serde(default)]
+    data: String,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    proof: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SrlReasonResponse {
+    /// The inference graph as N-Triples 1.2
+    triples: String,
+    count: usize,
+    /// Rule numbers, from 1, per stratum; for chain stratification, per rank
+    strata: Vec<Vec<usize>>,
+    execution_time_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -765,6 +808,13 @@ fn handle_request(
         };
     }
 
+    if method == "POST" && path == "/srl/reason" {
+        return match request_body(&request.body) {
+            Some(body) => handle_srl_reason(body),
+            None => json_error_response("Request body is not valid UTF-8"),
+        };
+    }
+
     if method == "OPTIONS" {
         return cors_response();
     }
@@ -833,20 +883,24 @@ fn rsp_register(body: &str, sessions: &Sessions) -> String {
         .map(|rule| strip_hash_comments(&rule))
         .collect::<Vec<_>>();
 
+    let srl = req.srl.as_deref().filter(|text| !text.trim().is_empty());
+    let mut builder = RSPBuilder::new()
+        .add_rsp_ql_query(&cleaned_query)
+        .set_operation_mode(OperationMode::SingleThread)
+        .add_consumer(result_consumer)
+        .add_r2r(r2r)
+        .add_rules(n3logic)
+        .add_sparql_rules(sparql_rules)
+        .set_srl_stratification(srl_stratification(req.srl_strategy.as_deref()));
+    if let Some(srl) = srl {
+        builder = builder.add_srl_rules(srl);
+    }
     let mut engine: kolibrie::rsp_engine::RSPEngine<Triple, Vec<(String, String)>> =
-        match RSPBuilder::new()
-            .add_rsp_ql_query(&cleaned_query)
-            .set_operation_mode(OperationMode::SingleThread)
-            .add_consumer(result_consumer)
-            .add_r2r(r2r)
-            .add_rules(n3logic)
-            .add_sparql_rules(sparql_rules)
-            .build()
-        {
+        match builder.build() {
             Ok(e) => e,
-            Err(_e) => {
+            Err(error) => {
                 eprintln!("HTTP_OPERATION_FAILED");
-                return json_error_response("RSP_BUILD_FAILED");
+                return json_error_response(&format!("RSP_BUILD_FAILED: {error}"));
             }
         };
 
@@ -1170,6 +1224,21 @@ fn execute_sparql_with_policy(
         }
     }
 
+    if let Some(text) = request.srl.as_deref().filter(|t| !t.trim().is_empty()) {
+        let stratification = srl_stratification(request.srl_strategy.as_deref());
+        let materialised = n3::srl::parse_ruleset(text, None)
+            .and_then(|set| database.materialize_srl_rules(&set, stratification));
+        match materialised {
+            Ok(added) => {
+                println!("SPARQL 1.2 RL inferred {added} triple(s)");
+                database.invalidate_stats_cache();
+                database.get_or_build_stats();
+                database.build_all_indexes();
+            }
+            Err(error) => return json_error_response(&format!("SPARQL 1.2 RL: {error}")),
+        }
+    }
+
     for (idx, rule_def) in rules.iter().enumerate() {
         let rule_def = strip_hash_comments(rule_def);
         if !rule_def.trim().is_empty() {
@@ -1277,18 +1346,25 @@ fn execute_rsp_query(body: &str) -> String {
     let start_time = std::time::Instant::now();
     let cleaned_query = strip_hash_comments(&request.query);
 
+    let mut builder = RSPBuilder::new()
+        .add_rsp_ql_query(&cleaned_query)
+        .set_operation_mode(OperationMode::SingleThread)
+        .add_consumer(result_consumer)
+        .add_r2r(r2r)
+        .set_srl_stratification(srl_stratification(request.srl_strategy.as_deref()));
+    if let Some(srl) = request
+        .srl
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        builder = builder.add_srl_rules(srl);
+    }
     let mut engine: kolibrie::rsp_engine::RSPEngine<Triple, Vec<(String, String)>> =
-        match RSPBuilder::new()
-            .add_rsp_ql_query(&cleaned_query)
-            .set_operation_mode(OperationMode::SingleThread)
-            .add_consumer(result_consumer)
-            .add_r2r(r2r)
-            .build()
-        {
+        match builder.build() {
             Ok(e) => e,
-            Err(_e) => {
+            Err(error) => {
                 eprintln!("HTTP_OPERATION_FAILED");
-                return json_error_response("RSP_BUILD_FAILED");
+                return json_error_response(&format!("RSP_BUILD_FAILED: {error}"));
             }
         };
 
@@ -1326,15 +1402,22 @@ fn execute_rsp_query(body: &str) -> String {
     let mut events = request.events;
     events.sort_by_key(|e| e.timestamp);
 
-    for event in &events {
+    // Results are taken after the items of each timestamp, as /rsp/push takes them after each
+    // push, so every report a window closes is returned, not only the last
+    for (index, event) in events.iter().enumerate() {
         let ntriples = strip_hash_comments(&event.ntriples);
-        if ntriples.trim().is_empty() {
-            continue;
+        if !ntriples.trim().is_empty() {
+            let triples = engine.parse_data(&ntriples);
+            println!("RSP_PUSH triple_count={}", triples.len());
+            for triple in triples {
+                engine.add_to_stream(&event.stream, triple, event.timestamp);
+            }
         }
-        let triples = engine.parse_data(&ntriples);
-        println!("RSP_PUSH triple_count={}", triples.len());
-        for triple in triples {
-            engine.add_to_stream(&event.stream, triple, event.timestamp);
+        let last_of_its_time = events
+            .get(index + 1)
+            .is_none_or(|next| next.timestamp != event.timestamp);
+        if last_of_its_time {
+            engine.process_single_thread_window_results();
         }
     }
 
@@ -1381,6 +1464,201 @@ fn execute_rsp_query(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::strip_hash_comments;
+
+    #[test]
+    fn srl_reason_returns_the_inference_graph_and_strata() {
+        let body = serde_json::json!({
+            "rules": "PREFIX : <http://example/>\n\
+                      RULE { ?x :q 1 } WHERE { ?x :p ?y NOT { ?x :r ?y } }\n\
+                      RULE { ?x :r ?y } WHERE { ?x :s ?y }",
+            "data": "PREFIX : <http://example/>\n:a :p 1 ; :s 2 . :b :p 3 ; :s 3 ."
+        })
+        .to_string();
+        let response = super::handle_srl_reason(&body);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let json: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+        assert_eq!(json["strata"], serde_json::json!([[2], [1]]));
+        assert_eq!(json["count"], 3);
+        assert!(json["triples"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<http://example/a> <http://example/q>"));
+    }
+
+    #[test]
+    fn srl_reason_returns_a_proof_when_asked() {
+        let request = |proof: bool| {
+            serde_json::json!({
+                "rules": "PREFIX : <http://example/>\n\
+                          RULE { ?x :q 1 } WHERE { ?x :p ?y NOT { ?x :r ?y } }",
+                "data": "PREFIX : <http://example/>\n:a :p 1 .",
+                "proof": proof
+            })
+            .to_string()
+        };
+        let body = |response: String| -> serde_json::Value {
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap()
+        };
+        let proved = body(super::handle_srl_reason(&request(true)));
+        let proof = proved["proof"].as_str().expect("a proof");
+        assert!(proof.contains("pe:rule 1"), "{proof}");
+        assert!(proof.contains("pe:fact \"the request's data\""), "{proof}");
+        assert!(proof.contains("srlp:negation"), "{proof}");
+        let plain = body(super::handle_srl_reason(&request(false)));
+        assert!(plain.get("proof").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn srl_reason_reports_an_unstratifiable_rule_set() {
+        let body = serde_json::json!({
+            "rules": "PREFIX : <http://example/> RULE { ?s :p 1 } WHERE { ?s :d 0 NOT { ?s :p 1 } }"
+        })
+        .to_string();
+        let response = super::handle_srl_reason(&body);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("not stratifiable"), "{response}");
+    }
+
+    #[test]
+    fn a_query_sees_a_materialised_srl_rule_set() {
+        let body = serde_json::json!({
+            "sparql": "PREFIX : <http://example/> SELECT ?x WHERE { ?x :q :yes }",
+            "rdf": "@prefix : <http://example/> .\n:a :p :z .",
+            "format": "turtle",
+            "srl": "PREFIX : <http://example/> RULE { ?x :q :yes } WHERE { ?x :p :z }"
+        })
+        .to_string();
+        let response = super::execute_sparql_with_context(&body);
+        assert!(response.contains("http://example/a"), "{response}");
+    }
+
+    fn register(body: serde_json::Value) -> (String, usize) {
+        let sessions: super::Sessions =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let response = super::rsp_register(&body.to_string(), &sessions);
+        let count = sessions.lock().unwrap().len();
+        (response, count)
+    }
+
+    const STALE_QUERY: &str = "REGISTER RSTREAM <urn:out> AS SELECT * \
+        FROM NAMED WINDOW :used ON :stream1 [RANGE 10 STEP 10] \
+        FROM NAMED WINDOW :reads ON :stream2 [RANGE 20 STEP 10] \
+        WHERE { WINDOW :used { ?t <http://test/stale> ?flag } }";
+
+    #[test]
+    fn rsp_register_takes_a_cross_window_srl_rule_set() {
+        let srl = "RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE { \
+                   WINDOW :used { ?t <http://test/used> ?j } \
+                   NOT { WINDOW :reads { ?t <http://test/read> ?r } } }";
+        let (response, sessions) = register(serde_json::json!({"query": STALE_QUERY, "srl": srl}));
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(sessions, 1);
+    }
+
+    #[test]
+    fn rsp_register_reports_why_an_srl_rule_set_is_refused() {
+        let srl = "RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE { \
+                   WINDOW :used { ?t <http://test/used> ?j NOT { ?t <http://test/stale> ?x } } }";
+        let (response, sessions) = register(serde_json::json!({"query": STALE_QUERY, "srl": srl}));
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("not stratifiable"), "{response}");
+        assert_eq!(sessions, 0);
+    }
+
+    #[test]
+    fn rsp_register_chooses_chain_stratification() {
+        let query = "REGISTER RSTREAM <urn:out> AS SELECT * \
+            FROM NAMED WINDOW :used ON :stream1 [RANGE 10 STEP 10] \
+            WHERE { WINDOW :used { ?t <http://test/stale> ?flag } }";
+        let srl = "RULE { ?t ?p ?o } WHERE { ?t <http://test/copyOf> ?u . ?u ?p ?o } \
+                   RULE { ?t <http://test/stale> <http://test/yes> } WHERE { \
+                   ?t <http://test/used> ?j NOT { ?t <http://test/read> ?r } }";
+        let (spec, _) = register(serde_json::json!({"query": query, "srl": srl}));
+        assert!(spec.contains("not stratifiable"), "{spec}");
+        let (chains, sessions) =
+            register(serde_json::json!({"query": query, "srl": srl, "srl_strategy": "chains"}));
+        assert!(chains.starts_with("HTTP/1.1 200"), "{chains}");
+        assert_eq!(sessions, 1);
+    }
+
+    #[test]
+    fn rsp_query_returns_the_rows_of_every_window() {
+        let query = "REGISTER RSTREAM <urn:out> AS SELECT * \
+            FROM NAMED WINDOW :w ON :stream1 [RANGE 10 STEP 10] \
+            WHERE { WINDOW :w { ?s <http://test/p> ?o } }";
+        let events = [(1, "a"), (12, "b"), (25, "c")].map(|(ts, s)| {
+            serde_json::json!({
+                "stream": "stream1",
+                "timestamp": ts,
+                "ntriples": format!("<http://test/{s}> <http://test/p> <http://test/o> ."),
+            })
+        });
+        let body = serde_json::json!({"query": query, "events": events});
+        let response = super::execute_rsp_query(&body.to_string());
+        for subject in ["a", "b", "c"] {
+            assert!(
+                response.contains(&format!("http://test/{subject}\"")),
+                "{subject}: {response}"
+            );
+        }
+    }
+
+    #[test]
+    fn rsp_query_reasons_with_a_cross_window_srl_rule_set() {
+        let srl = "RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE { \
+                   WINDOW :used { ?t <http://test/used> ?j } \
+                   NOT { WINDOW :reads { ?t <http://test/read> ?r } } }";
+        let event = |stream: &str, ts: usize, triple: &str| serde_json::json!({"stream": stream, "timestamp": ts, "ntriples": triple});
+        let events = [
+            event(
+                "stream1",
+                1,
+                "<http://test/t1> <http://test/used> <http://test/j> .",
+            ),
+            event(
+                "stream1",
+                1,
+                "<http://test/t2> <http://test/used> <http://test/j> .",
+            ),
+            event(
+                "stream2",
+                2,
+                "<http://test/t1> <http://test/read> <http://test/r> .",
+            ),
+            event(
+                "stream1",
+                12,
+                "<http://test/t9> <http://test/used> <http://test/j> .",
+            ),
+            event(
+                "stream1",
+                12,
+                "<http://test/t5> <http://test/used> <http://test/j> .",
+            ),
+            event(
+                "stream2",
+                13,
+                "<http://test/t5> <http://test/read> <http://test/r> .",
+            ),
+        ];
+        let body = serde_json::json!({"query": STALE_QUERY, "events": events, "srl": srl});
+        let response = super::execute_rsp_query(&body.to_string());
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        // Every report is returned: t2 is stale in the first, t9 in the last, while t1 and t5
+        // are read in :reads
+        assert!(response.contains("http://test/t2\""), "{response}");
+        assert!(response.contains("http://test/t9\""), "{response}");
+        assert!(!response.contains("http://test/t1\""), "{response}");
+        assert!(!response.contains("http://test/t5\""), "{response}");
+        let refused = serde_json::json!({
+            "query": STALE_QUERY,
+            "srl": srl.replace("WINDOW :reads", "WINDOW :nowhere"),
+        });
+        let response = super::execute_rsp_query(&refused.to_string());
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("names no window"), "{response}");
+    }
 
     #[test]
     fn rsp_policy_rejection_precedes_session_creation() {
@@ -2001,6 +2279,73 @@ fn tokenize_ntriples_line(line: &str) -> Option<[String; 3]> {
         Some([tokens[0].clone(), tokens[1].clone(), tokens[2].clone()])
     } else {
         None
+    }
+}
+
+fn srl_stratification(strategy: Option<&str>) -> n3::srl::Stratification {
+    match strategy {
+        Some("chains") => n3::srl::Stratification::Chains,
+        _ => n3::srl::Stratification::Spec,
+    }
+}
+
+/// Evaluates a SPARQL 1.2 RL rule set over Turtle data and returns its inference graph
+fn handle_srl_reason(body: &str) -> String {
+    let req: SrlReasonRequest = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => return json_error_response(&format!("Invalid JSON: {}", e)),
+    };
+    let stratification = srl_stratification(req.strategy.as_deref());
+    let started = std::time::Instant::now();
+    let reasoned = (|| {
+        let set = n3::srl::parse_ruleset(&req.rules, None)?;
+        let strata: Vec<Vec<usize>> = match stratification {
+            n3::srl::Stratification::Spec => n3::srl::analyze::stratify(&set)?
+                .into_iter()
+                .map(|s| s.once.into_iter().chain(s.general).map(|i| i + 1).collect())
+                .collect(),
+            n3::srl::Stratification::Chains => {
+                let ranks = n3::srl::analyze::chain_strata(&set)?;
+                let top = ranks.iter().copied().max().unwrap_or(0);
+                (0..=top)
+                    .map(|r| {
+                        (0..ranks.len())
+                            .filter(|&i| ranks[i] == r)
+                            .map(|i| i + 1)
+                            .collect()
+                    })
+                    .filter(|rank: &Vec<usize>| !rank.is_empty())
+                    .collect()
+            }
+        };
+        let mut reasoner = n3::srl::SrlReasoner::new();
+        if req.proof {
+            reasoner.enable_proofs();
+            reasoner.set_source_label("the request's data");
+        }
+        reasoner.load(&n3::srl::parse_turtle(&req.data, None)?)?;
+        reasoner.infer_with(&set, stratification)?;
+        let inferred = reasoner.inferred_statements();
+        let proof = req.proof.then(|| reasoner.proof());
+        Ok::<_, n3::N3Error>((
+            n3::srl::output::ntriples(&inferred),
+            inferred.len(),
+            strata,
+            proof,
+        ))
+    })();
+    match reasoned {
+        Ok((triples, count, strata, proof)) => {
+            let response = SrlReasonResponse {
+                triples,
+                count,
+                strata,
+                execution_time_ms: started.elapsed().as_secs_f64() * 1000.0,
+                proof,
+            };
+            json_response(&serde_json::to_string(&response).unwrap_or_default())
+        }
+        Err(error) => json_error_response(&error.to_string()),
     }
 }
 

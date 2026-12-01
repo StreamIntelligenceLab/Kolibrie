@@ -332,6 +332,30 @@ fn formula_statements(node: &Node) -> Option<&[Statement]> {
     }
 }
 
+/// Compiles triple patterns, or head templates when `head` is set, with no built-ins: a body's
+/// blank nodes become variables, a head's become existentials, and a head variable inside a
+/// formula stays a variable only when `bound` holds it
+pub(crate) fn compile_atoms(
+    store: &mut TermStore,
+    statements: &[Statement],
+    head: bool,
+    bound: Option<&BTreeSet<String>>,
+) -> Vec<Atom> {
+    let mut compiler = Compiler {
+        store,
+        side: if head { Side::Head } else { Side::Body },
+        bound,
+    };
+    statements
+        .iter()
+        .map(|s| {
+            let mut atom = compiler.atom(s, false);
+            atom.builtin = None;
+            atom
+        })
+        .collect()
+}
+
 /// Compiles `{ body } => { head }`, given as the two sides of a `log:implies` statement
 ///
 /// # Errors

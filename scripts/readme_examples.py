@@ -148,6 +148,7 @@ kolibrie = {{ path = "{ROOT / "kolibrie"}" }}
 shared = {{ path = "{ROOT / "shared"}" }}
 datalog = {{ path = "{ROOT / "datalog"}" }}
 datalogmtl = {{ path = "{ROOT / "datalogmtl"}" }}
+n3 = {{ path = "{ROOT / "n3"}" }}
 """
     )
     for line, code, preamble in cases:

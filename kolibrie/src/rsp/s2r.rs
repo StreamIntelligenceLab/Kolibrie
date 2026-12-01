@@ -317,8 +317,21 @@ where
         });
     }
     /// Declares that no item older than `ts` will arrive: every window that closes by `ts` reports
-    /// now, without waiting for the next item, and is evicted
+    /// now and is evicted, and a silent stream opens and reports its empty window
     pub fn advance_time(&mut self, ts: usize) {
+        let any_due = self
+            .active_windows
+            .iter()
+            .any(|(window, content)| self.report.report(window, content, ts));
+        if !any_due && ts > self.app_time && ts > 0 {
+            let last = ts - 1;
+            let before: HashSet<Window> = self.active_windows.keys().cloned().collect();
+            self.scope(&last);
+            // At a slide boundary `scope` also reopens the window ending there, already evicted
+            self.active_windows.retain(|window, _| {
+                before.contains(window) || (window.open <= last && last < window.close)
+            });
+        }
         self.fire_due(ts);
         self.app_time = self.app_time.max(ts);
         self.active_windows.retain(|window, _| ts < window.close);
@@ -627,6 +640,16 @@ mod tests {
         assert_eq!(*reports.lock().unwrap(), vec![vec!["a", "b"]]);
         window.add_to_window(triple("c"), 3);
         assert_eq!(reports.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn advance_time_reports_a_window_no_item_reached() {
+        let (mut window, reports) = recording_window(2, 2, ReportStrategy::OnWindowClose);
+        window.advance_time(2);
+        assert_eq!(*reports.lock().unwrap(), vec![Vec::<&str>::new()]);
+        let (mut quiet, reports) = recording_window(2, 2, ReportStrategy::NonEmptyContent);
+        quiet.advance_time(2);
+        assert!(reports.lock().unwrap().is_empty());
     }
 
     #[test]

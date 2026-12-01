@@ -42,7 +42,32 @@ pub(crate) enum TokenKind {
     RTriple,
     LAnnotation,
     RAnnotation,
+    /// `<`, read only in [`Mode::Sparql`], as are the operators after it
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    NotEq,
+    AndAnd,
+    OrOr,
+    Star,
+    Slash,
+    Tilde,
+    Assign,
+    Plus,
+    Minus,
     Eof,
+}
+
+/// Which language a text is lexed as
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Mode {
+    /// Notation3, Turtle and TriG
+    #[default]
+    N3,
+    /// SPARQL syntax, as SPARQL 1.2 RL writes it: operators, `$` variables and IRIs only where
+    /// IRIREF matches
+    Sparql,
 }
 
 /// A token and the byte offset it starts at
@@ -57,18 +82,29 @@ struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
     tokens: Vec<Token>,
+    mode: Mode,
 }
 
-/// Tokenises a whole document
-pub(crate) fn tokenize(text: &str) -> Result<Vec<Token>, N3Error> {
+/// Tokenises a whole document in the given language
+pub(crate) fn tokenize_with(text: &str, mode: Mode) -> Result<Vec<Token>, N3Error> {
     let mut lexer = Lexer {
         text,
         bytes: text.as_bytes(),
         pos: 0,
         tokens: Vec::new(),
+        mode,
     };
     lexer.run()?;
     Ok(lexer.tokens)
+}
+
+/// A character SPARQL's VARNAME allows after its first
+fn is_varname_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || c == '_'
+        || c == '\u{00B7}'
+        || ('\u{0300}'..='\u{036F}').contains(&c)
+        || ('\u{203F}'..='\u{2040}').contains(&c)
 }
 
 fn is_name_char(c: char) -> bool {
@@ -101,6 +137,9 @@ impl Lexer<'_> {
     fn run(&mut self) -> Result<(), N3Error> {
         while let Some(c) = self.peek_char() {
             let start = self.pos;
+            if self.mode == Mode::Sparql && self.sparql_token(c, start)? {
+                continue;
+            }
             match c {
                 c if c.is_whitespace() => self.pos += c.len_utf8(),
                 '#' => {
@@ -225,6 +264,59 @@ impl Lexer<'_> {
         }
         self.push(TokenKind::Eof, self.pos);
         Ok(())
+    }
+
+    /// Reads the tokens SPARQL spells differently from N3; false if `c` starts none of them
+    fn sparql_token(&mut self, c: char, start: usize) -> Result<bool, N3Error> {
+        let next = self.char_at(1);
+        let (kind, width) = match (c, next) {
+            ('<', Some('<')) => (TokenKind::LTriple, 2),
+            ('<', _) if self.iriref_ahead() => {
+                let iri = self.read_iri()?;
+                self.push(TokenKind::Iri(iri), start);
+                return Ok(true);
+            }
+            ('<', Some('=')) => (TokenKind::Le, 2),
+            ('<', _) => (TokenKind::Lt, 1),
+            ('>', Some('>')) => (TokenKind::RTriple, 2),
+            ('>', Some('=')) => (TokenKind::Ge, 2),
+            ('>', _) => (TokenKind::Gt, 1),
+            ('!', Some('=')) => (TokenKind::NotEq, 2),
+            ('&', Some('&')) => (TokenKind::AndAnd, 2),
+            ('|', Some('|')) => (TokenKind::OrOr, 2),
+            ('*', _) => (TokenKind::Star, 1),
+            ('/', _) => (TokenKind::Slash, 1),
+            ('~', _) => (TokenKind::Tilde, 1),
+            (':', Some('=')) => (TokenKind::Assign, 2),
+            ('+', n) if !n.is_some_and(|n| n.is_ascii_digit() || n == '.') => (TokenKind::Plus, 1),
+            ('-', n) if !n.is_some_and(|n| n.is_ascii_digit() || n == '.') => (TokenKind::Minus, 1),
+            ('?' | '$', _) => {
+                self.pos += 1;
+                let name = self.read_while(is_varname_char);
+                if name.is_empty() {
+                    return Err(N3Error::at("expected a variable name", start));
+                }
+                self.push(TokenKind::Var(name), start);
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        self.pos += width;
+        self.push(kind, start);
+        Ok(true)
+    }
+
+    /// Whether the `<` at the cursor starts an IRIREF, which holds no space or `<>"{}|^`
+    fn iriref_ahead(&self) -> bool {
+        for c in self.text[self.pos + 1..].chars() {
+            match c {
+                '>' => return true,
+                '<' | '"' | '{' | '}' | '|' | '^' | '`' => return false,
+                c if c <= ' ' => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn previous_ends_term(&self) -> bool {

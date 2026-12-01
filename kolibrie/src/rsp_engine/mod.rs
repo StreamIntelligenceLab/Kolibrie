@@ -20,7 +20,6 @@ use shared::rule::Rule;
 use shared::term_encoder::SharedTerms;
 use shared::terms::{Term, TextBindings};
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
@@ -49,8 +48,13 @@ use shared::triple::Triple;
 
 pub mod builder;
 mod cross_window_rules;
+mod period_buffer;
 
-use cross_window_rules::{lower_n3, lower_sparql_rule, LoweredN3, RuleWindows};
+use period_buffer::PeriodBuffer;
+
+use cross_window_rules::{
+    lower_n3, lower_sparql_rule, lower_srl, LoweredN3, LoweredSrl, RuleWindows,
+};
 
 pub use crate::rsp::simple_r2r::QueryExecutionMode;
 pub use crate::rsp::simple_r2r::SimpleR2R;
@@ -64,6 +68,9 @@ pub enum OperationMode {
     /// One thread per window, with a coordinator joining their results
     MultiThread,
 }
+
+pub use crate::rsp::simple_r2r::SrlProof;
+pub(crate) use crate::rsp::simple_r2r::SrlProofLog;
 
 /// How derived facts are maintained as windows advance
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +155,18 @@ enum CrossWindowProgram {
     /// aggregation that expiration-time reasoning cannot maintain, so the N3 reasoner derives
     /// them again from scratch on every report
     N3(n3::syntax::Document),
+    /// SPARQL 1.2 RL rules over window-annotated predicates, with constructs such as negation or
+    /// aggregation that expiration-time reasoning cannot maintain, so the SPARQL 1.2 RL engine
+    /// evaluates them again from scratch on every report
+    Srl(n3::srl::RuleSet, n3::srl::Stratification, Option<SrlProofs>),
+}
+
+/// Where proofs of cross-window SPARQL 1.2 RL runs go, and the window each predicate prefix
+/// names, so a proof writes a triple in its window rather than with an annotated predicate
+#[derive(Debug, Clone)]
+pub(crate) struct SrlProofs {
+    log: SrlProofLog,
+    graphs: Vec<(String, Option<String>)>,
 }
 
 impl CrossWindowProgram {
@@ -156,6 +175,7 @@ impl CrossWindowProgram {
             CrossWindowProgram::None => 0,
             CrossWindowProgram::Datalog(rules) => rules.len(),
             CrossWindowProgram::N3(document) => document.statements.len(),
+            CrossWindowProgram::Srl(rules, ..) => rules.rules.len(),
         }
     }
 }
@@ -262,6 +282,7 @@ macro_rules! create_window_processor {
             );
 
             let ts = content.get_last_timestamp_changed();
+            let valid_at = content.valid_at() as u64;
             let live_seed_ids: Vec<SeedId> = content
                 .probabilistic_occurrences()
                 .iter()
@@ -283,7 +304,7 @@ macro_rules! create_window_processor {
                     results: TextBindings::new(),
                     timestamp: ts,
                     raw_triples,
-                    valid_at: content.valid_at() as u64,
+                    valid_at,
                 };
 
                 if let Err(e) = $window_result_sender.send(window_res) {
@@ -313,6 +334,7 @@ macro_rules! create_window_processor {
             store.materialize();
 
             if let Some(simple_r2r) = store.as_any_mut().downcast_mut::<SimpleR2R>() {
+                simple_r2r.file_srl_proof(&$window_iri, ts as u64);
                 $latest_hybrid_results.lock().unwrap().insert(
                     $window_iri.clone(),
                     simple_r2r.last_hybrid_results().clone(),
@@ -344,7 +366,7 @@ macro_rules! create_window_processor {
                     results: mapped_results,
                     timestamp: ts,
                     raw_triples: Vec::new(),
-                    valid_at: ts as u64,
+                    valid_at,
                 };
 
                 if let Err(e) = $window_result_sender.send(window_res) {
@@ -402,6 +424,7 @@ where
     rsp_query_plan: RSPQueryPlan,
     /// Latest materialized results per window (replace semantics); SingleThread only
     single_thread_last_materialized: Arc<Mutex<HashMap<String, TextBindings>>>,
+    single_thread_periods: PeriodBuffer,
     /// Synchronization policy governing multi-window coordination
     sync_policy: SyncPolicy,
     /// Separate store for static background triples (never touched by window processors)
@@ -420,6 +443,7 @@ where
     cross_window_reasoning_mode: CrossWindowReasoningMode,
     hybrid_seed_registry: Arc<Mutex<SeedRegistry>>,
     latest_hybrid_results: Arc<Mutex<HashMap<String, HashMap<Triple, HybridProbabilityResult>>>>,
+    srl_proof_log: Option<SrlProofLog>,
 }
 
 impl<I, O> Debug for RSPEngine<I, O>
@@ -465,6 +489,11 @@ where
         sparql_rules: Vec<String>,
         cross_window_rules: Option<&str>,
         cross_window_sparql_rules: Vec<String>,
+        cross_window_srl: Option<(
+            n3::srl::RuleSet,
+            n3::srl::Stratification,
+            Option<SrlProofLog>,
+        )>,
         cross_window_reasoning_mode: Option<CrossWindowReasoningMode>,
     ) -> Result<RSPEngine<I, O>, String> {
         let mut store = r2r;
@@ -494,7 +523,10 @@ where
 
         let mut cross_window_program = CrossWindowProgram::None;
         let mut cross_window_context = None;
-        if cross_window_rules.is_some() || !cross_window_sparql_rules.is_empty() {
+        if cross_window_rules.is_some()
+            || !cross_window_sparql_rules.is_empty()
+            || cross_window_srl.is_some()
+        {
             let dict = shared_dict.as_ref().ok_or_else(|| {
                 "Cross-window SDS+ reasoning requires a SimpleR2R shared dictionary".to_string()
             })?;
@@ -532,6 +564,48 @@ where
                 Some(LoweredN3::Datalog(lowered)) => rules = lowered,
                 None => {}
             }
+            let others = cross_window_rules.is_some() || !cross_window_sparql_rules.is_empty();
+            match cross_window_srl
+                .map(|(set, stratification, proofs)| {
+                    lower_srl(&set, stratification, &windows, dict, proofs.is_some())
+                        .map(|lowered| (lowered, stratification, proofs))
+                })
+                .transpose()?
+            {
+                Some((LoweredSrl::FromScratch { rules: srl, reason }, stratification, proofs)) => {
+                    if others {
+                        return Err(format!(
+                            "cross-window SPARQL 1.2 RL rules using {reason} cannot be combined \
+                             with other cross-window rules: the SPARQL 1.2 RL engine that \
+                             derives them does not run N3 or SPARQL rules"
+                        ));
+                    }
+                    if cross_window_reasoning_mode == Some(CrossWindowReasoningMode::Incremental) {
+                        return Err(format!(
+                            "cross-window rules use {reason}, which incremental \
+                             (expiration-time) reasoning cannot maintain; leave the reasoning \
+                             mode unset, or set CrossWindowReasoningMode::Naive, to derive \
+                             them again on every report"
+                        ));
+                    }
+                    let proofs = proofs.map(|log| SrlProofs {
+                        log,
+                        graphs: windows.proof_graphs(),
+                    });
+                    cross_window_program = CrossWindowProgram::Srl(srl, stratification, proofs);
+                }
+                Some((LoweredSrl::Datalog(lowered), ..)) => {
+                    if matches!(cross_window_program, CrossWindowProgram::N3(_)) {
+                        return Err(
+                            "cross-window SPARQL 1.2 RL rules cannot be combined with cross-window \
+                             N3 rules the N3 reasoner derives from scratch"
+                                .to_string(),
+                        );
+                    }
+                    rules.extend(lowered);
+                }
+                None => {}
+            }
             if matches!(cross_window_program, CrossWindowProgram::None) {
                 for rule in &cross_window_sparql_rules {
                     rules.push(lower_sparql_rule(rule, &windows, dict)?);
@@ -545,7 +619,9 @@ where
         // N3 rules are derived from scratch whatever the mode; plain Datalog defaults to
         // incremental reasoning
         let cross_window_reasoning_mode = match cross_window_program {
-            CrossWindowProgram::N3(_) => CrossWindowReasoningMode::Naive,
+            CrossWindowProgram::N3(_) | CrossWindowProgram::Srl(..) => {
+                CrossWindowReasoningMode::Naive
+            }
             _ => cross_window_reasoning_mode.unwrap_or(CrossWindowReasoningMode::Incremental),
         };
 
@@ -644,6 +720,7 @@ where
             coordinator_thread: None,
             rsp_query_plan,
             single_thread_last_materialized: Arc::new(Mutex::new(HashMap::new())),
+            single_thread_periods: PeriodBuffer::default(),
             sync_policy,
             static_db,
             static_cache: Arc::new(Mutex::new(None)),
@@ -657,6 +734,7 @@ where
             cross_window_reasoning_mode,
             hybrid_seed_registry: Arc::new(Mutex::new(SeedRegistry::new())),
             latest_hybrid_results: Arc::new(Mutex::new(HashMap::new())),
+            srl_proof_log: None,
         };
 
         match operation_mode {
@@ -764,194 +842,7 @@ where
         let window_plans = self.rsp_query_plan.window_plans.clone();
 
         self.coordinator_thread = Some(thread::spawn(move || {
-            let mut last_materialized: HashMap<String, TextBindings> = HashMap::new();
-            let mut cycle_triggered: HashSet<String> = HashSet::new();
-            let mut cycle_start: Option<Instant> = None;
-            let mut max_ts: usize = 0;
-
-            loop {
-                let timeout_remaining = match &sync_policy {
-                    SyncPolicy::Timeout { duration, .. } => {
-                        cycle_start.map(|start| duration.saturating_sub(start.elapsed()))
-                    }
-                    _ => None,
-                };
-
-                let maybe_result: Option<WindowResult> = if let Some(remaining) = timeout_remaining
-                {
-                    match receiver.recv_timeout(remaining) {
-                        Ok(r) => Some(r),
-                        Err(RecvTimeoutError::Timeout) => {
-                            if !cycle_triggered.is_empty() {
-                                match &sync_policy {
-                                    SyncPolicy::Timeout {
-                                        fallback: Fallback::Steal,
-                                        ..
-                                    } => {
-                                        if last_materialized.len() == num_windows {
-                                            if cross_window_enabled {
-                                                if let Some(dict) = &cross_window_dictionary {
-                                                    emit_cross_window_results(
-                                                        &window_configs,
-                                                        &window_plans,
-                                                        &join_stage,
-                                                        &static_db,
-                                                        &r2s_operator,
-                                                        max_ts,
-                                                        &consumer,
-                                                        &cross_window_rules,
-                                                        &cross_window_sds_plus,
-                                                        &cross_window_latest_contents,
-                                                        dict,
-                                                        cross_window_reasoning_mode,
-                                                    );
-                                                }
-                                            } else {
-                                                emit_results(
-                                                    &last_materialized,
-                                                    &join_stage,
-                                                    &static_db,
-                                                    &r2s_operator,
-                                                    max_ts,
-                                                    &consumer,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    SyncPolicy::Timeout {
-                                        fallback: Fallback::Drop,
-                                        ..
-                                    } => {}
-                                    _ => {}
-                                }
-                                cycle_triggered.clear();
-                                cycle_start = None;
-                                max_ts = 0;
-                            }
-                            continue;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                } else {
-                    match receiver.recv() {
-                        Ok(r) => Some(r),
-                        Err(_) => break,
-                    }
-                };
-
-                if let Some(window_result) = maybe_result {
-                    debug!(
-                        "Coordinator received {} results from window: {}",
-                        window_result.results.len(),
-                        window_result.window_iri
-                    );
-
-                    max_ts = max_ts.max(window_result.timestamp);
-                    if cross_window_enabled {
-                        cross_window_latest_contents
-                            .lock()
-                            .unwrap()
-                            .record(&window_result);
-                    }
-                    last_materialized.insert(
-                        window_result.window_iri.clone(),
-                        window_result.results.clone(),
-                    );
-                    if cycle_triggered.is_empty() {
-                        cycle_start = Some(Instant::now());
-                    }
-                    cycle_triggered.insert(window_result.window_iri.clone());
-
-                    while let Ok(wr) = receiver.try_recv() {
-                        max_ts = max_ts.max(wr.timestamp);
-                        if cross_window_enabled {
-                            cross_window_latest_contents.lock().unwrap().record(&wr);
-                        }
-                        last_materialized.insert(wr.window_iri.clone(), wr.results.clone());
-                        cycle_triggered.insert(wr.window_iri.clone());
-                    }
-
-                    if cycle_triggered.len() == num_windows {
-                        if cross_window_enabled {
-                            if let Some(dict) = &cross_window_dictionary {
-                                emit_cross_window_results(
-                                    &window_configs,
-                                    &window_plans,
-                                    &join_stage,
-                                    &static_db,
-                                    &r2s_operator,
-                                    max_ts,
-                                    &consumer,
-                                    &cross_window_rules,
-                                    &cross_window_sds_plus,
-                                    &cross_window_latest_contents,
-                                    dict,
-                                    cross_window_reasoning_mode,
-                                );
-                            }
-                        } else {
-                            emit_results(
-                                &last_materialized,
-                                &join_stage,
-                                &static_db,
-                                &r2s_operator,
-                                max_ts,
-                                &consumer,
-                            );
-                        }
-                        cycle_triggered.clear();
-                        cycle_start = None;
-                        max_ts = 0;
-                    } else {
-                        match &sync_policy {
-                            SyncPolicy::Steal => {
-                                if last_materialized.len() == num_windows {
-                                    if cross_window_enabled {
-                                        if let Some(dict) = &cross_window_dictionary {
-                                            emit_cross_window_results(
-                                                &window_configs,
-                                                &window_plans,
-                                                &join_stage,
-                                                &static_db,
-                                                &r2s_operator,
-                                                max_ts,
-                                                &consumer,
-                                                &cross_window_rules,
-                                                &cross_window_sds_plus,
-                                                &cross_window_latest_contents,
-                                                dict,
-                                                cross_window_reasoning_mode,
-                                            );
-                                        }
-                                    } else {
-                                        emit_results(
-                                            &last_materialized,
-                                            &join_stage,
-                                            &static_db,
-                                            &r2s_operator,
-                                            max_ts,
-                                            &consumer,
-                                        );
-                                    }
-                                }
-                                cycle_triggered.clear();
-                                cycle_start = None;
-                                max_ts = 0;
-                            }
-                            SyncPolicy::Wait | SyncPolicy::Timeout { .. } => {
-                                debug!(
-                                    "Coordinator: waiting for more windows ({}/{}) — have: {:?}",
-                                    cycle_triggered.len(),
-                                    num_windows,
-                                    cycle_triggered.iter().collect::<Vec<_>>()
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !cycle_triggered.is_empty() && last_materialized.len() == num_windows {
+            let emit = |last_materialized: &HashMap<String, TextBindings>, max_ts: usize| {
                 if cross_window_enabled {
                     if let Some(dict) = &cross_window_dictionary {
                         emit_cross_window_results(
@@ -971,13 +862,107 @@ where
                     }
                 } else {
                     emit_results(
-                        &last_materialized,
+                        last_materialized,
                         &join_stage,
                         &static_db,
                         &r2s_operator,
                         max_ts,
                         &consumer,
                     );
+                }
+            };
+            let record = |reports: Vec<WindowResult>,
+                          last_materialized: &mut HashMap<String, TextBindings>|
+             -> usize {
+                let mut max_ts = 0;
+                for report in reports {
+                    max_ts = max_ts.max(report.timestamp);
+                    if cross_window_enabled {
+                        cross_window_latest_contents.lock().unwrap().record(&report);
+                    }
+                    last_materialized.insert(report.window_iri, report.results);
+                }
+                max_ts
+            };
+            let mut last_materialized: HashMap<String, TextBindings> = HashMap::new();
+
+            let timeout = match &sync_policy {
+                SyncPolicy::Steal => {
+                    while let Ok(first) = receiver.recv() {
+                        let reports: Vec<WindowResult> =
+                            std::iter::once(first).chain(receiver.try_iter()).collect();
+                        let max_ts = record(reports, &mut last_materialized);
+                        if last_materialized.len() == num_windows {
+                            emit(&last_materialized, max_ts);
+                        }
+                    }
+                    debug!("Coordinator: shutdown complete");
+                    return;
+                }
+                SyncPolicy::Wait => None,
+                SyncPolicy::Timeout { duration, fallback } => Some((*duration, fallback.clone())),
+            };
+
+            let mut buffer = PeriodBuffer::default();
+            let mut waiting_since: Option<Instant> = None;
+            loop {
+                let received = match (&timeout, waiting_since) {
+                    (Some((duration, _)), Some(since)) => {
+                        match receiver.recv_timeout(duration.saturating_sub(since.elapsed())) {
+                            Ok(report) => Some(report),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    _ => match receiver.recv() {
+                        Ok(report) => Some(report),
+                        Err(_) => break,
+                    },
+                };
+                match received {
+                    Some(report) => {
+                        buffer.push(report);
+                        for report in receiver.try_iter() {
+                            buffer.push(report);
+                        }
+                    }
+                    None => {
+                        // The wait ran out: settle the earliest instant with the fallback
+                        if let Some(instant) = buffer.earliest() {
+                            let period = buffer.settle(instant, num_windows);
+                            let max_ts = record(period.reports, &mut last_materialized);
+                            let steal = matches!(&timeout, Some((_, Fallback::Steal)));
+                            if period.complete || (steal && last_materialized.len() == num_windows)
+                            {
+                                emit(&last_materialized, max_ts);
+                            }
+                            buffer.restart();
+                        }
+                        waiting_since = None;
+                    }
+                }
+                record(buffer.take_late(), &mut last_materialized);
+                while let Some(instant) = buffer.ready(num_windows) {
+                    let period = buffer.settle(instant, num_windows);
+                    let max_ts = record(period.reports, &mut last_materialized);
+                    if period.complete {
+                        emit(&last_materialized, max_ts);
+                    }
+                }
+                waiting_since = if buffer.is_empty() {
+                    None
+                } else {
+                    waiting_since.or_else(|| Some(Instant::now()))
+                };
+            }
+
+            // The windows are flushed: settle what is left, oldest first
+            record(buffer.take_late(), &mut last_materialized);
+            while let Some(instant) = buffer.earliest() {
+                let period = buffer.settle(instant, num_windows);
+                let max_ts = record(period.reports, &mut last_materialized);
+                if period.complete {
+                    emit(&last_materialized, max_ts);
                 }
             }
             debug!("Coordinator: shutdown complete");
@@ -1041,77 +1026,108 @@ where
     where
         O: From<Vec<(String, String)>>,
     {
-        let consumer = self.r2s_consumer.function.clone();
-        let num_windows = self.windows.len();
-        let sync_policy = self.sync_policy.clone();
+        self.settle_single_thread_reports(false);
+    }
 
-        let mut last_mat = self.single_thread_last_materialized.lock().unwrap();
-        let mut had_new_results = false;
-        let mut max_ts: usize = 0;
-        while let Ok(window_result) = self.window_result_receiver.try_recv() {
-            max_ts = max_ts.max(window_result.timestamp);
+    /// Joins the windows' reports as the sync policy says, in the order of their instants, and
+    /// settles every held report when `finish` is set
+    fn settle_single_thread_reports(&mut self, finish: bool)
+    where
+        O: From<Vec<(String, String)>>,
+    {
+        let num_windows = self.windows.len();
+        let last_materialized = Arc::clone(&self.single_thread_last_materialized);
+        let mut last_mat = last_materialized.lock().unwrap();
+        let reports: Vec<WindowResult> = self.window_result_receiver.try_iter().collect();
+
+        if matches!(self.sync_policy, SyncPolicy::Steal) {
+            if reports.is_empty() {
+                return;
+            }
+            let max_ts = self.record_single_thread(reports, &mut last_mat);
+            if last_mat.len() == num_windows {
+                self.emit_single_thread(&last_mat, max_ts);
+            }
+            return;
+        }
+
+        // Without a clock to time out on, `timeout` waits as `wait` does
+        for report in reports {
+            self.single_thread_periods.push(report);
+        }
+        let late = self.single_thread_periods.take_late();
+        self.record_single_thread(late, &mut last_mat);
+        while let Some(instant) = self.single_thread_periods.ready(num_windows) {
+            let period = self.single_thread_periods.settle(instant, num_windows);
+            let max_ts = self.record_single_thread(period.reports, &mut last_mat);
+            if period.complete {
+                self.emit_single_thread(&last_mat, max_ts);
+            }
+        }
+        while finish {
+            let Some(instant) = self.single_thread_periods.earliest() else {
+                break;
+            };
+            let period = self.single_thread_periods.settle(instant, num_windows);
+            let max_ts = self.record_single_thread(period.reports, &mut last_mat);
+            if period.complete {
+                self.emit_single_thread(&last_mat, max_ts);
+            }
+        }
+    }
+
+    /// Makes each report its window's latest, returning the latest time among them
+    fn record_single_thread(
+        &self,
+        reports: Vec<WindowResult>,
+        last_mat: &mut HashMap<String, TextBindings>,
+    ) -> usize {
+        let mut max_ts = 0;
+        for report in reports {
+            max_ts = max_ts.max(report.timestamp);
             if self.cross_window_enabled {
                 self.cross_window_latest_contents
                     .lock()
                     .unwrap()
-                    .record(&window_result);
+                    .record(&report);
             }
-            let rows = last_mat
-                .entry(window_result.window_iri.clone())
-                .or_default();
-            rows.extend(window_result.results);
-            had_new_results = true;
+            last_mat.insert(report.window_iri, report.results);
         }
+        max_ts
+    }
 
-        if !had_new_results {
-            return;
-        }
-
-        if last_mat.len() == num_windows {
-            debug!(
-                "SingleThread: all {} windows materialized, emitting",
-                num_windows
-            );
-            let join_stage = JoinStage::of(&self.rsp_query_plan, &self.static_cache);
-            if self.cross_window_enabled {
-                if let Some(dict) = &self.cross_window_dictionary {
-                    emit_cross_window_results(
-                        &self.window_configs,
-                        &self.rsp_query_plan.window_plans,
-                        &join_stage,
-                        &self.static_db,
-                        &self.r2s_operator,
-                        max_ts,
-                        &consumer,
-                        &self.cross_window_rules,
-                        &self.cross_window_sds_plus,
-                        &self.cross_window_latest_contents,
-                        dict,
-                        self.cross_window_reasoning_mode,
-                    );
-                }
-            } else {
-                emit_results(
-                    &*last_mat,
+    /// Joins the windows' latest reports, or reasons across them, and publishes the result
+    fn emit_single_thread(&self, last_mat: &HashMap<String, TextBindings>, max_ts: usize)
+    where
+        O: From<Vec<(String, String)>>,
+    {
+        let consumer = self.r2s_consumer.function.clone();
+        let join_stage = JoinStage::of(&self.rsp_query_plan, &self.static_cache);
+        if self.cross_window_enabled {
+            if let Some(dict) = &self.cross_window_dictionary {
+                emit_cross_window_results(
+                    &self.window_configs,
+                    &self.rsp_query_plan.window_plans,
                     &join_stage,
                     &self.static_db,
                     &self.r2s_operator,
                     max_ts,
                     &consumer,
+                    &self.cross_window_rules,
+                    &self.cross_window_sds_plus,
+                    &self.cross_window_latest_contents,
+                    dict,
+                    self.cross_window_reasoning_mode,
                 );
             }
-
-            match sync_policy {
-                SyncPolicy::Wait | SyncPolicy::Timeout { .. } => {
-                    last_mat.clear();
-                }
-                SyncPolicy::Steal => {}
-            }
         } else {
-            debug!(
-                "SingleThread: waiting for more windows ({}/{})",
-                last_mat.len(),
-                num_windows
+            emit_results(
+                last_mat,
+                &join_stage,
+                &self.static_db,
+                &self.r2s_operator,
+                max_ts,
+                &consumer,
             );
         }
     }
@@ -1123,6 +1139,15 @@ where
         }
     }
 
+    /// Takes the proofs kept since the last call, oldest first, as
+    /// [`RSPBuilder::enable_srl_proofs`] asks
+    pub fn srl_proofs(&self) -> Vec<SrlProof> {
+        self.srl_proof_log
+            .as_ref()
+            .map(|log| std::mem::take(&mut *log.lock().unwrap()))
+            .unwrap_or_default()
+    }
+
     /// Flushes every window, closes the output, and waits for the results
     pub fn stop(&mut self) {
         for window in &mut self.windows {
@@ -1130,7 +1155,7 @@ where
             window.stop();
         }
         if matches!(self.operation_mode, OperationMode::SingleThread) {
-            self.process_single_thread_window_results();
+            self.settle_single_thread_reports(true);
             return;
         }
 
@@ -1554,6 +1579,45 @@ fn n3_sds_plus(
     translate_datalog_back(&db.query_default_triples(None, None, None), dict, sds)
 }
 
+/// Each window's facts, evaluated from scratch at `current_time` by the SPARQL 1.2 RL engine from
+/// the window contents and static data in `sds`; a run that stops, at a limit, derives nothing,
+/// and the windows are reported as they are
+fn srl_sds_plus(
+    rules: &n3::srl::RuleSet,
+    stratification: n3::srl::Stratification,
+    proofs: Option<&SrlProofs>,
+    sds: &Sds,
+    dict: &SharedTerms,
+    current_time: u64,
+) -> HashMap<String, Vec<Triple>> {
+    let mut db = KolibrieDB::new();
+    db.adopt_terms(dict.clone());
+    for (triple, _expiry) in translate_sds_to_datalog(sds, dict, current_time) {
+        db.add_triple(triple);
+    }
+    let ran = match proofs {
+        Some(proofs) => db
+            .materialize_srl_proved(
+                rules,
+                stratification,
+                "the windows and static data",
+                proofs.graphs.clone(),
+            )
+            .map(|(_, proof)| {
+                proofs.log.lock().unwrap().push(SrlProof {
+                    time: current_time,
+                    window: None,
+                    proof,
+                })
+            }),
+        None => db.materialize_srl_rules(rules, stratification).map(|_| ()),
+    };
+    if let Err(stopped) = ran {
+        error!("Cross-window SPARQL 1.2 RL reasoning derived nothing at {current_time}: {stopped}");
+    }
+    translate_datalog_back(&db.query_default_triples(None, None, None), dict, sds)
+}
+
 fn execute_window_plans_on_external_buckets(
     window_configs: &[RSPWindow],
     window_plans: &[PhysicalOperator],
@@ -1601,6 +1665,17 @@ fn emit_cross_window_results<O>(
         (CrossWindowProgram::N3(document), _) => {
             let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
             n3_sds_plus(document, &sds, dict, latest.valid_at)
+        }
+        (CrossWindowProgram::Srl(rules, stratification, proofs), _) => {
+            let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
+            srl_sds_plus(
+                rules,
+                *stratification,
+                proofs.as_ref(),
+                &sds,
+                dict,
+                latest.valid_at,
+            )
         }
         (CrossWindowProgram::Datalog(rules), CrossWindowReasoningMode::Incremental) => {
             let mut state = previous_sds_plus.lock().unwrap();

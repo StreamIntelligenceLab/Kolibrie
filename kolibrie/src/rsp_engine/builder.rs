@@ -15,15 +15,20 @@ use crate::rsp::r2r::R2ROperator;
 use crate::rsp::r2s::StreamOperator;
 use crate::rsp::s2r::{ReportStrategy, Tick};
 use crate::rsp::simple_r2r::SimpleR2R;
-use crate::rsp_engine::cross_window_rules::{n3_reads_windows, sparql_reads_windows, RuleWindows};
+use crate::rsp_engine::cross_window_rules::{
+    n3_reads_windows, parse_srl, sparql_reads_windows, RuleWindows,
+};
 use crate::rsp_engine::{
     CrossWindowReasoningMode, OperationMode, OutputStage, QueryExecutionMode, RSPEngine,
-    RSPQueryPlan, RSPWindow, ResultConsumer,
+    RSPQueryPlan, RSPWindow, ResultConsumer, SrlProofLog,
 };
 use crate::streamertail_optimizer::{
     build_logical_plan, build_logical_plan_from_group, condition_from_filter_with_resolver,
     LogicalOperator, PhysicalOperator, Streamertail,
 };
+use n3::srl::analyze::{chain_strata, stratify};
+use n3::srl::windows::has_windows;
+use n3::srl::Stratification;
 use shared::query::{
     FilterExpression, GroupGraphPattern, RSPQLSelectQuery, StreamType, SyncPolicy, ValuesClause,
     WindowBlock, WindowClause,
@@ -33,7 +38,7 @@ use shared::triple::Triple;
 use std::any::TypeId;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// RSP Query configuration extracted from parsed RSP-QL
 #[derive(Debug)]
@@ -135,6 +140,9 @@ pub struct RSPBuilder<'a, I, O> {
     sparql_rules: Vec<String>,
     cross_window_rules: Option<&'a str>,
     cross_window_reasoning_mode: Option<CrossWindowReasoningMode>,
+    srl_rules: Option<&'a str>,
+    srl_stratification: Stratification,
+    srl_proofs: bool,
 }
 
 impl<I, O> Debug for RSPBuilder<'_, I, O> {
@@ -151,6 +159,8 @@ impl<I, O> Debug for RSPBuilder<'_, I, O> {
             .field("sync_policy", &self.sync_policy)
             .field("reasoning_rules", &self.reasoning_rules.len())
             .field("sparql_rules", &self.sparql_rules.len())
+            .field("has_srl_rules", &self.srl_rules.is_some())
+            .field("srl_stratification", &self.srl_stratification)
             .field(
                 "cross_window_reasoning_mode",
                 &self.cross_window_reasoning_mode,
@@ -180,6 +190,9 @@ where
             sparql_rules: Vec::new(),
             cross_window_rules: None,
             cross_window_reasoning_mode: None,
+            srl_rules: None,
+            srl_stratification: Stratification::Spec,
+            srl_proofs: false,
         }
     }
 
@@ -202,6 +215,37 @@ where
     /// window's content
     pub fn add_sparql_rules(mut self, rules: Vec<String>) -> RSPBuilder<'a, I, O> {
         self.sparql_rules = rules;
+        self
+    }
+
+    /// Adds a SPARQL 1.2 RL rule set, which resolves names with the query's prefixes too
+    ///
+    /// A rule set with a `WINDOW :w { … }` block in a rule's `WHERE` or head runs as cross-window
+    /// SDS+ reasoning, its other triples reading static data, and in a head facts other rules can
+    /// read but no window query sees. Rule sets of triple patterns only are reasoned
+    /// incrementally; FILTER, NOT, GROUP, SET, GROUND, DATA, or a blank node or triple term in a
+    /// head make the SPARQL 1.2 RL engine evaluate them again from scratch on every report, which
+    /// [`CrossWindowReasoningMode::Incremental`] cannot do, so `build` refuses that combination.
+    /// A rule set without `WINDOW` blocks runs on each window's content, after any other rules.
+    pub fn add_srl_rules(mut self, rules: &'a str) -> RSPBuilder<'a, I, O> {
+        self.srl_rules = Some(rules);
+        self
+    }
+
+    /// Chooses how SPARQL 1.2 RL rule sets are stratified: the specification's algorithm, the
+    /// default, or chain stratification
+    pub fn set_srl_stratification(
+        mut self,
+        stratification: Stratification,
+    ) -> RSPBuilder<'a, I, O> {
+        self.srl_stratification = stratification;
+        self
+    }
+
+    /// Keeps a `pe:` proof of every run of the SPARQL 1.2 RL rule set for
+    /// [`RSPEngine::srl_proofs`], deriving rules across windows from scratch on every report
+    pub fn enable_srl_proofs(mut self) -> RSPBuilder<'a, I, O> {
+        self.srl_proofs = true;
         self
     }
 
@@ -457,22 +501,45 @@ where
             function: Arc::new(Box::new(|_| {})),
         });
         let operation_mode = self.operation_mode;
+        let query_windows = RuleWindows::of_query(rsp_ql_query);
         let (rules, cross_window_rules) = match self.cross_window_rules.take() {
             Some(cross_window) => (rules, Some(cross_window)),
-            None if n3_reads_windows(rules, &RuleWindows::of_query(rsp_ql_query))? => {
-                ("", Some(rules))
-            }
+            None if n3_reads_windows(rules, &query_windows)? => ("", Some(rules)),
             None => (rules, None),
+        };
+        let stratification = self.srl_stratification;
+        let proof_log: Option<SrlProofLog> =
+            (self.srl_proofs && self.srl_rules.is_some()).then(|| Arc::new(Mutex::new(Vec::new())));
+        let (srl_per_window, cross_window_srl) = match self.srl_rules.take() {
+            Some(text) => {
+                let set = parse_srl(text, &query_windows)?;
+                if has_windows(&set) {
+                    (None, Some((set, stratification, proof_log.clone())))
+                } else {
+                    // Refused here rather than on the first report
+                    match stratification {
+                        Stratification::Spec => stratify(&set).map(|_| ()),
+                        Stratification::Chains => chain_strata(&set).map(|_| ()),
+                    }
+                    .and_then(|()| n3::srl::wellformed::check(&set))
+                    .map_err(|error| format!("SPARQL 1.2 RL rules: {error}"))?;
+                    (Some(set), None)
+                }
+            }
+            None => (None, None),
         };
         let (cross_window_sparql_rules, sparql_rules): (Vec<String>, Vec<String>) =
             std::mem::take(&mut self.sparql_rules)
                 .into_iter()
                 .partition(|rule| sparql_reads_windows(rule));
-        let cross_window = cross_window_rules.is_some() || !cross_window_sparql_rules.is_empty();
+        let cross_window = cross_window_rules.is_some()
+            || !cross_window_sparql_rules.is_empty()
+            || cross_window_srl.is_some();
         if cross_window
             && (!rules.trim().is_empty()
                 || !self.reasoning_rules.is_empty()
-                || !sparql_rules.is_empty())
+                || !sparql_rules.is_empty()
+                || srl_per_window.is_some())
         {
             return Err(
                 "cross-window rules cannot be combined with rules over plain \
@@ -492,6 +559,16 @@ where
                     "Cross-window SDS+ reasoning currently requires the SimpleR2R operator"
                         .to_string(),
                 );
+            }
+        }
+
+        if let Some(set) = srl_per_window {
+            let simple = r2r.as_any_mut().downcast_mut::<SimpleR2R>().ok_or(
+                "SPARQL 1.2 RL rules over each window currently require the SimpleR2R operator",
+            )?;
+            simple.set_srl_rules(set, stratification);
+            if let Some(log) = &proof_log {
+                simple.keep_srl_proofs(log.clone());
             }
         }
 
@@ -516,7 +593,12 @@ where
             sparql_rules,
             cross_window_rules,
             cross_window_sparql_rules,
+            cross_window_srl,
             self.cross_window_reasoning_mode,
         )
+        .map(|mut engine| {
+            engine.srl_proof_log = proof_log;
+            engine
+        })
     }
 }

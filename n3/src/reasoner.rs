@@ -499,6 +499,7 @@ impl N3Reasoner {
                     let join = RowJoin {
                         facts: &self.facts,
                         sequence: &self.known,
+                        ordered: true,
                     };
                     for row in join.solutions(&plan, seed, full_rule) {
                         self.commit(plan.conclusion(&row), pending, fresh_rules)?;
@@ -1102,43 +1103,14 @@ impl N3Reasoner {
         binding: &Binding,
         witnesses: &mut HashMap<String, u32>,
     ) -> Option<u32> {
-        Some(match position {
-            PTerm::Const(id) => *id,
-            PTerm::Var(name) => {
-                crate::matcher::settle(&mut self.store, *binding.get(name)?, binding)?
-            }
-            PTerm::List(items) => {
-                let mut ids = Vec::with_capacity(items.len());
-                for item in items {
-                    ids.push(self.instantiate(item, binding, witnesses)?);
-                }
-                self.store.list(ids)
-            }
-            PTerm::Formula(atoms) => {
-                let mut triples = Vec::with_capacity(atoms.len());
-                for atom in atoms {
-                    triples.push(Triple {
-                        subject: self.instantiate(&atom.subject, binding, witnesses)?,
-                        predicate: self.instantiate(&atom.predicate, binding, witnesses)?,
-                        object: self.instantiate(&atom.object, binding, witnesses)?,
-                    });
-                }
-                self.store.formula(triples)
-            }
-            PTerm::Exists(label) => {
-                if let Some(&id) = witnesses.get(label) {
-                    id
-                } else {
-                    self.fresh += 1;
-                    let id = self
-                        .store
-                        .dictionary
-                        .encode(&format!("_:kolibrie-n3-.e{}", self.fresh));
-                    witnesses.insert(label.clone(), id);
-                    id
-                }
-            }
-        })
+        instantiate(
+            &mut self.store,
+            &mut self.fresh,
+            "_:kolibrie-n3-.e",
+            position,
+            binding,
+            witnesses,
+        )
     }
 
     /// The `log:outputString` texts a run outputs, joined in order of their subjects, or `None`
@@ -1229,6 +1201,60 @@ fn exists_as_var(position: &PTerm) -> PTerm {
         ),
         other => other.clone(),
     }
+}
+
+/// The id a conclusion position stands for under `binding`, minting each existential a fresh
+/// witness spelled `witness_prefix` and a counter; `None` when it holds a variable the premise
+/// left unbound
+pub(crate) fn instantiate(
+    store: &mut TermStore,
+    fresh: &mut usize,
+    witness_prefix: &str,
+    position: &PTerm,
+    binding: &Binding,
+    witnesses: &mut HashMap<String, u32>,
+) -> Option<u32> {
+    Some(match position {
+        PTerm::Const(id) => *id,
+        PTerm::Var(name) => crate::matcher::settle(store, *binding.get(name)?, binding)?,
+        PTerm::List(items) => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                ids.push(instantiate(
+                    store,
+                    fresh,
+                    witness_prefix,
+                    item,
+                    binding,
+                    witnesses,
+                )?);
+            }
+            store.list(ids)
+        }
+        PTerm::Formula(atoms) => {
+            let mut triples = Vec::with_capacity(atoms.len());
+            for atom in atoms {
+                let mut at =
+                    |p: &PTerm| instantiate(store, fresh, witness_prefix, p, binding, witnesses);
+                triples.push(Triple {
+                    subject: at(&atom.subject)?,
+                    predicate: at(&atom.predicate)?,
+                    object: at(&atom.object)?,
+                });
+            }
+            store.formula(triples)
+        }
+        PTerm::Exists(label) => {
+            if let Some(&id) = witnesses.get(label) {
+                id
+            } else {
+                *fresh += 1;
+                let id = store.dictionary.encode(&format!("{witness_prefix}{fresh}"));
+                witnesses.insert(label.clone(), id);
+                id
+            }
+        }
+    })
 }
 
 /// Whether two pattern positions could denote the same term

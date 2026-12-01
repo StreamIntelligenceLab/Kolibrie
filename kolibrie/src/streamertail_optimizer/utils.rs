@@ -212,10 +212,37 @@ pub fn compile_term(
     } else if trimmed.starts_with('?') || trimmed.starts_with('$') {
         Term::Variable(trimmed.to_string())
     } else {
-        let resolved = resolve_sparql_lexical_value(trimmed, prefixes, database);
+        let resolved = stored_literal(trimmed, prefixes, database)
+            .unwrap_or_else(|| resolve_sparql_lexical_value(trimmed, prefixes, database));
         let mut dict = database.dictionary.write();
         Term::Constant(dict.encode(&resolved))
     }
+}
+
+/// A typed, language-tagged, numeric or boolean literal constant spelled as the store keeps it
+fn stored_literal(
+    term: &str,
+    prefixes: &HashMap<String, String>,
+    database: &KolibrieDB,
+) -> Option<String> {
+    use shared::rdf_term::{canonicalise_literal, spell_literal};
+    let spelled = if let Some(quote) = term.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        // Neither a language tag nor a datatype IRI holds a quote, so the literal ends at the last
+        let close = term.rfind(quote)?;
+        let suffix = term[close + 1..].trim();
+        let lexical = literal_lexical_value(&term[..=close]);
+        if let Some(tag) = suffix.strip_prefix('@') {
+            spell_literal(&lexical, None, Some(tag))
+        } else if let Some(datatype) = suffix.strip_prefix("^^") {
+            let datatype = resolve_sparql_lexical_value(datatype, prefixes, database);
+            spell_literal(&lexical, Some(&datatype), None)
+        } else {
+            return None;
+        }
+    } else {
+        return shared::rdf_term::bare_literal(term);
+    };
+    Some(canonicalise_literal(&spelled).unwrap_or(spelled))
 }
 
 /// Expands one lexical SPARQL constant to its stored form

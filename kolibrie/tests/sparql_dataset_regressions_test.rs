@@ -288,3 +288,62 @@ fn statistics_include_terms_that_exist_only_in_named_graphs() {
     assert_eq!(stats.get_graph_cardinality(GraphId::Named(graph)), 1);
     assert_eq!(stats.named_graph_count, 1);
 }
+
+/// A literal constant in a triple pattern matches the literal it names: a datatype or language
+/// tag is kept, and a bare number or boolean is the typed literal SPARQL reads it as
+#[test]
+fn typed_and_tagged_literal_constants_match_in_patterns() {
+    let mut database = KolibrieDB::new();
+    database.parse_turtle(
+        r#"@prefix ex: <http://example.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        ex:a ex:count 12 . ex:b ex:flag true . ex:c ex:ratio 1.5 .
+        ex:d ex:label "hi"@en . ex:e ex:typed "7"^^xsd:integer ."#,
+    );
+    for (pattern, subject) in [
+        ("<http://example.org/count> 12", "http://example.org/a"),
+        (
+            "<http://example.org/count> \"12\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            "http://example.org/a",
+        ),
+        ("<http://example.org/flag> true", "http://example.org/b"),
+        ("<http://example.org/ratio> 1.5", "http://example.org/c"),
+        (
+            "<http://example.org/label> \"hi\"@en",
+            "http://example.org/d",
+        ),
+        ("<http://example.org/typed> 7", "http://example.org/e"),
+    ] {
+        let rows = query(
+            &mut database,
+            &format!("SELECT ?x WHERE {{ ?x {pattern} }}"),
+        );
+        assert_eq!(rows, vec![vec![subject.to_string()]], "{pattern}");
+    }
+    let values = query(
+        &mut database,
+        "SELECT ?x WHERE { VALUES ?n { 12 } ?x <http://example.org/count> ?n }",
+    );
+    assert_eq!(values, vec![vec!["http://example.org/a".to_string()]]);
+}
+
+/// A bare number or boolean in N-Triples is the typed literal Turtle reads it as
+#[test]
+fn bare_numbers_and_booleans_in_ntriples_are_typed() {
+    let mut database = KolibrieDB::new();
+    database.parse_ntriples_and_add(
+        "<http://example.org/a> <http://example.org/count> 12 .\n\
+         <http://example.org/a> <http://example.org/flag> true .",
+    );
+    let rows = query(
+        &mut database,
+        "SELECT ?n ?f WHERE { ?x <http://example.org/count> ?n . ?x <http://example.org/flag> ?f }",
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            "\"12\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string(),
+            "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>".to_string(),
+        ]]
+    );
+}

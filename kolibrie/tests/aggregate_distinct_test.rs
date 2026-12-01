@@ -26,8 +26,15 @@ fn every_aggregate_form_has_top_level_and_subquery_parity() {
         ("SUM(?x)", "5"),
         ("SUM(DISTINCT ?x)", "4"),
         ("AVG(DISTINCT ?x)", "2"),
-        ("MIN(DISTINCT ?x)", "1"),
-        ("MAX(DISTINCT ?x)", "3"),
+        // MIN and MAX return a value of the input, the typed integer VALUES reads `1` as
+        (
+            "MIN(DISTINCT ?x)",
+            "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        ),
+        (
+            "MAX(DISTINCT ?x)",
+            "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        ),
     ] {
         assert_parity(expression, input, expected);
     }

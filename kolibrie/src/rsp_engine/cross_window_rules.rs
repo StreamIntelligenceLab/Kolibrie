@@ -13,7 +13,12 @@
 use super::CROSS_WINDOW_STATIC_IRI;
 use crate::parser::{convert_triple_pattern, parse_combined_query, rule_filter_condition};
 use datalog::cross_window_sds::annotate_predicate;
+use n3::srl::analyze::{chain_strata, stratify};
+use n3::srl::windows::place_in_windows;
+use n3::srl::{RuleSet, Stratification};
+use n3::syntax::srl::Element;
 use n3::syntax::{Document, Node, Statement, LOG, LOG_IMPLIED_BY, LOG_IMPLIES, LOG_QUERY};
+use n3::N3Error;
 use shared::query::{FilterExpression, GroupGraphPattern, LexicalTriplePattern, WindowBlock};
 use shared::rdf_term::spell_literal;
 use shared::rule::{check_rule_safety, Rule};
@@ -65,6 +70,16 @@ impl RuleWindows {
         Self::new(names, parsed.prefixes)
     }
 
+    /// Each window's component, the prefix of its annotated predicates, with the IRI its name
+    /// resolves to, and the static data's prefix with no window, for writing proofs
+    pub(crate) fn proof_graphs(&self) -> Vec<(String, Option<String>)> {
+        self.by_iri
+            .iter()
+            .map(|(iri, name)| (name.clone(), Some(iri.clone())))
+            .chain([(CROSS_WINDOW_STATIC_IRI.to_string(), None)])
+            .collect()
+    }
+
     /// Whether `iri` is what one of the query's window names resolves to
     fn is_window(&self, iri: &str) -> bool {
         self.by_iri.contains_key(iri)
@@ -89,6 +104,19 @@ impl RuleWindows {
         }
         for (prefix, iri) in &self.prefixes {
             preamble.push_str(&format!("@prefix {prefix}: <{iri}> .\n"));
+        }
+        preamble
+    }
+
+    /// The query's prefixes as SPARQL 1.2 RL declarations, so rules resolve names as the query
+    /// does
+    fn srl_preamble(&self) -> String {
+        let mut preamble = String::new();
+        if !self.prefixes.contains_key("") {
+            preamble.push_str(&format!("PREFIX : <{UNDECLARED_DEFAULT_PREFIX}>\n"));
+        }
+        for (prefix, iri) in &self.prefixes {
+            preamble.push_str(&format!("PREFIX {prefix}: <{iri}>\n"));
         }
         preamble
     }
@@ -678,6 +706,167 @@ fn lower_sparql_triple(
     let iri = terms.decode(id).unwrap_or_default().to_string();
     let annotated = terms.encode(&annotate_predicate(component, &iri));
     Ok((subject, Term::Constant(annotated), object))
+}
+
+/// Parses a SPARQL 1.2 RL rule set after the query's prefixes, `WINDOW` blocks included
+pub(crate) fn parse_srl(text: &str, windows: &RuleWindows) -> Result<RuleSet, String> {
+    n3::srl::parse_ruleset_with_windows(&format!("{}{text}", windows.srl_preamble()), None)
+        .map_err(|error| format!("SPARQL 1.2 RL rules: {error}"))
+}
+
+/// Cross-window SPARQL 1.2 RL rules, lowered for the reasoning that can evaluate them
+pub(crate) enum LoweredSrl {
+    /// Rules of triple patterns only, which expiration-time reasoning can maintain across reports
+    Datalog(Vec<Rule>),
+    /// Rules with constructs such as negation or aggregation, which the SPARQL 1.2 RL engine
+    /// evaluates again from scratch on every report
+    FromScratch {
+        /// The rules, each triple's predicate annotated with its window or static data
+        rules: RuleSet,
+        /// The first construct that needs reasoning from scratch, for error messages
+        reason: String,
+    },
+}
+
+/// Lowers cross-window SPARQL 1.2 RL rules: triples in a `WINDOW :w { … }` block are in window
+/// `:w`, and any other triple is static data, or a fact derived for other rules only
+pub(crate) fn lower_srl(
+    set: &RuleSet,
+    stratification: Stratification,
+    windows: &RuleWindows,
+    dict: &SharedTerms,
+    proofs: bool,
+) -> Result<LoweredSrl, String> {
+    n3::srl::wellformed::check(set).map_err(|error| format!("SPARQL 1.2 RL rules: {error}"))?;
+    // Only the SPARQL 1.2 RL engine writes proofs, so asking for them keeps the rules there
+    let reason = srl_from_scratch_reason(set).or_else(|| {
+        proofs.then(|| "proofs, which only the SPARQL 1.2 RL engine writes".to_string())
+    });
+    if let Some(reason) = reason {
+        let rules = place_in_windows(set, &mut |window, predicate| {
+            windows
+                .reject_run_together(predicate)
+                .map_err(N3Error::Unsupported)?;
+            let component = match window {
+                Some(iri) => windows.window(iri).map_err(N3Error::Unsupported)?,
+                None => CROSS_WINDOW_STATIC_IRI,
+            };
+            Ok(annotate_predicate(component, predicate))
+        })
+        .map_err(|error| format!("SPARQL 1.2 RL rules: {error}"))?;
+        // Refused here rather than on every report; windows tell triples apart as predicates do
+        match stratification {
+            Stratification::Spec => stratify(&rules).map(|_| ()),
+            Stratification::Chains => chain_strata(&rules).map(|_| ()),
+        }
+        .map_err(|error| format!("SPARQL 1.2 RL rules: {error}"))?;
+        return Ok(LoweredSrl::FromScratch { rules, reason });
+    }
+    let mut rules = Vec::new();
+    for rule in &set.rules {
+        let mut body = Vec::new();
+        srl_graph(&rule.body, &mut body);
+        let mut head: Vec<Statement> = rule.head.clone();
+        for block in &rule.head_windows {
+            head.push(window_statement(&block.window, block.triples.clone()));
+        }
+        let rule = Rule {
+            premise: lower_graph(&body, windows, dict)?,
+            negative_premise: Vec::new(),
+            filters: Vec::new(),
+            conclusion: lower_graph(&head, windows, dict)?,
+        };
+        check_rule_safety(&rule).map_err(|error| format!("cross-window rule: {error}"))?;
+        rules.push(rule);
+    }
+    if rules.is_empty() {
+        return Err("SPARQL 1.2 RL rules hold no rule".to_string());
+    }
+    Ok(LoweredSrl::Datalog(rules))
+}
+
+/// The first construct of a rule set that expiration-time reasoning cannot maintain: one that
+/// reads what is absent (negation, aggregation, the base graph alone), computes values (filters,
+/// assignments), makes new terms (blank nodes or triple terms in a head), or adds facts (DATA)
+fn srl_from_scratch_reason(set: &RuleSet) -> Option<String> {
+    fn in_body(elements: &[Element]) -> Option<String> {
+        elements.iter().find_map(|element| match element {
+            Element::Triples(block) => block
+                .triples
+                .iter()
+                .any(has_triple_term)
+                .then(|| "a triple term".to_string()),
+            Element::Filter(_) => Some("FILTER".to_string()),
+            Element::Negation(_) => Some("negation, NOT".to_string()),
+            Element::Assign { .. } => Some("assignment, SET".to_string()),
+            Element::Group(_) => Some("aggregation, GROUP".to_string()),
+            Element::Window { elements, .. } => in_body(elements),
+        })
+    }
+    fn in_head(triples: &[Statement]) -> Option<String> {
+        triples.iter().find_map(|t| {
+            if has_triple_term(t) {
+                return Some("a triple term in a rule head".to_string());
+            }
+            [&t.subject, &t.object]
+                .into_iter()
+                .any(|node| matches!(node, Node::Blank(_)))
+                .then(|| "a blank node in a rule head".to_string())
+        })
+    }
+    if !set.data.is_empty() {
+        return Some("a DATA block".to_string());
+    }
+    set.rules.iter().find_map(|rule| {
+        if rule.ground {
+            return Some("WHERE GROUND".to_string());
+        }
+        in_body(&rule.body)
+            .or_else(|| in_head(&rule.head))
+            .or_else(|| rule.head_windows.iter().find_map(|b| in_head(&b.triples)))
+    })
+}
+
+fn has_triple_term(statement: &Statement) -> bool {
+    [&statement.subject, &statement.predicate, &statement.object]
+        .into_iter()
+        .any(|node| matches!(node, Node::Formula(_)))
+}
+
+/// A rule body of triples and `WINDOW` blocks in the graph form N3 cross-window rules take, its
+/// blank nodes as the variables they are in a body
+fn srl_graph(elements: &[Element], out: &mut Vec<Statement>) {
+    for element in elements {
+        match element {
+            Element::Triples(block) => out.extend(block.triples.iter().map(blank_as_variable)),
+            Element::Window { window, elements } => {
+                let mut inner = Vec::new();
+                srl_graph(elements, &mut inner);
+                out.push(window_statement(window, inner));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn window_statement(window: &str, triples: Vec<Statement>) -> Statement {
+    Statement::new(
+        Node::Formula(triples),
+        Node::Iri(WINDOW_PREDICATE.to_string()),
+        Node::Iri(window.to_string()),
+    )
+}
+
+fn blank_as_variable(statement: &Statement) -> Statement {
+    let node = |n: &Node| match n {
+        Node::Blank(label) => Node::Var(format!("_:{label}")),
+        other => other.clone(),
+    };
+    Statement::new(
+        node(&statement.subject),
+        statement.predicate.clone(),
+        node(&statement.object),
+    )
 }
 
 #[cfg(test)]

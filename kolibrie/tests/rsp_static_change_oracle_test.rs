@@ -64,6 +64,37 @@ const FROM_SCRATCH_RULES: &str = r#"
 => { { ?s <http://test/alert> ?c } <urn:kolibrie:window> :w2 }
 "#;
 
+/// [`RULES`] as a SPARQL 1.2 RL rule set, with `WINDOW` blocks: triple patterns only, which
+/// incremental reasoning maintains
+const SRL_RULES: &str = r#"
+RULE { WINDOW :w1 { ?s <http://test/alarm> ?b } } WHERE {
+  WINDOW :w1 { ?s <http://test/reading> ?v }
+  WINDOW :w2 { ?s <http://test/at> ?r }
+  ?r <http://test/inBuilding> ?b }
+RULE { ?s <http://test/campusAlarm> ?c } WHERE {
+  WINDOW :w1 { ?s <http://test/alarm> ?b }
+  ?b <http://test/inCampus> ?c }
+RULE { WINDOW :w2 { ?s <http://test/alert> ?c } } WHERE {
+  ?s <http://test/campusAlarm> ?c
+  WINDOW :w2 { ?s <http://test/at> ?r } }
+"#;
+
+/// [`SRL_RULES`] with a negation that always holds, which the SPARQL 1.2 RL engine derives from
+/// scratch
+const SRL_FROM_SCRATCH_RULES: &str = r#"
+RULE { WINDOW :w1 { ?s <http://test/alarm> ?b } } WHERE {
+  WINDOW :w1 { ?s <http://test/reading> ?v }
+  WINDOW :w2 { ?s <http://test/at> ?r }
+  ?r <http://test/inBuilding> ?b
+  NOT { ?s <http://test/never> ?x } }
+RULE { ?s <http://test/campusAlarm> ?c } WHERE {
+  WINDOW :w1 { ?s <http://test/alarm> ?b }
+  ?b <http://test/inCampus> ?c }
+RULE { WINDOW :w2 { ?s <http://test/alert> ?c } } WHERE {
+  ?s <http://test/campusAlarm> ?c
+  WINDOW :w2 { ?s <http://test/at> ?r } }
+"#;
+
 /// What an engine reasons with
 #[derive(Clone, Copy, Debug)]
 enum Reasoning {
@@ -73,6 +104,11 @@ enum Reasoning {
     Datalog(CrossWindowReasoningMode),
     /// [`QUERY`] with [`FROM_SCRATCH_RULES`], which the N3 reasoner derives on every report
     FromScratch,
+    /// [`QUERY`] with [`SRL_RULES`], reasoned in this mode
+    Srl(CrossWindowReasoningMode),
+    /// [`QUERY`] with [`SRL_FROM_SCRATCH_RULES`], which the SPARQL 1.2 RL engine derives on every
+    /// report
+    SrlFromScratch,
 }
 
 const TICKS: usize = 14;
@@ -402,10 +438,12 @@ fn build(
     let results = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
     let sink = Arc::clone(&results);
     let initial = StaticFacts::initial().ntriples();
-    let (query, rules) = match reasoning {
-        Reasoning::None => (PLAIN_QUERY, ""),
-        Reasoning::Datalog(_) => (QUERY, RULES),
-        Reasoning::FromScratch => (QUERY, FROM_SCRATCH_RULES),
+    let (query, rules, srl) = match reasoning {
+        Reasoning::None => (PLAIN_QUERY, "", None),
+        Reasoning::Datalog(_) => (QUERY, RULES, None),
+        Reasoning::FromScratch => (QUERY, FROM_SCRATCH_RULES, None),
+        Reasoning::Srl(_) => (QUERY, "", Some(SRL_RULES)),
+        Reasoning::SrlFromScratch => (QUERY, "", Some(SRL_FROM_SCRATCH_RULES)),
     };
     let mut builder = RSPBuilder::new()
         .add_rsp_ql_query(query)
@@ -421,6 +459,9 @@ fn build(
     if let Some(mode) = mode {
         builder = builder.set_cross_window_reasoning_mode(mode);
     }
+    if let Some(srl) = srl {
+        builder = builder.add_srl_rules(srl);
+    }
     Ok((builder.build()?, results))
 }
 
@@ -434,7 +475,7 @@ fn engine_rows(
     expected: &[usize],
 ) -> Vec<Vec<String>> {
     let mode = match reasoning {
-        Reasoning::Datalog(mode) => Some(mode),
+        Reasoning::Datalog(mode) | Reasoning::Srl(mode) => Some(mode),
         _ => None,
     };
     let (mut engine, results) = build(reasoning, operation_mode, mode).expect("builds");
@@ -548,11 +589,47 @@ fn n3_cross_window_reasoning_follows_static_changes_like_the_oracle() {
     assert_matches_oracle(Reasoning::FromScratch, SINGLE, 30);
 }
 
+/// SPARQL 1.2 RL rules of triple patterns only, reasoned incrementally or naively, report after
+/// every static change what the oracle derives
+#[test]
+fn srl_cross_window_reasoning_follows_static_changes_like_the_oracle() {
+    for mode in [
+        CrossWindowReasoningMode::Incremental,
+        CrossWindowReasoningMode::Naive,
+    ] {
+        assert_matches_oracle(Reasoning::Srl(mode), SINGLE, 30);
+    }
+}
+
+/// SPARQL 1.2 RL rules with a negation, which the SPARQL 1.2 RL engine derives from scratch,
+/// report after every static change what the oracle derives
+#[test]
+fn srl_from_scratch_reasoning_follows_static_changes_like_the_oracle() {
+    let incremental = build(
+        Reasoning::SrlFromScratch,
+        SINGLE,
+        Some(CrossWindowReasoningMode::Incremental),
+    );
+    assert!(
+        incremental.is_err(),
+        "the rules must take the SPARQL 1.2 RL path, which refuses incremental reasoning"
+    );
+    assert_matches_oracle(Reasoning::SrlFromScratch, SINGLE, 30);
+}
+
 /// The coordinator thread re-evaluates the static join after every static change, as the
 /// single-threaded mode does
 #[test]
 fn every_kind_of_reasoning_follows_static_changes_in_multi_threaded_mode() {
-    for reasoning in [Reasoning::None, NAIVE, INCREMENTAL, Reasoning::FromScratch] {
+    let srl_incremental = Reasoning::Srl(CrossWindowReasoningMode::Incremental);
+    for reasoning in [
+        Reasoning::None,
+        NAIVE,
+        INCREMENTAL,
+        Reasoning::FromScratch,
+        srl_incremental,
+        Reasoning::SrlFromScratch,
+    ] {
         assert_matches_oracle(reasoning, MULTI, 8);
     }
 }

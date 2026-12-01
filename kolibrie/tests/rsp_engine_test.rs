@@ -940,9 +940,19 @@ fn rsp_cross_window_expired_support_no_longer_emits() {
 
     engine.stop();
 
+    // otherSensor's reading and location share the period [10, 20), so that join is reported
+    let results = results.lock().unwrap();
     assert!(
-        results.lock().unwrap().is_empty(),
-        "expired support should prevent hotspot emission"
+        !results
+            .iter()
+            .any(|row| row.iter().any(|(_, v)| v.contains("sensorA"))),
+        "expired support should prevent hotspot emission: {results:?}"
+    );
+    assert!(
+        results.iter().any(|row| row
+            .iter()
+            .any(|(k, v)| k == "sensor" && v.contains("otherSensor"))),
+        "the period both otherSensor facts fall in is reported: {results:?}"
     );
 }
 

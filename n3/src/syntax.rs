@@ -12,6 +12,8 @@
 
 use std::fmt;
 
+pub mod srl;
+
 /// The `log:` namespace
 pub const LOG: &str = "http://www.w3.org/2000/10/swap/log#";
 /// `log:implies`, the predicate `=>` abbreviates

@@ -29,6 +29,7 @@ For more information about our research and ongoing projects, please visit the [
 - **SIMD Optimizations**: Implements SIMD instructions for accelerated query filtering and aggregation.
 - **Flexible Querying**: Supports complex SPARQL queries, including SELECT, INSERT, FILTER, GROUP BY, and VALUES clauses.
 - **Volcano Optimizer**: Incorporates a cost-based query optimizer based on the Volcano model to determine the most efficient execution plans.
+- **SPARQL 1.2 RL**: Runs rule sets in the [SPARQL 1.2 Rules Language](https://www.w3.org/TR/sparql12-rl/), with negation, grouping and assignment, stratified as the specification says or by chain stratification; every test of the W3C test suite passes. The rules also run over stream windows, across windows too.
 - **Reasoner**: Provides robust support for building and querying knowledge graphs, including ABox (instance-level) and TBox (schema-level) assertions, dynamic rule-based inference, and backward chaining.
 - **Streaming and Sliding Windows**: Handles timestamped triples and sliding window operations for time-based data analysis.
 - **Machine Learning Integration**: Seamlessly integrates with Python ML frameworks through PyO3 bindings.
@@ -803,6 +804,99 @@ let people = execute(
 .into_rows();
 ```
 
+### SPARQL 1.2 RL rules
+
+Kolibrie implements the [SPARQL 1.2 Rules Language](https://www.w3.org/TR/sparql12-rl/)
+(SPARQL 1.2 RL), the W3C rule language written in SPARQL syntax. Every syntax,
+well-formedness, stratification and evaluation test of the W3C test suite passes.
+
+A rule set holds `RULE { head } WHERE { body }` rules and `DATA { … }` blocks of facts.
+A body takes triple patterns with property paths, plus these elements:
+
+- `FILTER(…)`, with the SPARQL functions;
+- `NOT { … }`, for negation;
+- `SET(?v := …)`, for assignment;
+- `GROUP BY ?k { … } [ ?n := COUNT(*) ]`, for aggregation with `COUNT`, `SUM`, `MIN` and `MAX`;
+- `WHERE GROUND` and `NOT GROUND`, which read only the data the rules started from.
+
+`materialize_srl` adds what a rule set infers to the store, so ordinary SPARQL queries
+see it:
+
+```rust
+db.parse_turtle(r#"
+@prefix ex: <http://example.org/> .
+ex:alice ex:parent ex:bob . ex:bob ex:parent ex:carol .
+ex:alice a ex:Person . ex:bob a ex:Person . ex:carol a ex:Person .
+"#);
+
+let added = db.materialize_srl(r#"
+PREFIX ex: <http://example.org/>
+RULE { ?x ex:ancestor ?y } WHERE { ?x ex:parent ?y }
+RULE { ?x ex:ancestor ?z } WHERE { ?x ex:parent/ex:ancestor ?z }
+RULE { ?x a ex:Root } WHERE { ?x a ex:Person NOT { ?x ex:parent ?p } }
+RULE { ?x ex:ancestors ?n } WHERE {
+    ?x a ex:Person
+    GROUP BY ?x { ?x ex:ancestor ?a } [ ?n := COUNT(*) ]
+}
+"#).expect("the rule set should run");
+println!("Added {added} triples");
+
+let counts = execute(
+    "PREFIX ex: <http://example.org/> SELECT ?x ?n WHERE { ?x ex:ancestors ?n }",
+    &mut db,
+)
+.expect("the query should run")
+.into_rows();
+```
+
+**Stratification.** Negation and aggregation read a graph that must be complete, so
+the rules are evaluated in layers (strata). A rule that reads another rule's output
+through `NOT`, `GROUP` or a run-once rule runs in a later stratum than that rule.
+A run-once rule is one that assigns, groups, or creates blank nodes. A rule set where
+such a dependency lies on a cycle is refused as unstratifiable, as the specification
+says. In the example, `ex:Root` and `ex:ancestor` are derived in the first stratum and
+the counts in the second.
+
+Chain stratification is an opt-in alternative. It comes from Küchenmeister et al.,
+*Stratified Negation in RDF Rules: A Correct Approach* (ISWC 2026). It also accepts a
+cycle through negation when no chain of rule applications can make the negated pattern
+hold:
+
+```rust
+use n3::srl::{parse_ruleset, Stratification};
+
+let rules = parse_ruleset(r#"
+PREFIX ex: <http://example.org/>
+RULE { ?x ex:root true } WHERE { ?x ex:node true NOT { ?x ex:parent ?p } }
+"#, None)
+.expect("the rule set should parse");
+db.materialize_srl_rules(&rules, Stratification::Chains)
+    .expect("the rule set should run");
+```
+
+**Proofs.** `materialize_srl_proved` also returns a proof of what the rule set inferred.
+It uses the `pe:` vocabulary of Kolibrie's N3 proofs. Each inferred triple gets a step
+naming its rule, the solution the rule fired with and the triples it matched, down to
+the input facts. A step also records the evidence for:
+
+- a negation: the pattern that had no match;
+- a group: its members and the aggregate values;
+- assignments and filters;
+- the stratum the rule ran in.
+
+Proofs are off unless asked for.
+
+The same engine is available in four other places:
+
+- **Command line:** the `srl_reason` example (`cargo run -p n3 --example srl_reason --
+  rules.srl data.ttl`) prints the inference graph. It takes `--strat chains` and
+  `--proof`, and checks a result against an expected one with `--expect`.
+- **HTTP server:** the `srl` field of `/query` runs a rule set before the query.
+  `POST /srl/reason` takes `rules`, `data`, `strategy` and `proof`, and returns the
+  inference graph and its strata.
+- **Playground:** a SPARQL RL rule tab.
+- **Python:** `KolibrieDB.materialize_srl(rule_set, strategy="spec")`.
+
 ### RDF Stream Processing
 
 Kolibrie offers two ways to evaluate the same rules over data that keeps changing.
@@ -1005,6 +1099,90 @@ WHERE {
 ```
 
 Cross-window rules cannot be combined with per-window rules in one engine.
+
+#### SPARQL 1.2 RL rules over windows
+
+`add_srl_rules` gives the engine a SPARQL 1.2 RL rule set.
+
+**Over each window.** A rule set without `WINDOW` blocks runs on each window's content
+every time the window reports. The rules derive anew from that content, and the window
+query sees what they derived.
+
+**Across windows.** Rules that read several windows, or a window and static data, use
+`WINDOW` blocks. This is the syntax the RSP-QL query and the SPARQL rules above use:
+
+- a `WINDOW :w { … }` block in a body reads window `:w`;
+- one in a head puts the conclusion in that window;
+- triples outside any block read, or add, static data.
+
+Blocks may appear inside `NOT` and `GROUP` too. Window names and prefixed names
+resolve with the query's prefixes:
+
+```rust
+use kolibrie::rsp_engine::{OperationMode, QueryExecutionMode, RSPBuilder};
+use kolibrie::rsp_engine::{RSPEngine, ResultConsumer, SimpleR2R};
+use shared::triple::Triple;
+use std::sync::Arc;
+
+let query = r#"
+    PREFIX ex: <http://example.org/>
+    REGISTER RSTREAM <http://example.org/unplanned> AS
+    SELECT ?train
+    FROM NAMED WINDOW :delays ON :trains [RANGE 30 STEP 30]
+    FROM NAMED WINDOW :platforms ON :stations [RANGE 60 STEP 30]
+    WHERE { WINDOW :delays { ?train ex:noPlatform true . } }
+"#;
+// a train delayed by 10 or more with no platform in :platforms
+let rules = r#"
+    RULE { WINDOW :delays { ?train ex:noPlatform true } } WHERE {
+        WINDOW :delays { ?train ex:delay ?d FILTER(?d >= 10) }
+        NOT { WINDOW :platforms { ?train ex:platform ?p } }
+    }
+"#;
+let mut engine: RSPEngine<Triple, Vec<(String, String)>> = RSPBuilder::new()
+    .add_rsp_ql_query(query)
+    .add_srl_rules(rules)
+    .enable_srl_proofs()
+    .add_consumer(ResultConsumer {
+        function: Arc::new(|row: Vec<(String, String)>| println!("{row:?}")),
+    })
+    .add_r2r(Box::new(SimpleR2R::with_execution_mode(QueryExecutionMode::Volcano)))
+    .set_operation_mode(OperationMode::SingleThread)
+    .build()
+    .expect("the rules should load");
+
+let delay = r#"<http://example.org/ic512> <http://example.org/delay> "12"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
+for triple in engine.parse_data(delay) {
+    engine.add_to_stream("trains", triple, 10);
+}
+engine.advance_time(30);
+for proof in engine.srl_proofs() {
+    println!("report at {}:\n{}", proof.time, proof.proof);
+}
+engine.stop();
+```
+
+**Incremental or from scratch.** The engine picks how to maintain cross-window rules
+by looking at what they use, as it does for N3 rules.
+
+- **Incremental.** A rule set of plain triple patterns runs as incremental
+  (expiration-time) reasoning. A derived fact lasts as long as the facts it came from.
+- **From scratch.** A rule set that uses `FILTER`, `NOT`, `GROUP`, `SET`, `GROUND`,
+  `DATA`, or new blank nodes or triple terms in a head can't be maintained that way.
+  The SPARQL 1.2 RL engine derives it again from scratch on every report.
+- **Build errors.** Asking for `CrossWindowReasoningMode::Incremental` with such a rule
+  set is a build error that names the construct. A cross-window rule set that does
+  not stratify is refused at build too.
+
+**Options.**
+
+- `set_srl_stratification(Stratification::Chains)` chooses chain stratification.
+- `enable_srl_proofs` keeps a proof of every run, which `srl_proofs` hands out with
+  its time and window. This is one proof per window firing, or per report for rules
+  across windows. Proofs keep cross-window rules on the from-scratch path.
+
+On the HTTP server, `/rsp/register` and `/rsp-query` take a rule set in the `srl`
+field, with `srl_strategy` choosing the stratification.
 
 ### Machine Learning Integration
 
