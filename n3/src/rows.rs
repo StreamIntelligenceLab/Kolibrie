@@ -98,6 +98,16 @@ impl RowPlan {
         self.names.iter().position(|n| n == name)
     }
 
+    /// The partial rows under which some conclusion atom gives `fact`
+    pub(crate) fn rows_concluding(&self, fact: &Triple) -> Vec<Vec<u32>> {
+        let empty = vec![UNBOUND; self.width];
+        self.head
+            .iter()
+            .flatten()
+            .filter_map(|atom| matched(atom, fact, &empty))
+            .collect()
+    }
+
     /// The conclusion triples one solution gives, in the order the conclusion writes them
     pub(crate) fn conclusion(&self, row: &[u32]) -> Vec<Triple> {
         let value = |slot: Slot| match slot {
@@ -161,13 +171,13 @@ impl RowJoin<'_> {
         if starts.len() == 1 || !self.ordered {
             return starts
                 .into_iter()
-                .flat_map(|start| self.solve(plan, start.map(|i| (i, delta))))
+                .flat_map(|start| self.solve(plan, start.map(|i| (i, delta)), None))
                 .collect();
         }
         let mut seen: HashSet<Vec<u32>, TermBuildHasher> = HashSet::default();
         let mut out = Vec::new();
         for start in starts {
-            for row in self.solve(plan, start.map(|i| (i, delta))) {
+            for row in self.solve(plan, start.map(|i| (i, delta)), None) {
                 if seen.insert(row.clone()) {
                     out.push(row);
                 }
@@ -176,10 +186,21 @@ impl RowJoin<'_> {
         out
     }
 
-    fn solve(&self, plan: &RowPlan, seed: Option<(usize, Delta<'_>)>) -> Vec<Vec<u32>> {
+    /// Every solution of `plan` that extends `row`, a row with some columns already bound
+    pub(crate) fn extending(&self, plan: &RowPlan, row: Vec<u32>) -> Vec<Vec<u32>> {
+        self.solve(plan, None, Some(row))
+    }
+
+    fn solve(
+        &self,
+        plan: &RowPlan,
+        seed: Option<(usize, Delta<'_>)>,
+        start: Option<Vec<u32>>,
+    ) -> Vec<Vec<u32>> {
         let mut remaining: Vec<usize> = (0..plan.body.len()).collect();
-        let mut bound = vec![false; plan.width];
-        let mut rows = vec![vec![UNBOUND; plan.width]];
+        let start = start.unwrap_or_else(|| vec![UNBOUND; plan.width]);
+        let mut bound: Vec<bool> = start.iter().map(|&value| value != UNBOUND).collect();
+        let mut rows = vec![start];
         if let Some((first, delta)) = seed {
             remaining.retain(|&i| i != first);
             let atom = &plan.body[first];

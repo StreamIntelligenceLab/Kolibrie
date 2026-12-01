@@ -2,6 +2,7 @@
 Added
 - `datalog::reasoning::materialisation::dred::DredReasoner` keeps a Datalog materialisation up to date as base facts are inserted and deleted, re-deriving only what the change touches; it honours negated premises and refuses rule sets whose negation runs through their own recursion
 - `n3::srl::SrlDredReasoner` keeps a SPARQL 1.2 RL inference graph up to date as base triples are inserted and deleted: rules of triple patterns and filters by delete and rederive, strata with NOT, GROUP, SET, GROUND or blank node heads recomputed when what they read changes, and chain-stratified rule sets re-derived from scratch
+- `n3::N3DredReasoner` keeps an N3 materialisation up to date as facts are inserted and deleted: plain Datalog rules by delete and rederive, and any program with built-ins, lists, formulas, whole-graph tests, existentials or derived rules re-derived from scratch
 
 0.3.3
 Added
