@@ -11,6 +11,7 @@ pub(crate) mod semi_naive_parallel;
 
 pub mod cross_window_incremental;
 pub mod cross_window_naive;
+pub mod dred;
 pub mod hybrid_materialisation;
 pub mod infer_generic;
 pub mod provenance_infer_generic;

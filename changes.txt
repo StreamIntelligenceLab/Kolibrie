@@ -1,3 +1,7 @@
+0.3.4
+Added
+- `datalog::reasoning::materialisation::dred::DredReasoner` keeps a Datalog materialisation up to date as base facts are inserted and deleted, re-deriving only what the change touches; it honours negated premises and refuses rule sets whose negation runs through their own recursion
+
 0.3.3
 Added
 - SPARQL 1.2 RL (SPARQL Rules Language) rule sets: `n3::srl::parse_ruleset` reads them and `n3::srl::SrlReasoner` checks, stratifies and evaluates them over Turtle data, returning the inference graph; every test of the W3C SPARQL 1.2 RL suite passes
