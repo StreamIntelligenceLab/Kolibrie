@@ -108,6 +108,22 @@ impl RowPlan {
             .collect()
     }
 
+    /// The premise triples one solution matched, in the order the body writes them
+    pub(crate) fn premises(&self, row: &[u32]) -> Vec<Triple> {
+        let value = |slot: Slot| match slot {
+            Slot::Const(id) => id,
+            Slot::Var(i) => row[i],
+        };
+        self.body
+            .iter()
+            .map(|[s, p, o]| Triple {
+                subject: value(*s),
+                predicate: value(*p),
+                object: value(*o),
+            })
+            .collect()
+    }
+
     /// The conclusion triples one solution gives, in the order the conclusion writes them
     pub(crate) fn conclusion(&self, row: &[u32]) -> Vec<Triple> {
         let value = |slot: Slot| match slot {

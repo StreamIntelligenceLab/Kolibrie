@@ -188,3 +188,67 @@ fn chain_stratification_rederives_from_scratch_after_every_change() {
     assert_eq!(incremental, 0, "chain stratification is never incremental");
     assert!(from_scratch > 0);
 }
+
+/// Claims about triples, read through triple terms, which rules without a row plan match
+const CLAIMS: &str = "PREFIX : <http://example/>
+RULE { ?s :said ?o } WHERE { ?x :claims <<( ?s :p ?o )>> }
+RULE { ?s :said ?z } WHERE { ?s :said ?o . ?o :p ?z }
+RULE { ?a :heard ?b } WHERE { ?a :said ?b . ?y :claims <<( ?b :p ?a )>> }";
+
+/// Rules matching triple terms keep up with random changes, checked against a fresh run each step
+#[test]
+fn triple_term_patterns_follow_random_base_changes() {
+    let set = parse_ruleset(CLAIMS, None).expect("parses");
+    let mut lines = String::from("PREFIX : <http://example/>\n");
+    for a in 0..4 {
+        for b in 0..4 {
+            lines.push_str(&format!(":n{a} :p :n{b} .\n"));
+            for x in 0..2 {
+                lines.push_str(&format!(":x{x} :claims <<( :n{a} :p :n{b} )>> .\n"));
+            }
+        }
+    }
+    let data = n3::srl::parse_turtle(&lines, None)
+        .expect("data")
+        .statements;
+    for seed in 1..=8u64 {
+        let mut reasoner = SrlReasoner::new();
+        reasoner.pin_clock(CLOCK);
+        let universe: Vec<Triple> = data
+            .iter()
+            .map(|s| reasoner.store.encode_statement(s))
+            .collect();
+        let mut steps = Steps(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let initial: Vec<Triple> = universe
+            .iter()
+            .filter(|_| steps.below(2) == 0)
+            .cloned()
+            .collect();
+        reasoner.load_triples(&initial);
+        let mut maintained =
+            SrlDredReasoner::new(reasoner, &set, Stratification::Spec).expect("maintains");
+        assert!(maintained.is_incremental());
+        for step in 0..60 {
+            let mut pick = |count: usize| -> Vec<Triple> {
+                (0..steps.below(count))
+                    .map(|_| universe[steps.below(universe.len())].clone())
+                    .collect()
+            };
+            let insertions = pick(4);
+            let deletions = pick(4);
+            maintained
+                .maintain(&insertions, &deletions)
+                .expect("maintains");
+            let base: Vec<Triple> = maintained.base().iter().cloned().collect();
+            let expected =
+                fresh(maintained.store(), &set, Stratification::Spec, &base).expect("a fresh run");
+            let actual = statements(maintained.store(), maintained.facts());
+            assert!(
+                n3::srl::iso::isomorphic(&actual, &expected),
+                "seed {seed} step {step}: extra {:?} missing {:?}",
+                n3::srl::iso::difference(&actual, &expected),
+                n3::srl::iso::difference(&expected, &actual)
+            );
+        }
+    }
+}

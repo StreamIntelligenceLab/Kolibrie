@@ -310,13 +310,19 @@ impl DredEngine for Engine {
             .collect()
     }
 
-    fn rederivable(&mut self, _stratum: usize, fact: &Triple) -> bool {
+    fn derivations(&mut self, _stratum: usize, fact: &Triple) -> Vec<Vec<Triple>> {
         let join = self.join();
-        self.plans.iter().any(|plan| {
-            plan.rows_concluding(fact)
-                .into_iter()
-                .any(|row| !join.extending(plan, row).is_empty())
-        })
+        self.plans
+            .iter()
+            .flat_map(|plan| {
+                plan.rows_concluding(fact)
+                    .into_iter()
+                    .flat_map(|row| join.extending(plan, row))
+                    .filter(|row| plan.conclusion(row).contains(fact))
+                    .map(|row| plan.premises(&row))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     fn recompute(&mut self, stratum: usize) -> Vec<Triple> {

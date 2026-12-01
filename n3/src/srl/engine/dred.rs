@@ -10,16 +10,20 @@
 
 //! A SPARQL 1.2 RL materialisation kept up to date under base graph insertions and deletions
 
-use super::{Collect, Compiled, Graph, Run, SrlReasoner, Step};
+use super::{Collect, Compiled, Graph, RowSolution, Run, SrlReasoner, Step};
 use crate::error::N3Error;
 use crate::matcher::{atom_constants, Delta};
+use crate::reasoner::instantiate;
+use crate::rows::RowJoin;
+use crate::rules::Atom;
 use crate::srl::analyze::{stratify, Stratification};
+use crate::srl::expr::ebv;
 use crate::syntax::srl::RuleSet;
 use crate::terms::TermStore;
 use shared::reasoning::dred::{Change, Dred, DredEngine, TripleSet};
 use shared::terms::Binding;
 use shared::triple::Triple;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A SPARQL 1.2 RL materialisation maintained by delete and rederive
 ///
@@ -321,39 +325,97 @@ impl DredEngine for Engine {
         .collect()
     }
 
-    fn rederivable(&mut self, stratum: usize, fact: &Triple) -> bool {
-        let general = self.layers[stratum].general.clone();
-        let concluded = self.collecting(Collect::Peek(HashSet::new()), |engine| {
-            let reasoner = &mut engine.reasoner;
-            for &index in &general {
-                let rule = &engine.rules[index];
-                for atom in &rule.head {
-                    let bindings: Vec<Binding> = reasoner
-                        .context
-                        .matcher(
-                            &mut reasoner.store,
-                            &reasoner.evaluation.index,
-                            &reasoner.evaluation.sequence,
-                        )
-                        .solve(
-                            std::slice::from_ref(atom),
-                            Some((0, Delta::Facts(std::slice::from_ref(fact)))),
-                            Binding::new(),
-                        );
-                    if bindings.is_empty() {
-                        continue;
-                    }
-                    let solutions =
-                        reasoner.run_steps(&rule.steps, rule.ground, bindings, None, &engine.run);
-                    reasoner.fire(index, rule, solutions, &engine.run)?;
-                    if matches!(&reasoner.collect, Collect::Peek(seen) if seen.contains(fact)) {
-                        return Ok(());
+    fn derivations(&mut self, stratum: usize, fact: &Triple) -> Vec<Vec<Triple>> {
+        let mut bodies = Vec::new();
+        for &index in &self.layers[stratum].general {
+            let rule = &self.rules[index];
+            let reasoner = &mut self.reasoner;
+            if let Some(rows) = &rule.rows {
+                let join = RowJoin {
+                    facts: &reasoner.evaluation.index,
+                    sequence: &reasoner.evaluation.sequence,
+                    ordered: false,
+                };
+                let found: Vec<Vec<u32>> = rows
+                    .plan
+                    .rows_concluding(fact)
+                    .into_iter()
+                    .flat_map(|row| join.extending(&rows.plan, row))
+                    .filter(|row| rows.plan.conclusion(row).contains(fact))
+                    .collect();
+                for row in found {
+                    let solution = RowSolution {
+                        plan: &rows.plan,
+                        row: &row,
+                    };
+                    let kept = rows.filters.iter().all(|filter| {
+                        reasoner
+                            .value(filter, &solution, &self.run)
+                            .is_some_and(|v| ebv(&v) == Ok(true))
+                    });
+                    if kept {
+                        bodies.push(rows.plan.premises(&row));
                     }
                 }
+                continue;
             }
-            Ok(())
-        });
-        concluded.contains(fact)
+            for atom in &rule.head {
+                let bindings: Vec<Binding> = reasoner
+                    .context
+                    .matcher(
+                        &mut reasoner.store,
+                        &reasoner.evaluation.index,
+                        &reasoner.evaluation.sequence,
+                    )
+                    .solve(
+                        std::slice::from_ref(atom),
+                        Some((0, Delta::Facts(std::slice::from_ref(fact)))),
+                        Binding::new(),
+                    );
+                if bindings.is_empty() {
+                    continue;
+                }
+                for solution in
+                    reasoner.run_steps(&rule.steps, rule.ground, bindings, None, &self.run)
+                {
+                    let mut ground = |atom: &Atom| {
+                        let mut at = |position| {
+                            instantiate(
+                                &mut reasoner.store,
+                                &mut reasoner.fresh,
+                                "_:kolibrie-srl-dred-",
+                                position,
+                                &solution,
+                                &mut HashMap::new(),
+                            )
+                        };
+                        Some(Triple {
+                            subject: at(&atom.subject)?,
+                            predicate: at(&atom.predicate)?,
+                            object: at(&atom.object)?,
+                        })
+                    };
+                    if !rule
+                        .head
+                        .iter()
+                        .any(|atom| ground(atom).as_ref() == Some(fact))
+                    {
+                        continue;
+                    }
+                    let body: Option<Vec<Triple>> = rule
+                        .steps
+                        .iter()
+                        .flat_map(|step| match step {
+                            Step::Match(atoms) => atoms.as_slice(),
+                            _ => &[],
+                        })
+                        .map(&mut ground)
+                        .collect();
+                    bodies.extend(body);
+                }
+            }
+        }
+        bodies
     }
 
     fn recompute(&mut self, stratum: usize) -> Vec<Triple> {

@@ -265,6 +265,22 @@ fn join(facts: &DatasetIndex, pattern: &TriplePattern, bindings: Vec<Binding>) -
     joined
 }
 
+/// The fact `pattern` stands for under `binding`, when every position is fixed
+fn instantiate(pattern: &TriplePattern, binding: &Binding) -> Option<Triple> {
+    let (Some(Some(subject)), Some(Some(predicate)), Some(Some(object))) = (
+        resolve(&pattern.0, binding),
+        resolve(&pattern.1, binding),
+        resolve(&pattern.2, binding),
+    ) else {
+        return None;
+    };
+    Some(Triple {
+        subject,
+        predicate,
+        object,
+    })
+}
+
 /// Whether some stored fact matches `pattern` under `binding`
 fn holds(facts: &DatasetIndex, pattern: &TriplePattern, binding: &Binding) -> bool {
     !join(facts, pattern, vec![binding.clone()]).is_empty()
@@ -372,7 +388,8 @@ impl DredEngine for Engine {
         .unwrap_or_default()
     }
 
-    fn rederivable(&mut self, stratum: usize, fact: &Triple) -> bool {
+    fn derivations(&mut self, stratum: usize, fact: &Triple) -> Vec<Vec<Triple>> {
+        let mut bodies = Vec::new();
         for &r in &self.strata[stratum].rules {
             let rule = &self.reasoner.rules[r];
             let body: HashSet<&str> = rule.premise.iter().flat_map(pattern_variables).collect();
@@ -386,16 +403,24 @@ impl DredEngine for Engine {
                 for pattern in &rule.premise {
                     bindings = join(self.facts(), pattern, bindings);
                 }
-                let mut concluded = Vec::new();
-                self.with_dictionary(|dictionary| {
-                    self.conclude(rule, bindings.clone(), dictionary, &mut concluded)
-                });
-                if concluded.contains(fact) {
-                    return true;
+                for binding in bindings {
+                    let mut concluded = Vec::new();
+                    self.with_dictionary(|dictionary| {
+                        self.conclude(rule, vec![binding.clone()], dictionary, &mut concluded)
+                    });
+                    if !concluded.contains(fact) {
+                        continue;
+                    }
+                    let premises: Option<Vec<Triple>> = rule
+                        .premise
+                        .iter()
+                        .map(|pattern| instantiate(pattern, &binding))
+                        .collect();
+                    bodies.extend(premises);
                 }
             }
         }
-        false
+        bodies
     }
 
     fn recompute(&mut self, stratum: usize) -> Vec<Triple> {
