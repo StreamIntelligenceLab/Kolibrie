@@ -423,6 +423,15 @@ RULE { WINDOW :used { ?t <http://test/stale> <http://test/yes> } } WHERE {
         .find(|p| p.proof.contains("pe:rule 1"))
         .unwrap_or_else(|| panic!("a proof of the report: {proofs:?}"));
     assert_eq!(proof.window, None);
+    n3::parse_document(&proof.proof, None)
+        .unwrap_or_else(|error| panic!("a proof is N3: {error}\n{}", proof.proof));
+    assert!(
+        proof.proof.contains(
+            "{ <http://test/t1> <http://test/read> <http://test/r> } <urn:kolibrie:window> <"
+        ),
+        "each triple is written in its window: {}",
+        proof.proof
+    );
     assert!(
         proof
             .proof

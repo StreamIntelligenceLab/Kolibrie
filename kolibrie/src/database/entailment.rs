@@ -121,13 +121,16 @@ impl KolibrieDB {
     ///
     /// # Errors
     /// As [`Self::materialize_srl_rules`]
+    /// `graphs` names the graph of each predicate prefix, as
+    /// [`SrlReasoner::set_predicate_graphs`] takes them, linked with `urn:kolibrie:window`
     pub fn materialize_srl_proved(
         &mut self,
         set: &RuleSet,
         stratification: Stratification,
         source: &str,
+        graphs: Vec<(String, Option<String>)>,
     ) -> Result<(Vec<Triple>, String), N3Error> {
-        self.run_srl(set, stratification, Some(source))
+        self.run_srl(set, stratification, Some((source, graphs)))
             .map(|(triples, proof)| (triples, proof.unwrap_or_default()))
     }
 
@@ -137,7 +140,7 @@ impl KolibrieDB {
         &mut self,
         set: &RuleSet,
         stratification: Stratification,
-        proof: Option<&str>,
+        proof: Option<(&str, Vec<(String, Option<String>)>)>,
     ) -> Result<(Vec<Triple>, Option<String>), N3Error> {
         let mut terms = self.dictionary.write();
         let mut store = TermStore::new();
@@ -150,14 +153,16 @@ impl KolibrieDB {
         // The reasoner reads triple terms as its own formulas, put back as stored afterwards
         let restored = triple_terms_as_formulas(&mut index, &mut store, &quoted);
         let mut reasoner = SrlReasoner::with_store(store);
-        if let Some(source) = proof {
+        let proved = proof.is_some();
+        if let Some((source, graphs)) = proof {
             reasoner.enable_proofs();
             reasoner.set_source_label(source);
+            reasoner.set_predicate_graphs("urn:kolibrie:window", graphs);
         }
         reasoner.adopt_facts(index);
         let ran = reasoner.infer_with(set, stratification).map(|_| ());
         let new = reasoner.inferred().to_vec();
-        let written = proof.map(|_| reasoner.proof());
+        let written = proved.then(|| reasoner.proof());
         let triples = ran.map(|()| {
             Storable::new(&mut reasoner.store)
                 .with_triple_terms(&mut quoted)

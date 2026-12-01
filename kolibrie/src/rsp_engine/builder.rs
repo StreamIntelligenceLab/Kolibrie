@@ -242,10 +242,8 @@ where
         self
     }
 
-    /// Keeps a `pe:` proof of every run of the SPARQL 1.2 RL rule set, which
-    /// [`RSPEngine::srl_proofs`] hands out. Rules across windows are then always derived from
-    /// scratch on every report, as only the SPARQL 1.2 RL engine writes proofs, so `build` refuses
-    /// [`CrossWindowReasoningMode::Incremental`] with them.
+    /// Keeps a `pe:` proof of every run of the SPARQL 1.2 RL rule set for
+    /// [`RSPEngine::srl_proofs`], deriving rules across windows from scratch on every report
     pub fn enable_srl_proofs(mut self) -> RSPBuilder<'a, I, O> {
         self.srl_proofs = true;
         self

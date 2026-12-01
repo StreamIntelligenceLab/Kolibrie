@@ -70,6 +70,16 @@ impl RuleWindows {
         Self::new(names, parsed.prefixes)
     }
 
+    /// Each window's component, the prefix of its annotated predicates, with the IRI its name
+    /// resolves to, and the static data's prefix with no window, for writing proofs
+    pub(crate) fn proof_graphs(&self) -> Vec<(String, Option<String>)> {
+        self.by_iri
+            .iter()
+            .map(|(iri, name)| (name.clone(), Some(iri.clone())))
+            .chain([(CROSS_WINDOW_STATIC_IRI.to_string(), None)])
+            .collect()
+    }
+
     /// Whether `iri` is what one of the query's window names resolves to
     fn is_window(&self, iri: &str) -> bool {
         self.by_iri.contains_key(iri)

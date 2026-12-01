@@ -62,9 +62,7 @@ pub struct SimpleR2R {
     pub rules: Vec<Rule>,
     /// A SPARQL 1.2 RL rule set evaluated over each window's content after [`Self::rules`]
     srl: Option<(RuleSet, Stratification)>,
-    /// Where proofs of the SPARQL 1.2 RL rule set's runs go, when they are kept
     srl_proofs: Option<SrlProofLog>,
-    /// The proof of the last run, until the engine stamps it with its window and time
     last_srl_proof: Option<String>,
     derived_triples: Vec<Triple>,
     holders: HashMap<Triple, usize>,
@@ -101,7 +99,7 @@ impl SimpleR2R {
         };
         let ran = if self.srl_proofs.is_some() {
             self.item
-                .materialize_srl_proved(rules, *stratification, "the window's content")
+                .materialize_srl_proved(rules, *stratification, "the window's content", Vec::new())
                 .map(|(derived, proof)| {
                     self.last_srl_proof = Some(proof);
                     derived

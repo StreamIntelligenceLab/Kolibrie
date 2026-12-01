@@ -8,16 +8,8 @@
  * you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Proofs of what a SPARQL 1.2 RL run infers, in the `pe:` proof vocabulary N3 proofs use, with
-//! the evidence negation, grouping, assignment and filters rest on
-//!
-//! Every inferred triple is a claim, and every triple a step uses gets a step of its own: a rule
-//! step names the rule, the solution it fired with and the triples it matched; an input triple is
-//! a fact with its source. What `pe:` has no term for is written in the `srlp:` vocabulary: a
-//! negated pattern under the step's solution, which held no match when the rule ran; a group's
-//! members and aggregates; an assignment's value; a filter that held; and the rule's stratum.
-//! Groups and negations read only what lower strata derived, so the proof re-evaluates a group
-//! on the final graph to list its members.
+//! Proofs of what a SPARQL 1.2 RL run infers, in the `pe:` vocabulary of N3 proofs with `srlp:`
+//! evidence for negation, groups, assignments, filters and strata
 
 use super::engine::{Compiled, ProvedRun, SrlReasoner, Step};
 use super::output::{write_node, write_statement};
@@ -48,13 +40,27 @@ impl Writer<'_> {
     }
 
     fn triple(&mut self, triple: &Triple) -> String {
+        let statement = self.reasoner.store.statement(triple);
+        self.statement(&statement)
+    }
+
+    /// A statement, written in its graph when its predicate names one
+    fn statement(&mut self, statement: &Statement) -> String {
         let mut out = String::new();
-        write_statement(
-            &self.reasoner.store.statement(triple),
-            &mut self.names,
-            &mut out,
+        let Some((graph, predicate)) = self.reasoner.predicate_graph(&statement.predicate) else {
+            write_statement(statement, &mut self.names, &mut out);
+            return out;
+        };
+        let plain = Statement::new(
+            statement.subject.clone(),
+            Node::Iri(predicate),
+            statement.object.clone(),
         );
-        out
+        write_statement(&plain, &mut self.names, &mut out);
+        match graph {
+            Some((link, graph)) => format!("{{ {out} }} <{link}> <{graph}>"),
+            None => out,
+        }
     }
 
     fn formula(&mut self, triples: &[Triple]) -> String {
@@ -85,24 +91,43 @@ impl Writer<'_> {
                 )
             })
             .collect();
-        let inner: Vec<String> = rendered
-            .iter()
-            .map(|s| {
-                let mut out = String::new();
-                write_statement(s, &mut self.names, &mut out);
-                out
-            })
-            .collect();
+        let inner: Vec<String> = rendered.iter().map(|s| self.statement(s)).collect();
         format!("{{ {} . }}", inner.join(" . "))
     }
 }
 
 impl SrlReasoner {
-    /// A `pe:` proof of what the last run inferred: the claims, then one step for every triple
-    /// they rest on
-    ///
-    /// [`SrlReasoner::enable_proofs`] must have been called before loading; without it, or before
-    /// any run, the proof holds the claims alone.
+    /// Writes a triple whose predicate is a prefix of `graphs` plus an IRI as
+    /// `{ s <IRI> o } <link> <graph>`, or as `s <IRI> o` for a prefix with no graph
+    pub fn set_predicate_graphs(&mut self, link: &str, graphs: Vec<(String, Option<String>)>) {
+        if let Some(proofs) = self.proofs.as_mut() {
+            let mut graphs = graphs;
+            // The longest prefix first, so `:w1` is not taken for `:w10`
+            graphs.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
+            proofs.graphs = graphs;
+            proofs.graph_link = link.to_string();
+        }
+    }
+
+    /// The graph a predicate names and the predicate without its prefix, when it names one
+    fn predicate_graph(&self, predicate: &Node) -> Option<(Option<(String, String)>, String)> {
+        let proofs = self.proofs.as_ref()?;
+        let text = match predicate {
+            Node::Iri(iri) => iri,
+            Node::Literal { lexical, .. } => lexical,
+            _ => return None,
+        };
+        proofs.graphs.iter().find_map(|(prefix, graph)| {
+            let rest = text.strip_prefix(prefix.as_str())?;
+            let graph = graph
+                .as_ref()
+                .map(|graph| (proofs.graph_link.clone(), graph.clone()));
+            Some((graph, rest.to_string()))
+        })
+    }
+
+    /// A `pe:` proof of what the last run inferred, its claims alone unless
+    /// [`SrlReasoner::enable_proofs`] was called before loading
     pub fn proof(&mut self) -> String {
         let claims = self.inferred.clone();
         let Some(proved) = self.proofs.as_mut().and_then(|p| p.run.take()) else {
@@ -190,17 +215,7 @@ impl SrlReasoner {
     ) -> (String, Vec<Triple>) {
         let rule = &proved.set.rules[index];
         let compiled = &proved.rules[index];
-        let mut uses = Vec::new();
-        let mut evidence = Vec::new();
-        self.evidence(
-            rule,
-            compiled,
-            binding,
-            proved,
-            &mut uses,
-            &mut evidence,
-            names,
-        );
+        let (uses, evidence) = self.evidence(rule, compiled, binding, proved, names);
         let mut writer = Writer {
             reasoner: self,
             names: std::mem::take(names),
@@ -251,17 +266,16 @@ impl SrlReasoner {
 
     /// The triples a rule's triple blocks matched under `binding`, and the evidence lines for its
     /// filters, assignments, negations and groups, in the order the rule writes them
-    #[allow(clippy::too_many_arguments)]
     fn evidence(
         &mut self,
         rule: &Rule,
         compiled: &Compiled,
         binding: &Binding,
         proved: &ProvedRun,
-        uses: &mut Vec<Triple>,
-        evidence: &mut Vec<String>,
         names: &mut HashMap<String, usize>,
-    ) {
+    ) -> (Vec<Triple>, Vec<String>) {
+        let mut uses = Vec::new();
+        let mut evidence = Vec::new();
         for (element, step) in rule.body.iter().zip(&compiled.steps) {
             match (element, step) {
                 (Element::Triples(_), Step::Match(atoms)) => {
@@ -367,6 +381,7 @@ impl SrlReasoner {
                 _ => {}
             }
         }
+        (uses, evidence)
     }
 
     /// The triples group members matched, which the step uses and so must justify

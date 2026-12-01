@@ -235,7 +235,6 @@ struct SrlReasonRequest {
     data: String,
     #[serde(default)]
     strategy: Option<String>,
-    /// Whether the response carries a proof of the inference graph
     #[serde(default)]
     proof: bool,
 }
@@ -248,7 +247,6 @@ struct SrlReasonResponse {
     /// Rule numbers, from 1, per stratum; for chain stratification, per rank
     strata: Vec<Vec<usize>>,
     execution_time_ms: f64,
-    /// A `pe:` proof of the inference graph, when the request asks for one
     #[serde(skip_serializing_if = "Option::is_none")]
     proof: Option<String>,
 }

@@ -128,7 +128,6 @@ pub struct SrlReasoner {
     skolems: Option<Skolems>,
     /// Budgets for [`SrlReasoner::infer`]
     pub limits: Limits,
-    /// What a proof needs, kept only once [`SrlReasoner::enable_proofs`] is called
     pub(crate) proofs: Option<Proofs>,
 }
 
@@ -136,15 +135,12 @@ pub struct SrlReasoner {
 /// came from, and the rules as compiled and stratified
 #[derive(Debug, Default)]
 pub(crate) struct Proofs {
-    /// Each inferred triple's rule, by index, and the solution it fired with
     pub(crate) derivations: HashMap<Triple, (usize, Binding)>,
-    /// The source label of each input fact loaded with one
     pub(crate) labels: HashMap<Triple, String>,
-    /// The label facts are attributed to as they are loaded
     pub(crate) source_label: String,
-    /// The triples of the rule set's DATA blocks
     pub(crate) data: HashSet<Triple>,
-    /// The last rule set evaluated, as written, compiled, and stratified
+    pub(crate) graphs: Vec<(String, Option<String>)>,
+    pub(crate) graph_link: String,
     pub(crate) run: Option<ProvedRun>,
 }
 
@@ -154,7 +150,6 @@ pub(crate) struct ProvedRun {
     pub(crate) set: RuleSet,
     pub(crate) rules: Vec<Compiled>,
     pub(crate) run: Run,
-    /// Each rule's stratum, or rank under chain stratification
     pub(crate) strata: Vec<usize>,
 }
 

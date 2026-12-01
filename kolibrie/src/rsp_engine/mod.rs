@@ -156,11 +156,15 @@ enum CrossWindowProgram {
     /// SPARQL 1.2 RL rules over window-annotated predicates, with constructs such as negation or
     /// aggregation that expiration-time reasoning cannot maintain, so the SPARQL 1.2 RL engine
     /// evaluates them again from scratch on every report
-    Srl(
-        n3::srl::RuleSet,
-        n3::srl::Stratification,
-        Option<SrlProofLog>,
-    ),
+    Srl(n3::srl::RuleSet, n3::srl::Stratification, Option<SrlProofs>),
+}
+
+/// Where proofs of cross-window SPARQL 1.2 RL runs go, and the window each predicate prefix
+/// names, so a proof writes a triple in its window rather than with an annotated predicate
+#[derive(Debug, Clone)]
+pub(crate) struct SrlProofs {
+    log: SrlProofLog,
+    graphs: Vec<(String, Option<String>)>,
 }
 
 impl CrossWindowProgram {
@@ -435,7 +439,6 @@ where
     cross_window_reasoning_mode: CrossWindowReasoningMode,
     hybrid_seed_registry: Arc<Mutex<SeedRegistry>>,
     latest_hybrid_results: Arc<Mutex<HashMap<String, HashMap<Triple, HybridProbabilityResult>>>>,
-    /// Proofs of the SPARQL 1.2 RL rules' runs, when the builder asked for them
     srl_proof_log: Option<SrlProofLog>,
 }
 
@@ -581,6 +584,10 @@ where
                              them again on every report"
                         ));
                     }
+                    let proofs = proofs.map(|log| SrlProofs {
+                        log,
+                        graphs: windows.proof_graphs(),
+                    });
                     cross_window_program = CrossWindowProgram::Srl(srl, stratification, proofs);
                 }
                 Some((LoweredSrl::Datalog(lowered), ..)) => {
@@ -1189,9 +1196,8 @@ where
         }
     }
 
-    /// Takes the proofs of the SPARQL 1.2 RL rule set's runs since the last call, oldest first:
-    /// one per window firing for rules over each window, one per report for rules across windows.
-    /// Empty unless [`RSPBuilder::enable_srl_proofs`] was called.
+    /// Takes the proofs kept since the last call, oldest first, as
+    /// [`RSPBuilder::enable_srl_proofs`] asks
     pub fn srl_proofs(&self) -> Vec<SrlProof> {
         self.srl_proof_log
             .as_ref()
@@ -1636,7 +1642,7 @@ fn n3_sds_plus(
 fn srl_sds_plus(
     rules: &n3::srl::RuleSet,
     stratification: n3::srl::Stratification,
-    proofs: Option<&SrlProofLog>,
+    proofs: Option<&SrlProofs>,
     sds: &Sds,
     dict: &SharedTerms,
     current_time: u64,
@@ -1647,10 +1653,15 @@ fn srl_sds_plus(
         db.add_triple(triple);
     }
     let ran = match proofs {
-        Some(log) => db
-            .materialize_srl_proved(rules, stratification, "the windows and static data")
+        Some(proofs) => db
+            .materialize_srl_proved(
+                rules,
+                stratification,
+                "the windows and static data",
+                proofs.graphs.clone(),
+            )
             .map(|(_, proof)| {
-                log.lock().unwrap().push(SrlProof {
+                proofs.log.lock().unwrap().push(SrlProof {
                     time: current_time,
                     window: None,
                     proof,
