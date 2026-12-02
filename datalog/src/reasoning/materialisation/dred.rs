@@ -161,9 +161,9 @@ fn stratify(rules: &[Rule]) -> Result<Vec<Stratum>, String> {
         .into_iter()
         .map(|mut component| {
             component.sort_unstable();
-            let monotone = component
-                .iter()
-                .all(|&r| rules[r].negative_premise.is_empty() && !rules[r].premise.is_empty());
+            // Negation reads only lower strata, as checked above, so it does not stop
+            // maintenance
+            let monotone = component.iter().all(|&r| !rules[r].premise.is_empty());
             let reads = component
                 .iter()
                 .flat_map(|&r| rules[r].premise.iter().chain(&rules[r].negative_premise))
@@ -339,19 +339,22 @@ impl Engine {
         }
     }
 
-    /// The conclusions of `rule` for the bindings that pass its negations and filters
+    /// The conclusions of `rule` for the bindings that pass its filters and, when `negation` is
+    /// set, its negations
     fn conclude(
         &self,
         rule: &Rule,
         bindings: Vec<Binding>,
+        negation: bool,
         dictionary: &mut Dictionary,
         out: &mut Vec<Triple>,
     ) {
         for binding in bindings {
-            let negated = rule
-                .negative_premise
-                .iter()
-                .any(|pattern| holds(self.facts(), pattern, &binding));
+            let negated = negation
+                && rule
+                    .negative_premise
+                    .iter()
+                    .any(|pattern| holds(self.facts(), pattern, &binding));
             if negated || !evaluate_filters(&binding, &rule.filters, dictionary) {
                 continue;
             }
@@ -407,11 +410,50 @@ impl DredEngine for Engine {
         self.with_dictionary(|dictionary| {
             let mut out = Vec::new();
             for (r, bindings) in seeded.drain(..) {
-                self.conclude(&self.reasoner.rules[r], bindings, dictionary, &mut out);
+                self.conclude(
+                    &self.reasoner.rules[r],
+                    bindings,
+                    true,
+                    dictionary,
+                    &mut out,
+                );
             }
             out
         })
         .unwrap_or_default()
+    }
+
+    fn fire_negated(&mut self, stratum: usize, delta: &[Triple], checked: bool) -> Vec<Triple> {
+        let engine = &*self;
+        engine
+            .with_dictionary(|dictionary| {
+                let mut out = Vec::new();
+                for &r in &engine.strata[stratum].rules {
+                    let rule = &engine.reasoner.rules[r];
+                    for pattern in &rule.negative_premise {
+                        for fact in delta {
+                            let mut seed = Binding::new();
+                            if !matches_rule_pattern(pattern, fact, &mut seed) {
+                                continue;
+                            }
+                            // Negation is safe, so every variable it binds a positive premise
+                            // binds too
+                            let _ = engine.each_solution(&rule.premise, seed, &mut |binding| {
+                                engine.conclude(
+                                    rule,
+                                    vec![binding.clone()],
+                                    checked,
+                                    dictionary,
+                                    &mut out,
+                                );
+                                ControlFlow::Continue(())
+                            });
+                        }
+                    }
+                }
+                out
+            })
+            .unwrap_or_default()
     }
 
     fn derivations(
@@ -448,6 +490,7 @@ impl DredEngine for Engine {
                             engine.conclude(
                                 rule,
                                 vec![binding.clone()],
+                                true,
                                 dictionary,
                                 &mut concluded,
                             );
@@ -478,7 +521,13 @@ impl DredEngine for Engine {
             .with_dictionary(|dictionary| {
                 let mut out = Vec::new();
                 for (r, bindings) in full.iter().cloned() {
-                    self.conclude(&self.reasoner.rules[r], bindings, dictionary, &mut out);
+                    self.conclude(
+                        &self.reasoner.rules[r],
+                        bindings,
+                        true,
+                        dictionary,
+                        &mut out,
+                    );
                 }
                 out
             })

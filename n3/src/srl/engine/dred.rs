@@ -10,20 +10,20 @@
 
 //! A SPARQL 1.2 RL materialisation kept up to date under base graph insertions and deletions
 
-use super::{Collect, Compiled, Graph, RowSolution, Run, SrlReasoner, Step};
+use super::{key, Collect, Compiled, Graph, RowSolution, Run, SrlReasoner, Step};
 use crate::error::N3Error;
 use crate::matcher::{atom_constants, Delta};
 use crate::reasoner::instantiate;
 use crate::rows::RowJoin;
 use crate::rules::Atom;
-use crate::srl::analyze::{stratify, Stratification};
+use crate::srl::analyze::{dependencies, stratify, Dependency, Stratification};
 use crate::srl::expr::ebv;
 use crate::syntax::srl::RuleSet;
 use crate::terms::TermStore;
 use shared::reasoning::dred::{Change, Dred, DredEngine, Rules, TripleSet};
 use shared::terms::Binding;
 use shared::triple::Triple;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 /// A SPARQL 1.2 RL materialisation maintained by delete and rederive
@@ -75,23 +75,17 @@ impl SrlDredReasoner {
             data: true,
             ..Layer::default()
         }];
+        // Run-once rules read only lower strata and nothing in their stratum reads them, so a
+        // stratum splits into its run-once rules and the recursive components of the rest,
+        // which keeps one aggregate from making a whole stratum be recomputed
+        let edges = dependencies(set);
         for stratum in strata {
-            let monotone =
-                stratum.once.is_empty() && stratum.general.iter().all(|&i| monotone(&rules[i]));
-            let mut reads = Vec::new();
-            let mut reads_base = false;
-            for &i in stratum.once.iter().chain(&stratum.general) {
-                reads_of(&rules[i].steps, &mut reads);
-                reads_base |= rules[i].ground || ground_negation(&rules[i].steps);
+            if !stratum.once.is_empty() {
+                layers.push(Layer::new(&rules, stratum.once, Vec::new()));
             }
-            layers.push(Layer {
-                once: stratum.once,
-                general: stratum.general,
-                monotone,
-                reads,
-                reads_base,
-                data: false,
-            });
+            for component in components(&stratum.general, &edges) {
+                layers.push(Layer::new(&rules, Vec::new(), component));
+            }
         }
         let data = set
             .data
@@ -233,18 +227,34 @@ fn apply(graph: &mut Graph, insertions: &[Triple], deletions: &[Triple]) {
     }
 }
 
-/// Whether a rule's conclusions only grow with its input and a new fact can seed it
+/// Whether a rule's conclusions only grow with what its own stratum derives and a new fact can
+/// seed it; a `NOT` of triple patterns and filters reads lower strata only, so it qualifies
 fn monotone(rule: &Compiled) -> bool {
+    let plain = |step: &Step| matches!(step, Step::Match(_) | Step::Filter(_));
     !rule.ground
         && !rule.head.iter().any(|atom| atom.has_exists())
-        && rule
-            .steps
-            .iter()
-            .all(|step| matches!(step, Step::Match(_) | Step::Filter(_)))
+        && rule.steps.iter().all(|step| match step {
+            Step::Not {
+                ground: false,
+                steps,
+            } => steps.iter().all(plain) && !negated_atoms(steps).is_empty(),
+            step => plain(step),
+        })
         && rule
             .steps
             .iter()
             .any(|step| matches!(step, Step::Match(atoms) if !atoms.is_empty()))
+}
+
+/// The triple patterns a negation matches
+fn negated_atoms(steps: &[Step]) -> Vec<&Atom> {
+    steps
+        .iter()
+        .flat_map(|step| match step {
+            Step::Match(atoms) => atoms.as_slice(),
+            _ => &[],
+        })
+        .collect()
 }
 
 /// The constants of every pattern a body reads, inside negations and groups too
@@ -276,6 +286,87 @@ struct Layer {
     reads: Vec<[Option<u32>; 3]>,
     reads_base: bool,
     data: bool,
+}
+
+impl Layer {
+    fn new(rules: &[Compiled], once: Vec<usize>, general: Vec<usize>) -> Self {
+        let monotone = once.is_empty() && general.iter().all(|&i| monotone(&rules[i]));
+        let mut reads = Vec::new();
+        let mut reads_base = false;
+        for &i in once.iter().chain(&general) {
+            reads_of(&rules[i].steps, &mut reads);
+            reads_base |= rules[i].ground || ground_negation(&rules[i].steps);
+        }
+        Layer {
+            once,
+            general,
+            monotone,
+            reads,
+            reads_base,
+            data: false,
+        }
+    }
+}
+
+/// The recursive components of `rules` under their open dependencies on each other, each
+/// after the components it reads
+fn components(rules: &[usize], edges: &[Vec<Dependency>]) -> Vec<Vec<usize>> {
+    // Which of `rules` each one reads, directly or through others
+    let mut reach: Vec<HashSet<usize>> = rules
+        .iter()
+        .map(|&rule| {
+            edges[rule]
+                .iter()
+                .filter(|edge| !edge.closed && rules.contains(&edge.on))
+                .map(|edge| edge.on)
+                .collect()
+        })
+        .collect();
+    let position = |rule: usize| rules.iter().position(|&r| r == rule);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..rules.len() {
+            let through: Vec<usize> = reach[i]
+                .iter()
+                .filter_map(|&on| position(on))
+                .flat_map(|j| reach[j].iter().copied())
+                .collect();
+            for on in through {
+                changed |= reach[i].insert(on);
+            }
+        }
+    }
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    for (i, &rule) in rules.iter().enumerate() {
+        let joined = components.iter_mut().find(|component| {
+            reach[i].contains(&component[0])
+                && position(component[0]).is_some_and(|j| reach[j].contains(&rule))
+        });
+        match joined {
+            Some(component) => component.push(rule),
+            None => components.push(vec![rule]),
+        }
+    }
+    // Each component goes once every rule it reads outside itself is placed
+    let mut ordered = Vec::with_capacity(components.len());
+    let mut placed = HashSet::new();
+    while !components.is_empty() {
+        let ready = components
+            .iter()
+            .position(|component| {
+                position(component[0]).is_some_and(|i| {
+                    reach[i]
+                        .iter()
+                        .all(|on| placed.contains(on) || component.contains(on))
+                })
+            })
+            .unwrap_or(0);
+        let component = components.remove(ready);
+        placed.extend(component.iter().copied());
+        ordered.push(component);
+    }
+    ordered
 }
 
 #[derive(Debug)]
@@ -342,6 +433,70 @@ impl DredEngine for Engine {
             engine
                 .reasoner
                 .fire_delta(&engine.rules, &general, delta, &engine.run)
+        })
+        .into_iter()
+        .collect()
+    }
+
+    fn fire_negated(&mut self, stratum: usize, delta: &[Triple], checked: bool) -> Vec<Triple> {
+        let general = self.layers[stratum].general.clone();
+        self.collecting(Collect::Peek(HashSet::new()), |engine| {
+            for index in general {
+                let rule = &engine.rules[index];
+                let mut seeds = Vec::new();
+                let mut seen = HashSet::new();
+                for (position, step) in rule.steps.iter().enumerate() {
+                    let Step::Not { steps: inner, .. } = step else {
+                        continue;
+                    };
+                    // The negation sees only what the steps before it bound
+                    let mut outer = BTreeSet::new();
+                    for step in &rule.steps[..position] {
+                        if let Step::Match(atoms) = step {
+                            atoms.iter().for_each(|atom| atom.variables(&mut outer));
+                        }
+                    }
+                    let reasoner = &mut engine.reasoner;
+                    for atom in negated_atoms(inner) {
+                        let matched = reasoner
+                            .context
+                            .matcher(
+                                &mut reasoner.store,
+                                &reasoner.evaluation.index,
+                                &reasoner.evaluation.sequence,
+                            )
+                            .solve(
+                                std::slice::from_ref(atom),
+                                Some((0, Delta::Facts(delta))),
+                                Binding::new(),
+                            );
+                        for mut binding in matched {
+                            binding.retain(|variable, _| outer.contains(variable));
+                            if seen.insert(key(&binding)) {
+                                seeds.push(binding);
+                            }
+                        }
+                    }
+                }
+                if seeds.is_empty() {
+                    continue;
+                }
+                let steps: Vec<Step> = if checked {
+                    rule.steps.clone()
+                } else {
+                    rule.steps
+                        .iter()
+                        .filter(|step| !matches!(step, Step::Not { .. }))
+                        .cloned()
+                        .collect()
+                };
+                let solutions =
+                    engine
+                        .reasoner
+                        .run_steps(&steps, rule.ground, seeds, None, &engine.run);
+                engine.reasoner.fire(index, rule, solutions, &engine.run)?;
+            }
+            Ok(())
         })
         .into_iter()
         .collect()

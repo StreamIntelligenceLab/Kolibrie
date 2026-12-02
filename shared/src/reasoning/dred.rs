@@ -35,10 +35,13 @@ pub trait DredEngine {
     /// Number of strata
     fn strata(&self) -> usize;
 
-    /// Whether a stratum's rules are monotone, so delete-and-rederive applies to them
+    /// Whether a stratum's rules are monotone in what the stratum itself derives, so
+    /// Forward/Backward/Forward applies to them
     ///
-    /// A stratum with negation, aggregation, assignments, rules without a body atom, or anything
-    /// else whose conclusions can disappear when facts are added is recomputed instead.
+    /// Negation is allowed when what it reads comes from lower strata or the base facts only;
+    /// [`DredEngine::fire_negated`] then seeds rules on changes to it. A stratum with aggregation,
+    /// assignments, rules without a body atom, or anything else whose conclusions can disappear
+    /// when facts are added is recomputed instead.
     fn is_monotone(&self, stratum: usize) -> bool;
 
     /// Whether a change to `fact` can change what a stratum derives
@@ -53,6 +56,16 @@ pub trait DredEngine {
     /// Every conclusion of a monotone stratum's rules with at least one body atom matched in
     /// `delta` and the others in the store
     fn fire_seeded(&mut self, stratum: usize, delta: &[Triple]) -> Vec<Triple>;
+
+    /// The conclusions of a stratum's rule instances where a negated pattern matches a fact in
+    /// `delta` and the positive premises are matched in the store
+    ///
+    /// With `checked`, every negation is evaluated over the store as it is, so the result is
+    /// exactly what newly fires after `delta` left the store. Without it negations are not
+    /// evaluated at all, which over-approximates what stopped firing after `delta` entered it.
+    fn fire_negated(&mut self, _stratum: usize, _delta: &[Triple], _checked: bool) -> Vec<Triple> {
+        Vec::new()
+    }
 
     /// Calls `visit` with the body facts of each instance of a monotone stratum's `rules` that
     /// concludes `fact` from facts now in the store, one at a time, stopping once `visit` breaks
@@ -353,6 +366,9 @@ impl Dred {
             .cloned()
             .collect();
         let mut candidates = engine.fire_seeded(stratum, &removed);
+        // A fact that entered the store may block, through a negation, an instance that fired
+        let added: Vec<Triple> = net.added.iter().cloned().collect();
+        candidates.extend(engine.fire_negated(stratum, &added, false));
         for fact in &restored {
             engine.remove(fact);
         }
@@ -399,6 +415,15 @@ impl Dred {
         // A deleted fact whose search was given up may still hold: it comes back when it was
         // proved after all, or when one rule instance over what survives derives it
         let mut seed: Vec<Triple> = net.added.iter().cloned().collect();
+        // A fact that left the store may unblock, through a negation, an instance that now fires
+        let removed: Vec<Triple> = net.removed.iter().cloned().collect();
+        for fact in engine.fire_negated(stratum, &removed, true) {
+            self.own(&fact, stratum);
+            if engine.insert(&fact) {
+                net.add(&fact);
+                seed.push(fact);
+            }
+        }
         let given_up: Vec<Triple> = proof
             .deleted
             .intersection(&proof.blocked)
@@ -753,6 +778,8 @@ mod tests {
     struct Toy {
         strata: Vec<Vec<Rule>>,
         store: TripleSet,
+        /// Whether strata with negation are maintained rather than recomputed
+        maintains_negation: bool,
     }
 
     fn atom(id: u32) -> Triple {
@@ -772,10 +799,11 @@ mod tests {
     }
 
     impl Toy {
-        fn new(strata: Vec<Vec<Rule>>) -> Self {
+        fn new(strata: Vec<Vec<Rule>>, maintains_negation: bool) -> Self {
             Toy {
                 strata,
                 store: TripleSet::default(),
+                maintains_negation,
             }
         }
 
@@ -794,9 +822,17 @@ mod tests {
         }
 
         fn is_monotone(&self, stratum: usize) -> bool {
-            self.strata[stratum]
-                .iter()
-                .all(|r| r.negative.is_empty() && !r.positive.is_empty())
+            // Negation is maintained only when it reads nothing this stratum derives
+            let rules = &self.strata[stratum];
+            let negates_own = rules.iter().any(|r| {
+                r.negative
+                    .iter()
+                    .any(|a| rules.iter().any(|h| h.head == *a))
+            });
+            rules.iter().all(|r| {
+                (r.negative.is_empty() || self.maintains_negation && !negates_own)
+                    && !r.positive.is_empty()
+            })
         }
 
         fn affected_by(&self, stratum: usize, fact: &Triple) -> bool {
@@ -814,6 +850,22 @@ mod tests {
                 .iter()
                 .filter(|r| r.positive.iter().any(|a| seeds.contains(&atom(*a))))
                 .filter(|r| self.holds(r))
+                .map(|r| atom(r.head))
+                .collect()
+        }
+
+        fn fire_negated(&mut self, stratum: usize, delta: &[Triple], checked: bool) -> Vec<Triple> {
+            let seeds: TripleSet = delta.iter().cloned().collect();
+            self.strata[stratum]
+                .iter()
+                .filter(|r| r.negative.iter().any(|a| seeds.contains(&atom(*a))))
+                .filter(|r| {
+                    if checked {
+                        self.holds(r)
+                    } else {
+                        r.positive.iter().all(|a| self.store.contains(&atom(*a)))
+                    }
+                })
                 .map(|r| atom(r.head))
                 .collect()
         }
@@ -888,7 +940,9 @@ mod tests {
         cutoff: Option<(f64, usize)>,
     ) {
         for budget in [None, Some(1), Some(0)] {
-            check_each_step_budget(program, initial, steps, cutoff, budget);
+            for maintains_negation in [true, false] {
+                check_each_step_budget(program, initial, steps, cutoff, budget, maintains_negation);
+            }
         }
     }
 
@@ -898,8 +952,9 @@ mod tests {
         steps: &[(&[u32], &[u32])],
         cutoff: Option<(f64, usize)>,
         budget: Option<usize>,
+        maintains_negation: bool,
     ) {
-        let mut engine = Toy::new(program());
+        let mut engine = Toy::new(program(), maintains_negation);
         let mut dred = Dred::load(&mut engine, initial.iter().map(|a| atom(*a)));
         if let Some((share, floor)) = cutoff {
             dred.set_overdeletion_cutoff(share, floor);
@@ -909,7 +964,7 @@ mod tests {
             let insert: Vec<Triple> = insert.iter().map(|a| atom(*a)).collect();
             let delete: Vec<Triple> = delete.iter().map(|a| atom(*a)).collect();
             dred.maintain(&mut engine, &insert, &delete);
-            let mut fresh_engine = Toy::new(program());
+            let mut fresh_engine = Toy::new(program(), false);
             let fresh = Dred::load(&mut fresh_engine, dred.base().iter().cloned());
             assert_eq!(
                 engine.store,
@@ -1058,6 +1113,68 @@ mod tests {
                 .collect();
             PROGRAM.with(|p| *p.borrow_mut() = rules);
             let steps: Vec<(Vec<u32>, Vec<u32>)> = (0..40)
+                .map(|_| {
+                    let insert = (0..next(3)).map(|_| 1 + next(atoms)).collect();
+                    let delete = (0..next(3)).map(|_| 1 + next(atoms)).collect();
+                    (insert, delete)
+                })
+                .collect();
+            let steps: Vec<(&[u32], &[u32])> = steps
+                .iter()
+                .map(|(i, d)| (i.as_slice(), d.as_slice()))
+                .collect();
+            let initial: Vec<u32> = (1..=atoms as u32).filter(|_| next(2) == 0).collect();
+            check_each_step_with(program, &initial, &steps, Some((f64::INFINITY, usize::MAX)));
+        }
+    }
+
+    /// Random stratified programs: each stratum's rules are recursive among themselves and negate
+    /// only atoms that lower strata derive or that no stratum derives
+    #[test]
+    fn random_stratified_negation_matches_a_fresh_run_after_every_step() {
+        thread_local! {
+            static PROGRAM: std::cell::RefCell<Vec<Vec<(Vec<u32>, Vec<u32>, u32)>>> =
+                Default::default();
+        }
+        fn program() -> Vec<Vec<Rule>> {
+            PROGRAM.with(|p| {
+                p.borrow()
+                    .iter()
+                    .map(|stratum| {
+                        stratum
+                            .iter()
+                            .map(|(positive, negative, head)| rule(positive, negative, *head))
+                            .collect()
+                    })
+                    .collect()
+            })
+        }
+        for seed in 1..=600u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = move |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % bound) as u32
+            };
+            // Atoms 1..=4 only ever come from the base; stratum i concludes 5 + 4i ..= 8 + 4i
+            let strata = 2 + next(3);
+            let mut generated = Vec::new();
+            for stratum in 0..strata {
+                let below = 4 + 4 * stratum;
+                let here = below + 4;
+                let rules = (0..3 + next(5))
+                    .map(|_| {
+                        let positive = (0..1 + next(2)).map(|_| 1 + next(here as u64)).collect();
+                        let negative = (0..next(3)).map(|_| 1 + next(below as u64)).collect();
+                        (positive, negative, below + 1 + next(4))
+                    })
+                    .collect();
+                generated.push(rules);
+            }
+            PROGRAM.with(|p| *p.borrow_mut() = generated);
+            let atoms = 4 + 4 * strata as u64;
+            let steps: Vec<(Vec<u32>, Vec<u32>)> = (0..30)
                 .map(|_| {
                     let insert = (0..next(3)).map(|_| 1 + next(atoms)).collect();
                     let delete = (0..next(3)).map(|_| 1 + next(atoms)).collect();

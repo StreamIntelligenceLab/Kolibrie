@@ -198,7 +198,6 @@ RULE { ?a :heard ?b } WHERE { ?a :said ?b . ?y :claims <<( ?b :p ?a )>> }";
 /// Rules matching triple terms keep up with random changes, checked against a fresh run each step
 #[test]
 fn triple_term_patterns_follow_random_base_changes() {
-    let set = parse_ruleset(CLAIMS, None).expect("parses");
     let mut lines = String::from("PREFIX : <http://example/>\n");
     for a in 0..4 {
         for b in 0..4 {
@@ -208,10 +207,37 @@ fn triple_term_patterns_follow_random_base_changes() {
             }
         }
     }
-    let data = n3::srl::parse_turtle(&lines, None)
-        .expect("data")
-        .statements;
-    for seed in 1..=8u64 {
+    follows_random_changes(CLAIMS, &lines, 8, 60);
+}
+
+const NEGATIONS: &str = "PREFIX : <http://example/>
+RULE { ?a :reach ?b } WHERE { ?a :edge ?b }
+RULE { ?a :reach ?c } WHERE { ?a :reach ?b . ?b :edge ?c }
+RULE { ?s :sink ?s } WHERE { ?s :node ?s NOT { ?s :edge ?t } }
+RULE { ?a :open ?b } WHERE { ?a :reach ?b NOT { ?a :blocked ?b } NOT { ?b :edge ?c FILTER(?c != ?a) } }
+RULE { ?a :far ?b } WHERE { ?a :reach ?b . ?b :sink ?b NOT { ?a :edge ?b } }
+RULE { ?a :far ?c } WHERE { ?a :far ?b . ?b :reach ?c }";
+
+/// Negations over lower strata are maintained, not recomputed, including ones with variables of
+/// their own and filters inside, checked against a fresh run each step
+#[test]
+fn negations_follow_random_base_changes() {
+    let mut lines = String::from("PREFIX : <http://example/>\n");
+    for a in 0..4 {
+        lines.push_str(&format!(":n{a} :node :n{a} .\n"));
+        for b in 0..4 {
+            lines.push_str(&format!(":n{a} :edge :n{b} .\n:n{a} :blocked :n{b} .\n"));
+        }
+    }
+    follows_random_changes(NEGATIONS, &lines, 12, 60);
+}
+
+/// Loads a random part of `data`, then applies random changes from it, comparing with a fresh
+/// run after each one; the rule set must be maintained incrementally
+fn follows_random_changes(rules: &str, data: &str, seeds: u64, steps_per_seed: usize) {
+    let set = parse_ruleset(rules, None).expect("parses");
+    let data = n3::srl::parse_turtle(data, None).expect("data").statements;
+    for seed in 1..=seeds {
         let mut reasoner = SrlReasoner::new();
         reasoner.pin_clock(CLOCK);
         let universe: Vec<Triple> = data
@@ -228,7 +254,7 @@ fn triple_term_patterns_follow_random_base_changes() {
         let mut maintained =
             SrlDredReasoner::new(reasoner, &set, Stratification::Spec).expect("maintains");
         assert!(maintained.is_incremental());
-        for step in 0..60 {
+        for step in 0..steps_per_seed {
             let mut pick = |count: usize| -> Vec<Triple> {
                 (0..steps.below(count))
                     .map(|_| universe[steps.below(universe.len())].clone())
