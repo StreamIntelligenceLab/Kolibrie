@@ -110,6 +110,23 @@ impl SrlDredReasoner {
                 });
             }
         }
+        let grouped = layers
+            .iter()
+            .map(|layer| {
+                if layer.once.is_empty() || !layer.general.is_empty() {
+                    return None;
+                }
+                let rules = layer
+                    .once
+                    .iter()
+                    .map(|&index| Grouped::of(index, &rules[index]))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(GroupedLayer {
+                    rules,
+                    support: HashMap::new(),
+                })
+            })
+            .collect();
         let mut engine = Engine {
             reasoner,
             rules,
@@ -117,6 +134,7 @@ impl SrlDredReasoner {
             run,
             data,
             layers,
+            grouped,
             error: None,
         };
         let dred = Dred::load(&mut engine, base);
@@ -378,7 +396,81 @@ struct Engine {
     run: Run,
     data: Vec<Triple>,
     layers: Vec<Layer>,
+    /// For each layer of `GROUP BY` rules alone, what each of their groups concludes
+    grouped: Vec<Option<GroupedLayer>>,
     error: Option<N3Error>,
+}
+
+/// A layer whose rules are all maintained group by group
+#[derive(Debug)]
+struct GroupedLayer {
+    rules: Vec<Grouped>,
+    /// How many groups of the layer's rules conclude each fact
+    support: HashMap<Triple, usize>,
+}
+
+/// A `GROUP BY` rule maintained group by group: its body is the group and filters after it, the
+/// group holds triple patterns and filters, and every key is a variable of one of its patterns
+#[derive(Debug)]
+struct Grouped {
+    rule: usize,
+    keys: Vec<String>,
+    /// The group's triple patterns, which every row matches
+    patterns: Vec<Atom>,
+    /// What each group concludes, by its key values; a group concluding nothing is left out
+    produced: HashMap<Vec<u32>, Vec<Triple>>,
+}
+
+impl Grouped {
+    fn of(rule: usize, compiled: &Compiled) -> Option<Self> {
+        if compiled.ground || compiled.head.iter().any(|atom| atom.has_exists()) {
+            return None;
+        }
+        let (
+            Step::Group {
+                keys, steps: inner, ..
+            },
+            rest,
+        ) = compiled.steps.split_first()?
+        else {
+            return None;
+        };
+        if !rest.iter().all(|step| matches!(step, Step::Filter(_))) {
+            return None;
+        }
+        // A group holds no negation; one with an assignment is recomputed whole
+        let mut patterns = Vec::new();
+        let mut bound = BTreeSet::new();
+        for step in inner {
+            match step {
+                Step::Match(atoms) => {
+                    for atom in atoms {
+                        atom.variables(&mut bound);
+                        patterns.push(atom.clone());
+                    }
+                }
+                Step::Filter(_) => {}
+                _ => return None,
+            }
+        }
+        if !keys.iter().all(|key| bound.contains(key)) {
+            return None;
+        }
+        Some(Grouped {
+            rule,
+            keys: keys.clone(),
+            patterns,
+            produced: HashMap::new(),
+        })
+    }
+
+    /// The key values of a solution, when it binds every key
+    fn key_of(&self, binding: &Binding) -> Option<Vec<u32>> {
+        self.keys
+            .iter()
+            .map(|key| binding.get(key).copied())
+            .collect()
+    }
 }
 
 impl Engine {
@@ -404,6 +496,73 @@ impl Engine {
             Collect::Record(seen) | Collect::Peek(seen) => seen,
             Collect::Off => HashSet::new(),
         }
+    }
+
+    /// What each group of a rule concludes over the store, by its key values: the group with
+    /// `key`, or every group
+    fn produce(
+        &mut self,
+        grouped: &Grouped,
+        key: Option<&[u32]>,
+    ) -> HashMap<Vec<u32>, Vec<Triple>> {
+        let start: Binding = key
+            .map(|key| {
+                grouped
+                    .keys
+                    .iter()
+                    .cloned()
+                    .zip(key.iter().copied())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rule = &self.rules[grouped.rule];
+        let solutions =
+            self.reasoner
+                .run_steps(&rule.steps, rule.ground, vec![start], None, &self.run);
+        let mut parts: HashMap<Vec<u32>, Vec<Binding>> = HashMap::new();
+        for solution in solutions {
+            if let Some(key) = grouped.key_of(&solution) {
+                parts.entry(key).or_default().push(solution);
+            }
+        }
+        let mut produced = HashMap::new();
+        for (key, part) in parts {
+            let facts = self.collecting(Collect::Peek(HashSet::new()), |engine| {
+                let index = grouped.rule;
+                engine
+                    .reasoner
+                    .fire(index, &engine.rules[index], part, &engine.run)
+            });
+            if !facts.is_empty() {
+                produced.insert(key, facts.into_iter().collect());
+            }
+        }
+        produced
+    }
+
+    /// The keys of the groups whose rows `delta` can change: every row matching a fact of it,
+    /// over the store as it is, which must hold both the old rows and the new
+    fn affected(&mut self, grouped: &Grouped, delta: &[Triple]) -> HashSet<Vec<u32>> {
+        let reasoner = &mut self.reasoner;
+        let mut matcher = reasoner.context.matcher(
+            &mut reasoner.store,
+            &reasoner.evaluation.index,
+            &reasoner.evaluation.sequence,
+        );
+        let mut keys = HashSet::new();
+        for atom in &grouped.patterns {
+            let seeds = matcher.solve(
+                std::slice::from_ref(atom),
+                Some((0, Delta::Facts(delta))),
+                Binding::new(),
+            );
+            for seed in seeds {
+                for row in matcher.solve(&grouped.patterns, None, seed) {
+                    keys.extend(grouped.key_of(&row));
+                }
+            }
+        }
+        keys
     }
 }
 
@@ -632,6 +791,22 @@ impl DredEngine for Engine {
             }
             return self.data.clone();
         }
+        if let Some(mut layer) = self.grouped[stratum].take() {
+            layer.support.clear();
+            let mut concluded = TripleSet::default();
+            for grouped in &mut layer.rules {
+                grouped.produced = self.produce(grouped, None);
+                for fact in grouped.produced.values().flatten() {
+                    *layer.support.entry(fact.clone()).or_insert(0) += 1;
+                    concluded.insert(fact.clone());
+                }
+            }
+            for fact in &concluded {
+                self.reasoner.evaluation.insert(fact.clone());
+            }
+            self.grouped[stratum] = Some(layer);
+            return concluded.into_iter().collect();
+        }
         let once = self.layers[stratum].once.clone();
         let general = self.layers[stratum].general.clone();
         self.collecting(Collect::Record(HashSet::new()), |engine| {
@@ -645,6 +820,71 @@ impl DredEngine for Engine {
         })
         .into_iter()
         .collect()
+    }
+
+    fn maintain_groups(
+        &mut self,
+        stratum: usize,
+        added: &[Triple],
+        removed: &[Triple],
+    ) -> Option<Change> {
+        let mut layer = self.grouped[stratum].take()?;
+        // Rows that held before the change are found with what left the store put back
+        let restored: Vec<Triple> = removed
+            .iter()
+            .filter(|fact| self.reasoner.evaluation.insert((*fact).clone()))
+            .cloned()
+            .collect();
+        let delta: Vec<Triple> = added.iter().chain(removed).cloned().collect();
+        let affected: Vec<HashSet<Vec<u32>>> = layer
+            .rules
+            .iter()
+            .map(|grouped| self.affected(grouped, &delta))
+            .collect();
+        for fact in &restored {
+            self.reasoner.evaluation.remove(fact);
+        }
+
+        // Whether each fact a regrouped group concludes, or concluded, had support before
+        let mut held: HashMap<Triple, bool> = HashMap::new();
+        let GroupedLayer { rules, support } = &mut layer;
+        for (grouped, keys) in rules.iter_mut().zip(affected) {
+            for key in keys {
+                let now = self
+                    .produce(grouped, Some(&key))
+                    .remove(&key)
+                    .unwrap_or_default();
+                for fact in grouped.produced.remove(&key).unwrap_or_default() {
+                    held.entry(fact.clone()).or_insert(true);
+                    if let Some(count) = support.get_mut(&fact) {
+                        *count -= 1;
+                        if *count == 0 {
+                            support.remove(&fact);
+                        }
+                    }
+                }
+                for fact in &now {
+                    held.entry(fact.clone())
+                        .or_insert_with(|| support.contains_key(fact));
+                    *support.entry(fact.clone()).or_insert(0) += 1;
+                }
+                if !now.is_empty() {
+                    grouped.produced.insert(key, now);
+                }
+            }
+        }
+        let mut change = Change::default();
+        for (fact, before) in held {
+            match (before, support.contains_key(&fact)) {
+                (false, true) => change.added.push(fact),
+                (true, false) => change.removed.push(fact),
+                _ => {}
+            }
+        }
+        change.added.sort();
+        change.removed.sort();
+        self.grouped[stratum] = Some(layer);
+        Some(change)
     }
 
     fn contains(&self, fact: &Triple) -> bool {

@@ -81,6 +81,22 @@ pub trait DredEngine {
     /// conclusion its rules reach, including those already stored
     fn recompute(&mut self, stratum: usize) -> Vec<Triple>;
 
+    /// Brings a stratum that is not monotone up to date without recomputing it, after `added`
+    /// entered the store and `removed` left it, by recomputing only the groups of its
+    /// aggregates those facts can change
+    ///
+    /// Returns what the stratum now concludes that it did not, and what it no longer concludes,
+    /// without touching the store; `None` has the stratum recomputed instead. Only a stratum
+    /// that reads nothing it derives itself can be maintained this way.
+    fn maintain_groups(
+        &mut self,
+        _stratum: usize,
+        _added: &[Triple],
+        _removed: &[Triple],
+    ) -> Option<Change> {
+        None
+    }
+
     /// Whether the store holds `fact`
     fn contains(&self, fact: &Triple) -> bool;
 
@@ -282,7 +298,7 @@ impl Dred {
             }
             if engine.is_monotone(stratum) && !base_read {
                 self.forward_backward_forward(engine, stratum, own, &mut suspects, &mut net);
-            } else {
+            } else if base_read || !self.regroup(engine, stratum, &mut suspects, &mut net) {
                 self.recompute(engine, stratum, &mut suspects, &mut net);
             }
         }
@@ -635,6 +651,36 @@ impl Dred {
             .all(|premise| self.premise_holds(premise, stratum, proof))
     }
 
+    /// Brings a stratum up to date group by group when the engine can, returning whether it did
+    ///
+    /// Its suspects need no check: the stratum reads nothing it derives, so its claims rest on
+    /// lower strata alone, and the engine's groups already say which still hold.
+    fn regroup(
+        &mut self,
+        engine: &mut impl DredEngine,
+        stratum: usize,
+        suspects: &mut [TripleSet],
+        net: &mut Net,
+    ) -> bool {
+        let added: Vec<Triple> = net.added.iter().cloned().collect();
+        let removed: Vec<Triple> = net.removed.iter().cloned().collect();
+        let Some(change) = engine.maintain_groups(stratum, &added, &removed) else {
+            return false;
+        };
+        for fact in change.removed {
+            if self.disown(&fact, stratum, suspects) && engine.remove(&fact) {
+                net.remove(&fact);
+            }
+        }
+        for fact in change.added {
+            self.own(&fact, stratum);
+            if engine.insert(&fact) {
+                net.add(&fact);
+            }
+        }
+        true
+    }
+
     fn recompute(
         &mut self,
         engine: &mut impl DredEngine,
@@ -780,6 +826,11 @@ mod tests {
         store: TripleSet,
         /// Whether strata with negation are maintained rather than recomputed
         maintains_negation: bool,
+        /// Whether strata that do not read themselves are maintained by
+        /// [`DredEngine::maintain_groups`], each its own single group
+        maintains_groups: bool,
+        /// What each stratum concluded when last brought up to date
+        concluded: Vec<TripleSet>,
     }
 
     fn atom(id: u32) -> Triple {
@@ -799,12 +850,24 @@ mod tests {
     }
 
     impl Toy {
-        fn new(strata: Vec<Vec<Rule>>, maintains_negation: bool) -> Self {
+        fn new(strata: Vec<Vec<Rule>>, maintains_negation: bool, maintains_groups: bool) -> Self {
             Toy {
+                concluded: vec![TripleSet::default(); strata.len()],
                 strata,
                 store: TripleSet::default(),
                 maintains_negation,
+                maintains_groups,
             }
+        }
+
+        fn reads_itself(&self, stratum: usize) -> bool {
+            let rules = &self.strata[stratum];
+            rules.iter().any(|r| {
+                r.positive
+                    .iter()
+                    .chain(&r.negative)
+                    .any(|a| rules.iter().any(|h| h.head == *a))
+            })
         }
 
         fn holds(&self, rule: &Rule) -> bool {
@@ -907,9 +970,31 @@ mod tests {
                     concluded.insert(fact);
                 }
                 if concluded.len() == before {
+                    self.concluded[stratum] = concluded.clone();
                     return concluded.into_iter().collect();
                 }
             }
+        }
+
+        fn maintain_groups(
+            &mut self,
+            stratum: usize,
+            _added: &[Triple],
+            _removed: &[Triple],
+        ) -> Option<Change> {
+            if !self.maintains_groups || self.reads_itself(stratum) {
+                return None;
+            }
+            let now: TripleSet = self.strata[stratum]
+                .iter()
+                .filter(|r| self.holds(r))
+                .map(|r| atom(r.head))
+                .collect();
+            let before = std::mem::replace(&mut self.concluded[stratum], now.clone());
+            Some(Change {
+                added: now.difference(&before).cloned().collect(),
+                removed: before.difference(&now).cloned().collect(),
+            })
         }
 
         fn contains(&self, fact: &Triple) -> bool {
@@ -941,20 +1026,23 @@ mod tests {
     ) {
         for budget in [None, Some(1), Some(0)] {
             for maintains_negation in [true, false] {
-                check_each_step_budget(program, initial, steps, cutoff, budget, maintains_negation);
+                for maintains_groups in [true, false] {
+                    let engine = || Toy::new(program(), maintains_negation, maintains_groups);
+                    check_each_step_budget(program, &engine, initial, steps, cutoff, budget);
+                }
             }
         }
     }
 
     fn check_each_step_budget(
         program: Program,
+        engine: &dyn Fn() -> Toy,
         initial: &[u32],
         steps: &[(&[u32], &[u32])],
         cutoff: Option<(f64, usize)>,
         budget: Option<usize>,
-        maintains_negation: bool,
     ) {
-        let mut engine = Toy::new(program(), maintains_negation);
+        let mut engine = engine();
         let mut dred = Dred::load(&mut engine, initial.iter().map(|a| atom(*a)));
         if let Some((share, floor)) = cutoff {
             dred.set_overdeletion_cutoff(share, floor);
@@ -964,7 +1052,7 @@ mod tests {
             let insert: Vec<Triple> = insert.iter().map(|a| atom(*a)).collect();
             let delete: Vec<Triple> = delete.iter().map(|a| atom(*a)).collect();
             dred.maintain(&mut engine, &insert, &delete);
-            let mut fresh_engine = Toy::new(program(), false);
+            let mut fresh_engine = Toy::new(program(), false, false);
             let fresh = Dred::load(&mut fresh_engine, dred.base().iter().cloned());
             assert_eq!(
                 engine.store,

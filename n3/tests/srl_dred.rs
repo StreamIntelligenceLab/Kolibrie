@@ -232,6 +232,39 @@ fn negations_follow_random_base_changes() {
     follows_random_changes(NEGATIONS, &lines, 12, 60);
 }
 
+const GROUPS: &str = "PREFIX : <http://example/>
+RULE { ?a :reach ?b } WHERE { ?a :edge ?b }
+RULE { ?a :reach ?c } WHERE { ?a :reach ?b . ?b :edge ?c }
+RULE { ?a :out ?n } WHERE { GROUP BY ?a { ?a :reach ?b } [ ?n := COUNT(*) ] }
+RULE { ?a :kinds ?n } WHERE { GROUP BY ?a { ?a :edge ?b . ?b :w ?x } [ ?n := COUNT(DISTINCT ?x) ] }
+RULE { ?a :lo ?m ; :hi ?h ; :sum ?t } WHERE {
+  GROUP BY ?a { ?a :edge ?b . ?b :w ?x FILTER(?x != 2) } [ ?m := MIN(?x) , ?h := MAX(?x) , ?t := SUM(?x) ]
+}
+RULE { ?a :free ?n } WHERE { GROUP BY ?a { ?a :edge ?b } [ ?n := COUNT(*) ] FILTER(?n < 4) }
+RULE { ?d :busy true } WHERE { GROUP BY ?d { ?d :edge ?x } [ ?n := COUNT(*) ] FILTER(?n >= 2) }
+RULE { ?d :busy true } WHERE { GROUP BY ?d { ?x :edge ?d } [ ?n := COUNT(*) ] FILTER(?n >= 2) }
+RULE { :all :edges ?n } WHERE { GROUP { ?a :edge ?b } [ ?n := COUNT(*) ] }
+RULE { ?a :hub true } WHERE { ?a :out ?n FILTER(?n >= 3) }";
+
+/// Aggregates are maintained group by group: groups that empty out and come back, minimums and
+/// maximums whose value is deleted, filters inside and after a group, two rules concluding the
+/// same triple and a rule reading a group's result, checked against a fresh run each step
+#[test]
+fn groups_follow_random_base_changes() {
+    let mut lines = String::from("PREFIX : <http://example/>\n");
+    for a in 0..4 {
+        lines.push_str(&format!(
+            ":n{a} :w {} .\n:n{a} :w {} .\n",
+            a + 1,
+            (a * 2) % 3 + 1
+        ));
+        for b in 0..4 {
+            lines.push_str(&format!(":n{a} :edge :n{b} .\n"));
+        }
+    }
+    follows_random_changes(GROUPS, &lines, 12, 60);
+}
+
 /// Loads a random part of `data`, then applies random changes from it, comparing with a fresh
 /// run after each one; the rule set must be maintained incrementally
 fn follows_random_changes(rules: &str, data: &str, seeds: u64, steps_per_seed: usize) {
