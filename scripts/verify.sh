@@ -77,6 +77,18 @@ else
   fail=1
 fi
 
+# Every version number matches the newest `changes.txt` heading. A branch was merged
+# with its changes under a new heading and every crate and Python project still on
+# the previous version, twice; nothing else here reads a version, so the miss only
+# surfaced at release. A pure source read, like the module graph check.
+phase "versions"
+if python3 scripts/version_check.py > "$OUT/versions.log" 2>&1; then
+  cat "$OUT/versions.log"
+else
+  cat "$OUT/versions.log"
+  fail=1
+fi
+
 # Mirrors the blocking `rustdoc` CI job exactly, including the deny flag: a broken
 # intra-doc link fails there even though `missing_docs` is only a warning. Not in the
 # loop above because RUSTDOCFLAGS contains a space and would not survive its word
