@@ -22,6 +22,7 @@
 mod dataset;
 mod entailment;
 mod extensions;
+mod maintained;
 mod parse_n3;
 mod parse_ntriples;
 mod parse_rdf_xml;
@@ -33,6 +34,7 @@ mod terms;
 #[cfg(test)]
 mod tests;
 
+pub use maintained::{Entailment, EntailmentError};
 pub use planning_stats::{PlanningStatsPolicy, PlanningStatsSnapshot};
 pub(crate) use terms::reencode_term_id;
 pub use terms::{DictionaryMut, DictionaryRef, QuotedTriplesMut, QuotedTriplesRef};
@@ -74,6 +76,7 @@ pub struct KolibrieDB {
     pub(crate) quoted_triple_store: Arc<RwLock<QuotedTripleStore>>,
     implicit_neural_materialization: bool,
     training_seed: Option<u64>,
+    entailment: Option<Box<maintained::Maintained>>,
 }
 
 impl KolibrieDB {
@@ -109,6 +112,7 @@ impl KolibrieDB {
             quoted_triple_store: Arc::new(RwLock::new(QuotedTripleStore::new())),
             implicit_neural_materialization: true,
             training_seed: None,
+            entailment: None,
         }
     }
 }

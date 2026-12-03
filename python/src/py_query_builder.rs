@@ -208,6 +208,60 @@ impl PyKolibrieDB {
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
+    /// Keeps what a rule set entails in the default graph up to date as triples are added and
+    /// removed, maintained before the next query; `language` is `"srl"` (SPARQL 1.2 RL, the
+    /// default) or `"n3"`, and `strategy` stratifies SPARQL 1.2 RL as `"spec"` or `"chains"`
+    #[pyo3(signature = (rules, language = "srl", strategy = "spec"))]
+    fn set_entailment(&self, rules: &str, language: &str, strategy: &str) -> PyResult<()> {
+        let entailment = match language {
+            "srl" => {
+                let stratification = match strategy {
+                    "spec" => n3::srl::Stratification::Spec,
+                    "chains" => n3::srl::Stratification::Chains,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unknown strategy {other:?}: use \"spec\" or \"chains\""
+                        )))
+                    }
+                };
+                let set = n3::srl::parse_ruleset(rules, None)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+                kolibrie_core::database::Entailment::SparqlRl(set, stratification)
+            }
+            "n3" => kolibrie_core::database::Entailment::N3(
+                n3::parse_document(rules, None)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
+            ),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown rule language {other:?}: use \"srl\" or \"n3\""
+                )))
+            }
+        };
+        let mut db = locked(&self.db, "database")?;
+        db.set_entailment(entailment)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Brings the entailed triples up to date now, returning how many were added and removed
+    fn maintain_entailment(&self) -> PyResult<(usize, usize)> {
+        let mut db = locked(&self.db, "database")?;
+        db.maintain_entailment()
+            .map(|change| (change.added.len(), change.removed.len()))
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Removes the entailed triples that are not also data and stops keeping them
+    fn clear_entailment(&self) -> PyResult<()> {
+        locked(&self.db, "database")?.clear_entailment();
+        Ok(())
+    }
+
+    /// Whether an entailment is kept up to date
+    fn has_entailment(&self) -> PyResult<bool> {
+        Ok(locked(&self.db, "database")?.has_entailment())
+    }
+
     /// Execute INSERT/DELETE DATA or a template-based INSERT/DELETE WHERE
     fn update(&self, update: &str) -> PyResult<()> {
         let mut db = locked(&self.db, "database")?;

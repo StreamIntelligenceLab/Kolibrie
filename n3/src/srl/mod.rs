@@ -25,4 +25,5 @@ pub mod windows;
 pub use crate::parser::srl::{parse_ruleset, parse_ruleset_with_windows, parse_turtle};
 pub use crate::syntax::srl::RuleSet;
 pub use analyze::Stratification;
+pub use engine::dred::SrlDredReasoner;
 pub use engine::SrlReasoner;

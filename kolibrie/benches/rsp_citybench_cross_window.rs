@@ -1,7 +1,7 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kolibrie::rsp_engine::{
     CrossWindowReasoningMode, OperationMode, QueryExecutionMode, RSPBuilder, RSPEngine,
-    ResultConsumer, SimpleR2R,
+    ResultConsumer, SimpleR2R, WindowReasoningMode,
 };
 use shared::triple::Triple;
 use std::collections::BTreeSet;
@@ -70,7 +70,7 @@ const IDLE_CROSS_WINDOW_RULES: &str = r#"
 #[derive(Clone, Copy, Debug)]
 enum Reasoning {
     None,
-    PerWindow,
+    PerWindow(WindowReasoningMode),
     CrossWindow(CrossWindowReasoningMode),
     IdleCrossWindow(CrossWindowReasoningMode),
 }
@@ -99,7 +99,9 @@ fn make_engine(
     let builder = RSPBuilder::new().add_rsp_ql_query(RSP_QUERY);
     let builder = match reasoning {
         Reasoning::None => builder,
-        Reasoning::PerWindow => builder.add_rules(PER_WINDOW_RULES),
+        Reasoning::PerWindow(mode) => builder
+            .add_rules(PER_WINDOW_RULES)
+            .set_window_reasoning_mode(mode),
         Reasoning::CrossWindow(mode) => builder
             .add_cross_window_rules(CROSS_WINDOW_RULES)
             .set_cross_window_reasoning_mode(mode),
@@ -249,6 +251,8 @@ fn assert_same_rsp_output(size: usize, ratio: usize) {
     let naive = run_rsp_scenario(CrossWindowReasoningMode::Naive, size, ratio);
     let incremental = run_rsp_scenario(CrossWindowReasoningMode::Incremental, size, ratio);
     assert_eq!(naive, incremental);
+    let dred = run_rsp_scenario(CrossWindowReasoningMode::Dred, size, ratio);
+    assert_eq!(naive, dred);
 }
 
 fn bench_rsp_citybench_cross_window(c: &mut Criterion) {
@@ -307,6 +311,28 @@ fn bench_rsp_citybench_cross_window(c: &mut Criterion) {
                     );
                 },
             );
+
+            group.bench_with_input(
+                BenchmarkId::new("rsp_dred_sds_plus", &label),
+                &(size, ratio),
+                |b, &(size, ratio)| {
+                    b.iter_batched(
+                        || {
+                            prepare_engine_for_update(
+                                Reasoning::CrossWindow(CrossWindowReasoningMode::Dred),
+                                size,
+                                ratio,
+                            )
+                        },
+                        |(mut engine, results, updates)| {
+                            feed_events(&mut engine, black_box(&updates));
+                            engine.stop();
+                            black_box(results.lock().unwrap().len())
+                        },
+                        criterion::BatchSize::SmallInput,
+                    );
+                },
+            );
         }
     }
 
@@ -321,7 +347,18 @@ fn bench_rsp_reasoning_paths(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(8));
     let paths = [
         ("no_rules", Reasoning::None),
-        ("per_window_rules", Reasoning::PerWindow),
+        (
+            "per_window_rules",
+            Reasoning::PerWindow(WindowReasoningMode::FromScratch),
+        ),
+        (
+            "per_window_rules_dred",
+            Reasoning::PerWindow(WindowReasoningMode::Dred),
+        ),
+        (
+            "per_window_rules_expiration_time",
+            Reasoning::PerWindow(WindowReasoningMode::ExpirationTime),
+        ),
         (
             "idle_sds_plus_naive",
             Reasoning::IdleCrossWindow(CrossWindowReasoningMode::Naive),
@@ -337,6 +374,14 @@ fn bench_rsp_reasoning_paths(c: &mut Criterion) {
         (
             "sds_plus_incremental",
             Reasoning::CrossWindow(CrossWindowReasoningMode::Incremental),
+        ),
+        (
+            "idle_sds_plus_dred",
+            Reasoning::IdleCrossWindow(CrossWindowReasoningMode::Dred),
+        ),
+        (
+            "sds_plus_dred",
+            Reasoning::CrossWindow(CrossWindowReasoningMode::Dred),
         ),
     ];
     for &size in &[1_000, 10_000] {

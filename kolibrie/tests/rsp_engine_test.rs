@@ -1922,6 +1922,16 @@ fn rsp_incremental_cross_window_reasoning_matches_naive_over_time() {
     assert_eq!(naive, incremental);
 }
 
+/// Delete-and-rederive cross-window reasoning reports the same rows as naive reasoning, report by
+/// report
+#[test]
+fn rsp_dred_cross_window_reasoning_matches_naive_over_time() {
+    let naive = sliding_cross_window_reports(CrossWindowReasoningMode::Naive);
+    let dred = sliding_cross_window_reports(CrossWindowReasoningMode::Dred);
+    assert!(naive.iter().any(|rows| !rows.is_empty()));
+    assert_eq!(naive, dred);
+}
+
 /// A SPARQL rule with WINDOW blocks runs as cross-window reasoning: block triples read their
 /// window, a FILTER inside a block applies, plain triples read static data, and a CONSTRUCT
 /// WINDOW block puts the conclusion where the query reads it

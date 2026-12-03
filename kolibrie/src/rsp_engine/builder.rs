@@ -20,7 +20,7 @@ use crate::rsp_engine::cross_window_rules::{
 };
 use crate::rsp_engine::{
     CrossWindowReasoningMode, OperationMode, OutputStage, QueryExecutionMode, RSPEngine,
-    RSPQueryPlan, RSPWindow, ResultConsumer, SrlProofLog,
+    RSPQueryPlan, RSPWindow, ResultConsumer, SrlProofLog, WindowReasoningMode,
 };
 use crate::streamertail_optimizer::{
     build_logical_plan, build_logical_plan_from_group, condition_from_filter_with_resolver,
@@ -140,6 +140,7 @@ pub struct RSPBuilder<'a, I, O> {
     sparql_rules: Vec<String>,
     cross_window_rules: Option<&'a str>,
     cross_window_reasoning_mode: Option<CrossWindowReasoningMode>,
+    window_reasoning_mode: WindowReasoningMode,
     srl_rules: Option<&'a str>,
     srl_stratification: Stratification,
     srl_proofs: bool,
@@ -165,6 +166,7 @@ impl<I, O> Debug for RSPBuilder<'_, I, O> {
                 "cross_window_reasoning_mode",
                 &self.cross_window_reasoning_mode,
             )
+            .field("window_reasoning_mode", &self.window_reasoning_mode)
             .finish_non_exhaustive()
     }
 }
@@ -190,6 +192,7 @@ where
             sparql_rules: Vec::new(),
             cross_window_rules: None,
             cross_window_reasoning_mode: None,
+            window_reasoning_mode: WindowReasoningMode::FromScratch,
             srl_rules: None,
             srl_stratification: Stratification::Spec,
             srl_proofs: false,
@@ -265,6 +268,13 @@ where
         mode: CrossWindowReasoningMode,
     ) -> RSPBuilder<'a, I, O> {
         self.cross_window_reasoning_mode = Some(mode);
+        self
+    }
+
+    /// Chooses how rules over each window's content, those without `WINDOW` blocks, are
+    /// evaluated as the window slides; from scratch on every firing unless set
+    pub fn set_window_reasoning_mode(mut self, mode: WindowReasoningMode) -> RSPBuilder<'a, I, O> {
+        self.window_reasoning_mode = mode;
         self
     }
 
@@ -548,6 +558,14 @@ where
             );
         }
 
+        if cross_window && self.window_reasoning_mode != WindowReasoningMode::FromScratch {
+            return Err(
+                "the window reasoning mode applies to rules over each window's content; \
+                 cross-window rules take CrossWindowReasoningMode instead"
+                    .to_string(),
+            );
+        }
+
         if cross_window {
             if TypeId::of::<I>() != TypeId::of::<Triple>() {
                 return Err(
@@ -596,9 +614,10 @@ where
             cross_window_srl,
             self.cross_window_reasoning_mode,
         )
-        .map(|mut engine| {
+        .and_then(|mut engine| {
             engine.srl_proof_log = proof_log;
-            engine
+            engine.set_window_reasoning(self.window_reasoning_mode)?;
+            Ok(engine)
         })
     }
 }
