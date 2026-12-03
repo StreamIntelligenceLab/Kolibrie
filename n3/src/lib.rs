@@ -12,6 +12,7 @@
 
 pub mod builtins;
 pub mod canon;
+pub mod dred;
 pub mod error;
 mod lexer;
 pub mod lists;
@@ -30,6 +31,7 @@ pub mod syntax;
 pub mod terms;
 pub mod time;
 
+pub use dred::N3DredReasoner;
 pub use error::N3Error;
 pub use parser::{parse_document, parse_message_log, parse_rdf_star, parse_trig};
 pub use reasoner::N3Reasoner;

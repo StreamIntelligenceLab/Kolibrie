@@ -57,7 +57,8 @@ impl KolibrieDB {
         let stored = reasoner.fact_count();
         let entailed = adopted.and_then(|()| entail(&mut reasoner, document));
         let new = reasoner.facts_since(stored);
-        let triples = entailed.map(|()| Storable::new(&mut reasoner.store).triples(&new));
+        let triples = entailed
+            .map(|()| Storable::new(&mut reasoner.store, &mut Rewrites::new()).triples(&new));
         let mut index = reasoner.take_facts();
         *terms = std::mem::take(&mut reasoner.store.dictionary);
         drop(terms);
@@ -164,7 +165,7 @@ impl KolibrieDB {
         let new = reasoner.inferred().to_vec();
         let written = proved.then(|| reasoner.proof());
         let triples = ran.map(|()| {
-            Storable::new(&mut reasoner.store)
+            Storable::new(&mut reasoner.store, &mut Rewrites::new())
                 .with_triple_terms(&mut quoted)
                 .triples(&new)
         });
@@ -194,26 +195,13 @@ impl KolibrieDB {
 
 /// Rewrites every default-graph triple holding a stored triple term to hold the reasoner's
 /// formula for it, returning each stored triple with its rewrite
-fn triple_terms_as_formulas(
+pub(super) fn triple_terms_as_formulas(
     index: &mut DatasetIndex,
     store: &mut TermStore,
     quoted: &QuotedTripleStore,
 ) -> Vec<(Triple, Triple)> {
     if quoted.is_empty() {
         return Vec::new();
-    }
-    fn formula(id: u32, store: &mut TermStore, quoted: &QuotedTripleStore) -> u32 {
-        match quoted.decode(id) {
-            Some((s, p, o)) if is_quoted_triple_id(id) => {
-                let triple = Triple {
-                    subject: formula(s, store, quoted),
-                    predicate: formula(p, store, quoted),
-                    object: formula(o, store, quoted),
-                };
-                store.formula(vec![triple])
-            }
-            _ => id,
-        }
     }
     let holding: Vec<Triple> = index
         .query(None, None, None)
@@ -227,16 +215,38 @@ fn triple_terms_as_formulas(
     holding
         .into_iter()
         .map(|stored| {
-            let read = Triple {
-                subject: formula(stored.subject, store, quoted),
-                predicate: formula(stored.predicate, store, quoted),
-                object: formula(stored.object, store, quoted),
-            };
+            let read = as_formulas(&stored, store, quoted);
             index.delete_triple(&stored);
             index.insert_triple(&read);
             (stored, read)
         })
         .collect()
+}
+
+/// A stored triple with each triple term in it read as the reasoner's formula for it
+pub(super) fn as_formulas(
+    stored: &Triple,
+    store: &mut TermStore,
+    quoted: &QuotedTripleStore,
+) -> Triple {
+    fn formula(id: u32, store: &mut TermStore, quoted: &QuotedTripleStore) -> u32 {
+        match quoted.decode(id) {
+            Some((s, p, o)) if is_quoted_triple_id(id) => {
+                let triple = Triple {
+                    subject: formula(s, store, quoted),
+                    predicate: formula(p, store, quoted),
+                    object: formula(o, store, quoted),
+                };
+                store.formula(vec![triple])
+            }
+            _ => id,
+        }
+    }
+    Triple {
+        subject: formula(stored.subject, store, quoted),
+        predicate: formula(stored.predicate, store, quoted),
+        object: formula(stored.object, store, quoted),
+    }
 }
 
 /// Loads the document and saturates, refusing rules a store cannot honour
@@ -264,38 +274,55 @@ fn refuse_unstorable(reasoner: &N3Reasoner) -> Result<(), N3Error> {
     }
 }
 
+/// How reasoner terms were rewritten for the store, kept so later rewrites agree with earlier ones
+#[derive(Debug, Clone)]
+pub(super) struct Rewrites {
+    scope: u64,
+    rewritten: HashMap<u32, u32>,
+    /// The chain triples each list term was stored as, its items' chains included
+    chains: HashMap<u32, Vec<Triple>>,
+    lists: usize,
+}
+
+impl Rewrites {
+    pub(super) fn new() -> Self {
+        Rewrites {
+            scope: rdf_term::next_document_scope(),
+            rewritten: HashMap::new(),
+            chains: HashMap::new(),
+            lists: 0,
+        }
+    }
+}
+
 /// Rewrites reasoner facts into triples the store can hold
-struct Storable<'a> {
+pub(super) struct Storable<'a> {
     store: &'a mut TermStore,
     /// Where a one-triple formula is stored as a triple term; without it such a fact is left out
     triple_terms: Option<&'a mut QuotedTripleStore>,
-    scope: u64,
-    rewritten: HashMap<u32, u32>,
-    lists: usize,
+    rewrites: &'a mut Rewrites,
     out: Vec<Triple>,
 }
 
 impl<'a> Storable<'a> {
-    fn new(store: &'a mut TermStore) -> Self {
+    pub(super) fn new(store: &'a mut TermStore, rewrites: &'a mut Rewrites) -> Self {
         Storable {
             store,
             triple_terms: None,
-            scope: rdf_term::next_document_scope(),
-            rewritten: HashMap::new(),
-            lists: 0,
+            rewrites,
             out: Vec::new(),
         }
     }
 
     /// Stores one-triple formulas as triple terms in `quoted`, as SPARQL 1.2 RL means them
-    fn with_triple_terms(mut self, quoted: &'a mut QuotedTripleStore) -> Self {
+    pub(super) fn with_triple_terms(mut self, quoted: &'a mut QuotedTripleStore) -> Self {
         self.triple_terms = Some(quoted);
         self
     }
 
     /// `facts` with lists as `rdf:first`/`rdf:rest` chains, each chain before its first use,
     /// leaving out every fact with a formula or a variable in it
-    fn triples(mut self, facts: &[Triple]) -> Vec<Triple> {
+    pub(super) fn triples(mut self, facts: &[Triple]) -> Vec<Triple> {
         for fact in facts {
             let terms = [fact.subject, fact.predicate, fact.object].map(|id| self.term(id));
             if let [Some(subject), Some(predicate), Some(object)] = terms {
@@ -311,20 +338,26 @@ impl<'a> Storable<'a> {
 
     /// The id `id` is stored as, or `None` for a term no RDF triple can hold
     fn term(&mut self, id: u32) -> Option<u32> {
-        if let Some(&done) = self.rewritten.get(&id) {
+        if let Some(&done) = self.rewrites.rewritten.get(&id) {
+            if let Some(chain) = self.rewrites.chains.get(&id) {
+                self.out.extend(chain.iter().cloned());
+            }
             return Some(done);
         }
         let stored = match self.store.compound(id) {
             None => match self.store.dictionary.decode(id) {
                 Some(spelling) if spelling.starts_with(WITNESS) => {
-                    let label = rdf_term::spell_blank_node(&spelling[2..], self.scope);
+                    let label = rdf_term::spell_blank_node(&spelling[2..], self.rewrites.scope);
                     self.store.dictionary.encode(&label)
                 }
                 _ => id,
             },
             Some(Compound::List(items)) => {
                 let items = items.clone();
-                self.list(&items)?
+                let start = self.out.len();
+                let head = self.list(&items)?;
+                self.rewrites.chains.insert(id, self.out[start..].to_vec());
+                head
             }
             Some(Compound::Formula(triples))
                 if triples.len() == 1 && self.triple_terms.is_some() =>
@@ -337,7 +370,7 @@ impl<'a> Storable<'a> {
             }
             Some(Compound::Formula(_) | Compound::Var(_) | Compound::Logic(_)) => return None,
         };
-        self.rewritten.insert(id, stored);
+        self.rewrites.rewritten.insert(id, stored);
         Some(stored)
     }
 
@@ -352,8 +385,11 @@ impl<'a> Storable<'a> {
         let mut tail = self.store.dictionary.encode(RDF_NIL);
         let mut chain = Vec::with_capacity(values.len() * 2);
         for value in values.into_iter().rev() {
-            self.lists += 1;
-            let label = rdf_term::spell_blank_node(&format!(".list{}", self.lists), self.scope);
+            self.rewrites.lists += 1;
+            let label = rdf_term::spell_blank_node(
+                &format!(".list{}", self.rewrites.lists),
+                self.rewrites.scope,
+            );
             let cell = self.store.dictionary.encode(&label);
             chain.push(Triple {
                 subject: cell,

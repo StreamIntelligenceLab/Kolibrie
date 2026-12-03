@@ -103,12 +103,13 @@ enum Reasoning {
     /// [`QUERY`] with [`RULES`], plain joins reasoned in this mode
     Datalog(CrossWindowReasoningMode),
     /// [`QUERY`] with [`FROM_SCRATCH_RULES`], which the N3 reasoner derives on every report
-    FromScratch,
+    /// unless the mode asks for delete and rederive
+    FromScratch(Option<CrossWindowReasoningMode>),
     /// [`QUERY`] with [`SRL_RULES`], reasoned in this mode
     Srl(CrossWindowReasoningMode),
     /// [`QUERY`] with [`SRL_FROM_SCRATCH_RULES`], which the SPARQL 1.2 RL engine derives on every
-    /// report
-    SrlFromScratch,
+    /// report unless the mode asks for delete and rederive
+    SrlFromScratch(Option<CrossWindowReasoningMode>),
 }
 
 const TICKS: usize = 14;
@@ -441,9 +442,9 @@ fn build(
     let (query, rules, srl) = match reasoning {
         Reasoning::None => (PLAIN_QUERY, "", None),
         Reasoning::Datalog(_) => (QUERY, RULES, None),
-        Reasoning::FromScratch => (QUERY, FROM_SCRATCH_RULES, None),
+        Reasoning::FromScratch(_) => (QUERY, FROM_SCRATCH_RULES, None),
         Reasoning::Srl(_) => (QUERY, "", Some(SRL_RULES)),
-        Reasoning::SrlFromScratch => (QUERY, "", Some(SRL_FROM_SCRATCH_RULES)),
+        Reasoning::SrlFromScratch(_) => (QUERY, "", Some(SRL_FROM_SCRATCH_RULES)),
     };
     let mut builder = RSPBuilder::new()
         .add_rsp_ql_query(query)
@@ -476,7 +477,8 @@ fn engine_rows(
 ) -> Vec<Vec<String>> {
     let mode = match reasoning {
         Reasoning::Datalog(mode) | Reasoning::Srl(mode) => Some(mode),
-        _ => None,
+        Reasoning::FromScratch(mode) | Reasoning::SrlFromScratch(mode) => mode,
+        Reasoning::None => None,
     };
     let (mut engine, results) = build(reasoning, operation_mode, mode).expect("builds");
     let mut reports = Vec::new();
@@ -551,6 +553,9 @@ const SINGLE: OperationMode = OperationMode::SingleThread;
 const MULTI: OperationMode = OperationMode::MultiThread;
 const NAIVE: Reasoning = Reasoning::Datalog(CrossWindowReasoningMode::Naive);
 const INCREMENTAL: Reasoning = Reasoning::Datalog(CrossWindowReasoningMode::Incremental);
+const DRED: Reasoning = Reasoning::Datalog(CrossWindowReasoningMode::Dred);
+const N3_DRED: Reasoning = Reasoning::FromScratch(Some(CrossWindowReasoningMode::Dred));
+const SRL_DRED: Reasoning = Reasoning::SrlFromScratch(Some(CrossWindowReasoningMode::Dred));
 
 /// A query joining windows with static data, without rules, reports after every static change
 /// what the oracle derives
@@ -573,12 +578,27 @@ fn incremental_cross_window_reasoning_follows_static_changes_like_the_oracle() {
     assert_matches_oracle(INCREMENTAL, SINGLE, 30);
 }
 
+/// Delete-and-rederive cross-window reasoning reports, after every static change, what reasoning
+/// from scratch over the windows and the current static data derives, for plain Datalog rules
+/// and for N3 and SPARQL 1.2 RL rules with negation alike
+#[test]
+fn dred_cross_window_reasoning_follows_static_changes_like_the_oracle() {
+    for reasoning in [
+        DRED,
+        N3_DRED,
+        SRL_DRED,
+        Reasoning::Srl(CrossWindowReasoningMode::Dred),
+    ] {
+        assert_matches_oracle(reasoning, SINGLE, 30);
+    }
+}
+
 /// Rules the N3 reasoner derives from scratch report, after every static change, what the
 /// oracle derives
 #[test]
 fn n3_cross_window_reasoning_follows_static_changes_like_the_oracle() {
     let incremental = build(
-        Reasoning::FromScratch,
+        Reasoning::FromScratch(None),
         SINGLE,
         Some(CrossWindowReasoningMode::Incremental),
     );
@@ -586,7 +606,7 @@ fn n3_cross_window_reasoning_follows_static_changes_like_the_oracle() {
         incremental.is_err(),
         "the rules must take the N3 path, which refuses incremental reasoning"
     );
-    assert_matches_oracle(Reasoning::FromScratch, SINGLE, 30);
+    assert_matches_oracle(Reasoning::FromScratch(None), SINGLE, 30);
 }
 
 /// SPARQL 1.2 RL rules of triple patterns only, reasoned incrementally or naively, report after
@@ -606,7 +626,7 @@ fn srl_cross_window_reasoning_follows_static_changes_like_the_oracle() {
 #[test]
 fn srl_from_scratch_reasoning_follows_static_changes_like_the_oracle() {
     let incremental = build(
-        Reasoning::SrlFromScratch,
+        Reasoning::SrlFromScratch(None),
         SINGLE,
         Some(CrossWindowReasoningMode::Incremental),
     );
@@ -614,7 +634,7 @@ fn srl_from_scratch_reasoning_follows_static_changes_like_the_oracle() {
         incremental.is_err(),
         "the rules must take the SPARQL 1.2 RL path, which refuses incremental reasoning"
     );
-    assert_matches_oracle(Reasoning::SrlFromScratch, SINGLE, 30);
+    assert_matches_oracle(Reasoning::SrlFromScratch(None), SINGLE, 30);
 }
 
 /// The coordinator thread re-evaluates the static join after every static change, as the
@@ -626,9 +646,12 @@ fn every_kind_of_reasoning_follows_static_changes_in_multi_threaded_mode() {
         Reasoning::None,
         NAIVE,
         INCREMENTAL,
-        Reasoning::FromScratch,
+        DRED,
+        Reasoning::FromScratch(None),
+        N3_DRED,
         srl_incremental,
-        Reasoning::SrlFromScratch,
+        Reasoning::SrlFromScratch(None),
+        SRL_DRED,
     ] {
         assert_matches_oracle(reasoning, MULTI, 8);
     }

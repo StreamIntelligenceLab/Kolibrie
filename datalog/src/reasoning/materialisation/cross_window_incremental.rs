@@ -124,6 +124,8 @@ pub struct IncrementalSdsPlus {
     annotated: HashMap<(usize, u32), u32>,
     local: HashMap<u32, Option<(usize, u32)>>,
     delta: Vec<Triple>,
+    /// Whether facts keep their own predicates, in a single component, instead of ones naming it
+    plain: bool,
 }
 
 impl std::fmt::Debug for IncrementalSdsPlus {
@@ -154,10 +156,23 @@ impl IncrementalSdsPlus {
             annotated: HashMap::new(),
             local: HashMap::new(),
             delta: Vec::new(),
+            plain: false,
+        }
+    }
+
+    /// An SDS+ of one component whose facts keep their own predicates, deriving with `rules`
+    /// written over those predicates
+    pub fn plain(rules: &[Rule], dict: &SharedTerms) -> Self {
+        Self {
+            plain: true,
+            ..Self::new(rules, dict, vec![String::new()])
         }
     }
 
     fn annotate(&mut self, component: usize, triple: &Triple) -> Triple {
+        if self.plain {
+            return triple.clone();
+        }
         let key = (component, triple.predicate);
         let predicate = match self.annotated.get(&key) {
             Some(&id) => id,
@@ -232,6 +247,13 @@ impl IncrementalSdsPlus {
     /// The live facts of each component, by component index, with their local predicates
     pub fn component_facts(&mut self) -> HashMap<usize, Vec<Triple>> {
         let mut facts: HashMap<usize, Vec<Triple>> = HashMap::new();
+        if self.plain {
+            let all = self.reasoner.dataset_index.query(None, None, None);
+            if !all.is_empty() {
+                facts.insert(0, all);
+            }
+            return facts;
+        }
         for fact in self.reasoner.dataset_index.query(None, None, None) {
             if let Some((component, predicate)) = self.component_of(fact.predicate) {
                 facts.entry(component).or_default().push(Triple {
@@ -256,6 +278,31 @@ mod tests {
             predicate,
             object,
         }
+    }
+
+    #[test]
+    fn a_plain_sds_plus_derives_over_unannotated_predicates_until_expiry() {
+        let dict = SharedTerms::new();
+        let var = |name: &str| shared::terms::Term::Variable(name.to_string());
+        let (_, reading, high) = dict.encode_triple("s", "reading", "high");
+        let rule = Rule {
+            premise: vec![(var("x"), shared::terms::Term::Constant(reading), var("y"))],
+            negative_premise: vec![],
+            conclusion: vec![(var("x"), shared::terms::Term::Constant(high), var("y"))],
+            filters: vec![],
+        };
+        let mut sds_plus = IncrementalSdsPlus::plain(&[rule], &dict);
+        let fact = triple(&dict, "s", "reading", "1");
+        let derived = triple(&dict, "s", "high", "1");
+        sds_plus.insert(0, &fact, 10);
+        sds_plus.advance(5);
+        let mut facts = sds_plus.component_facts().remove(&0).unwrap_or_default();
+        facts.sort();
+        let mut expected = vec![fact, derived];
+        expected.sort();
+        assert_eq!(facts, expected);
+        sds_plus.advance(10);
+        assert!(sds_plus.component_facts().is_empty());
     }
 
     #[test]

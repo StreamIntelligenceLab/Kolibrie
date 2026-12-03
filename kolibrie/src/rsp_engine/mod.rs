@@ -19,7 +19,7 @@ use shared::query::{Fallback, SyncPolicy};
 use shared::rule::Rule;
 use shared::term_encoder::SharedTerms;
 use shared::terms::{Term, TextBindings};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,7 @@ use std::time::Instant;
 #[cfg(test)]
 use std::{println as debug, println as error};
 
-use crate::database::KolibrieDB;
+use crate::database::{Entailment, KolibrieDB};
 use crate::execute_query::{execute_sparql_update, UpdateSummary};
 use crate::rule_execution::process_rule_definition;
 use crate::streamertail_optimizer::{
@@ -71,14 +71,17 @@ pub enum OperationMode {
 
 pub use crate::rsp::simple_r2r::SrlProof;
 pub(crate) use crate::rsp::simple_r2r::SrlProofLog;
+pub use crate::rsp::simple_r2r::WindowReasoningMode;
 
 /// How derived facts are maintained as windows advance
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrossWindowReasoningMode {
-    /// Maintain the derivation across firings, reusing what still holds
+    /// Maintain the derivation across firings by expiration time, for Datalog rules only
     Incremental,
     /// Re-derive from scratch each firing
     Naive,
+    /// Maintain the derivation across firings by delete and rederive, for any rules
+    Dred,
 }
 
 /// Window configuration extracted from parsed RSP-QL query
@@ -185,6 +188,14 @@ impl CrossWindowProgram {
 struct CrossWindowState {
     sds_plus: Option<IncrementalSdsPlus>,
     static_generation: Option<u64>,
+    dred: Option<DredSdsPlus>,
+}
+
+/// A store keeping what the cross-window rules entail, and the annotated facts it was last given
+#[derive(Debug)]
+struct DredSdsPlus {
+    db: KolibrieDB,
+    given: HashSet<Triple>,
 }
 
 /// Each window's latest content with per-triple timestamps, and the latest instant any of them
@@ -323,6 +334,20 @@ macro_rules! create_window_processor {
                 {
                     Ok(snapshot) => simple_r2r.set_live_seed_snapshot(snapshot),
                     Err(error) => error!("Unable to build live hybrid seed snapshot: {}", error),
+                }
+            }
+
+            if let Some(simple_r2r) = store.as_any_mut().downcast_mut::<SimpleR2R>() {
+                if simple_r2r.window_reasoning() != WindowReasoningMode::FromScratch {
+                    let items: Vec<(Triple, u64)> = content
+                        .iter_with_timestamps()
+                        .filter_map(|(item, event_ts)| {
+                            (item as &dyn std::any::Any)
+                                .downcast_ref::<Triple>()
+                                .map(|triple| (triple.clone(), event_ts as u64))
+                        })
+                        .collect();
+                    simple_r2r.enter_window(&$window_iri, items, valid_at);
                 }
             }
 
@@ -556,7 +581,8 @@ where
                             "cross-window rules use {reason}, which incremental \
                              (expiration-time) reasoning cannot maintain; leave the reasoning \
                              mode unset, or set CrossWindowReasoningMode::Naive, to derive \
-                             them again on every report"
+                             them again on every report, or CrossWindowReasoningMode::Dred, to \
+                             maintain them by delete and rederive"
                         ));
                     }
                     cross_window_program = CrossWindowProgram::N3(document);
@@ -585,7 +611,8 @@ where
                             "cross-window rules use {reason}, which incremental \
                              (expiration-time) reasoning cannot maintain; leave the reasoning \
                              mode unset, or set CrossWindowReasoningMode::Naive, to derive \
-                             them again on every report"
+                             them again on every report, or CrossWindowReasoningMode::Dred, to \
+                             maintain them by delete and rederive"
                         ));
                     }
                     let proofs = proofs.map(|log| SrlProofs {
@@ -616,13 +643,29 @@ where
                 }
             }
         }
-        // N3 rules are derived from scratch whatever the mode; plain Datalog defaults to
-        // incremental reasoning
-        let cross_window_reasoning_mode = match cross_window_program {
-            CrossWindowProgram::N3(_) | CrossWindowProgram::Srl(..) => {
+        // N3 and SPARQL 1.2 RL rules are derived from scratch unless delete and rederive is asked
+        // for; plain Datalog defaults to incremental reasoning
+        let cross_window_reasoning_mode = match (&cross_window_program, cross_window_reasoning_mode)
+        {
+            (CrossWindowProgram::Srl(_, _, Some(_)), Some(CrossWindowReasoningMode::Dred)) => {
+                return Err(
+                    "proofs of cross-window SPARQL 1.2 RL reasoning are written by \
+                            deriving from scratch on every report; leave the reasoning mode \
+                            unset, or set CrossWindowReasoningMode::Naive"
+                        .to_string(),
+                );
+            }
+            (CrossWindowProgram::N3(_) | CrossWindowProgram::Srl(..), Some(mode)) => {
+                if mode == CrossWindowReasoningMode::Dred {
+                    mode
+                } else {
+                    CrossWindowReasoningMode::Naive
+                }
+            }
+            (CrossWindowProgram::N3(_) | CrossWindowProgram::Srl(..), None) => {
                 CrossWindowReasoningMode::Naive
             }
-            _ => cross_window_reasoning_mode.unwrap_or(CrossWindowReasoningMode::Incremental),
+            (_, mode) => mode.unwrap_or(CrossWindowReasoningMode::Incremental),
         };
 
         if !triples.trim().is_empty() {
@@ -1139,6 +1182,30 @@ where
         }
     }
 
+    /// Chooses how the rules over each window's content are evaluated as the window slides
+    pub(crate) fn set_window_reasoning(&mut self, mode: WindowReasoningMode) -> Result<(), String> {
+        let sizes: HashMap<String, (u64, u64)> = self
+            .window_configs
+            .iter()
+            .map(|window| {
+                (
+                    window.window_iri.clone(),
+                    (window.width as u64, window.slide as u64),
+                )
+            })
+            .collect();
+        let mut store = self.r2r.lock().unwrap();
+        match store.as_any_mut().downcast_mut::<SimpleR2R>() {
+            Some(simple_r2r) => simple_r2r.set_window_reasoning(mode, sizes),
+            None if mode == WindowReasoningMode::FromScratch => Ok(()),
+            None => Err(
+                "window reasoning other than from scratch currently requires the \
+                         SimpleR2R operator"
+                    .to_string(),
+            ),
+        }
+    }
+
     /// Takes the proofs kept since the last call, oldest first, as
     /// [`RSPBuilder::enable_srl_proofs`] asks
     pub fn srl_proofs(&self) -> Vec<SrlProof> {
@@ -1559,6 +1626,58 @@ fn advance_sds_plus(
         .collect()
 }
 
+/// Each window's facts at `current_time`, kept by delete and rederive in a store that is given
+/// only how the annotated window contents and static data changed since the last report; a run
+/// that stops derives nothing, and starts again from scratch at the next report
+fn dred_sds_plus(
+    state: &mut CrossWindowState,
+    program: &CrossWindowProgram,
+    sds: &Sds,
+    dict: &SharedTerms,
+    current_time: u64,
+) -> HashMap<String, Vec<Triple>> {
+    let given: HashSet<Triple> = translate_sds_to_datalog(sds, dict, current_time)
+        .into_iter()
+        .map(|(triple, _expiry)| triple)
+        .collect();
+    if state.dred.is_none() {
+        let entailment = match program {
+            CrossWindowProgram::Datalog(rules) => Entailment::Datalog(rules.clone()),
+            CrossWindowProgram::N3(document) => Entailment::N3(document.clone()),
+            CrossWindowProgram::Srl(rules, stratification, _) => {
+                Entailment::SparqlRl(rules.clone(), *stratification)
+            }
+            CrossWindowProgram::None => return HashMap::new(),
+        };
+        let mut db = KolibrieDB::new();
+        db.adopt_terms(dict.clone());
+        if let Err(stopped) = db.set_entailment(entailment) {
+            error!("Cross-window reasoning derived nothing at {current_time}: {stopped}");
+            return translate_datalog_back(&Vec::from_iter(given), dict, sds);
+        }
+        state.dred = Some(DredSdsPlus {
+            db,
+            given: HashSet::new(),
+        });
+    }
+    let dred = state.dred.as_mut().expect("the store was created above");
+    for triple in dred.given.difference(&given) {
+        dred.db.delete_triple(triple);
+    }
+    for triple in given.difference(&dred.given) {
+        dred.db.add_triple(triple.clone());
+    }
+    dred.given = given;
+    if let Err(stopped) = dred.db.maintain_entailment() {
+        error!("Cross-window reasoning derived nothing at {current_time}: {stopped}");
+        let given: Vec<Triple> = dred.given.iter().cloned().collect();
+        state.dred = None;
+        return translate_datalog_back(&given, dict, sds);
+    }
+    let facts = dred.db.query_default_triples(None, None, None);
+    translate_datalog_back(&facts, dict, sds)
+}
+
 /// Each window's facts, derived from scratch at `current_time` by the N3 reasoner from the
 /// window contents and static data in `sds`; a run that stops, at an inference fuse or a limit,
 /// derives nothing, and the windows are reported as they are
@@ -1662,6 +1781,11 @@ fn emit_cross_window_results<O>(
     let latest = latest_contents.lock().unwrap().clone();
     let external_buckets = match (program, mode) {
         (CrossWindowProgram::None, _) => return,
+        (program, CrossWindowReasoningMode::Dred) => {
+            let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
+            let mut state = previous_sds_plus.lock().unwrap();
+            dred_sds_plus(&mut state, program, &sds, dict, latest.valid_at)
+        }
         (CrossWindowProgram::N3(document), _) => {
             let sds = build_cross_window_sds(window_configs, &latest.by_window, static_db, dict);
             n3_sds_plus(document, &sds, dict, latest.valid_at)

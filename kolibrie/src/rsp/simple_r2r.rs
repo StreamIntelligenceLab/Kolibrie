@@ -9,10 +9,12 @@
 
 //! A straightforward [`R2ROperator`] backed by a [`KolibrieDB`]
 
-use crate::database::KolibrieDB;
+use crate::database::{Entailment, KolibrieDB};
 use crate::rsp::r2r::{AsAnyMut, R2ROperator};
 use crate::streamertail_optimizer::{ExecutionEngine, PhysicalOperator};
+use datalog::cross_window_sds::WindowData;
 use datalog::parser_n3_logic::parse_n3_rule;
+use datalog::reasoning::materialisation::cross_window_incremental::IncrementalSdsPlus;
 use datalog::reasoning::Reasoner;
 use n3::srl::{RuleSet, Stratification};
 use shared::hybrid::{
@@ -21,7 +23,7 @@ use shared::hybrid::{
 };
 use shared::rule::Rule;
 use shared::triple::Triple;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(not(test))]
 use log::{debug, error};
@@ -42,6 +44,38 @@ pub struct SrlProof {
 
 /// Where the engine keeps proofs until [`crate::rsp_engine::RSPEngine::srl_proofs`] takes them
 pub(crate) type SrlProofLog = std::sync::Arc<std::sync::Mutex<Vec<SrlProof>>>;
+
+/// How the rules over each window's content are evaluated as the window slides
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowReasoningMode {
+    /// Derive everything again from each firing's content
+    #[default]
+    FromScratch,
+    /// Keep each window's derivation and maintain it by delete and rederive as its content
+    /// changes
+    Dred,
+    /// Keep each window's derivation and drop what expires as the window slides past the items
+    /// it rests on; for Datalog rules without negation only
+    ExpirationTime,
+}
+
+/// The window being fired: its name, its items with their times, and the instant it describes
+#[derive(Debug)]
+struct Firing {
+    window: String,
+    items: Vec<(Triple, u64)>,
+    valid_at: u64,
+}
+
+/// What one window keeps between its firings
+#[derive(Debug)]
+enum WindowDerivation {
+    /// Stores keeping what the Datalog rules, then the SPARQL 1.2 RL rule set, entail, each
+    /// with the triples it was last given
+    Dred(Vec<(KolibrieDB, HashSet<Triple>)>),
+    /// Facts with the time they expire
+    Expiration(Box<IncrementalSdsPlus>),
+}
 
 /// Which evaluation path a window's query takes
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +105,11 @@ pub struct SimpleR2R {
     live_seed_snapshot: SeedSnapshot,
     last_hybrid_results: HashMap<Triple, HybridProbabilityResult>,
     last_hybrid_error: Option<String>,
+    window_mode: WindowReasoningMode,
+    /// Each window's width and slide, by window IRI
+    window_sizes: HashMap<String, (u64, u64)>,
+    firing: Option<Firing>,
+    derivations: HashMap<String, WindowDerivation>,
 }
 
 impl std::fmt::Debug for SimpleR2R {
@@ -135,6 +174,10 @@ impl SimpleR2R {
             live_seed_snapshot: SeedSnapshot::default(),
             last_hybrid_results: HashMap::new(),
             last_hybrid_error: None,
+            window_mode: WindowReasoningMode::FromScratch,
+            window_sizes: HashMap::new(),
+            firing: None,
+            derivations: HashMap::new(),
         }
     }
 
@@ -154,6 +197,10 @@ impl SimpleR2R {
             live_seed_snapshot: SeedSnapshot::default(),
             last_hybrid_results: HashMap::new(),
             last_hybrid_error: None,
+            window_mode: WindowReasoningMode::FromScratch,
+            window_sizes: HashMap::new(),
+            firing: None,
+            derivations: HashMap::new(),
         }
     }
 
@@ -219,6 +266,183 @@ impl SimpleR2R {
     pub fn hybrid_enabled(&self) -> bool {
         self.hybrid_config.is_some()
     }
+
+    /// Chooses how the rules over each window are evaluated, given each window's width and
+    /// slide by window IRI; refuses a mode the rules or the configuration cannot use
+    pub(crate) fn set_window_reasoning(
+        &mut self,
+        mode: WindowReasoningMode,
+        sizes: HashMap<String, (u64, u64)>,
+    ) -> Result<(), String> {
+        if mode != WindowReasoningMode::FromScratch {
+            if self.hybrid_config.is_some() {
+                return Err(format!(
+                    "{mode:?} window reasoning cannot carry probabilistic evaluation; leave the \
+                     window reasoning mode unset"
+                ));
+            }
+            if self.srl_proofs.is_some() {
+                return Err(format!(
+                    "proofs of SPARQL 1.2 RL reasoning over each window are written by deriving \
+                     from scratch on every firing, which {mode:?} window reasoning does not do"
+                ));
+            }
+        }
+        if mode == WindowReasoningMode::ExpirationTime {
+            if self.srl.is_some() {
+                return Err(
+                    "expiration-time window reasoning cannot maintain SPARQL 1.2 RL \
+                            rules; use WindowReasoningMode::Dred"
+                        .to_string(),
+                );
+            }
+            if self
+                .rules
+                .iter()
+                .any(|rule| !rule.negative_premise.is_empty())
+            {
+                return Err(
+                    "expiration-time window reasoning cannot maintain negation; use \
+                            WindowReasoningMode::Dred"
+                        .to_string(),
+                );
+            }
+        }
+        self.window_mode = mode;
+        self.window_sizes = sizes;
+        self.derivations.clear();
+        Ok(())
+    }
+
+    /// How the rules over each window are evaluated
+    pub(crate) fn window_reasoning(&self) -> WindowReasoningMode {
+        self.window_mode
+    }
+
+    /// Names the window the next [`R2ROperator::materialize`] runs for, with its items and their
+    /// times, which window reasoning other than from scratch needs
+    pub(crate) fn enter_window(&mut self, window: &str, items: Vec<(Triple, u64)>, valid_at: u64) {
+        self.firing = Some(Firing {
+            window: window.to_string(),
+            items,
+            valid_at,
+        });
+    }
+
+    /// What the window being fired derives, kept from its earlier firings; `None` when there is
+    /// no such window, so the rules run from scratch
+    fn materialize_kept(&mut self) -> Option<Vec<Triple>> {
+        let firing = self.firing.take()?;
+        if self.window_mode == WindowReasoningMode::FromScratch
+            || (self.rules.is_empty() && self.srl.is_none())
+        {
+            return None;
+        }
+        let base: HashSet<Triple> = self
+            .item
+            .query_default_triples(None, None, None)
+            .into_iter()
+            .collect();
+        let facts = match self.window_mode {
+            WindowReasoningMode::Dred => self.maintain_window(&firing.window, &base),
+            WindowReasoningMode::ExpirationTime => self.expire_window(&firing),
+            WindowReasoningMode::FromScratch => return None,
+        };
+        let derived: Vec<Triple> = facts.difference(&base).cloned().collect();
+        for triple in &derived {
+            self.item.add_triple(triple.clone());
+            self.derived_triples.push(triple.clone());
+        }
+        Some(derived)
+    }
+
+    /// Brings a window's stores up to date with `base`, its content now, and returns what the
+    /// last one holds; a store that stops derives nothing and starts afresh next firing
+    fn maintain_window(&mut self, window: &str, base: &HashSet<Triple>) -> HashSet<Triple> {
+        if !self.derivations.contains_key(window) {
+            let mut entailments = Vec::new();
+            if !self.rules.is_empty() {
+                entailments.push(Entailment::Datalog(self.rules.clone()));
+            }
+            if let Some((set, stratification)) = &self.srl {
+                entailments.push(Entailment::SparqlRl(set.clone(), *stratification));
+            }
+            let mut stages = Vec::new();
+            for entailment in entailments {
+                let mut db = KolibrieDB::new();
+                db.adopt_terms(self.item.terms());
+                db.quoted_triple_store = self.item.quoted_triple_store.clone();
+                if let Err(stopped) = db.set_entailment(entailment) {
+                    error!("Window rules derived nothing for {window}: {stopped}");
+                    return base.clone();
+                }
+                stages.push((db, HashSet::new()));
+            }
+            self.derivations
+                .insert(window.to_string(), WindowDerivation::Dred(stages));
+        }
+        let Some(WindowDerivation::Dred(stages)) = self.derivations.get_mut(window) else {
+            return base.clone();
+        };
+        let mut facts = base.clone();
+        for (db, given) in stages.iter_mut() {
+            for triple in given.difference(&facts) {
+                db.delete_triple(triple);
+            }
+            for triple in facts.difference(given) {
+                db.add_triple(triple.clone());
+            }
+            *given = facts;
+            if let Err(stopped) = db.maintain_entailment() {
+                error!("Window rules derived nothing for {window}: {stopped}");
+                self.derivations.remove(window);
+                return base.clone();
+            }
+            facts = db
+                .query_default_triples(None, None, None)
+                .into_iter()
+                .collect();
+        }
+        facts
+    }
+
+    /// Adds a window's items until they leave it, drops what expired, and returns what is left
+    fn expire_window(&mut self, firing: &Firing) -> HashSet<Triple> {
+        let (width, slide) = self
+            .window_sizes
+            .get(&firing.window)
+            .copied()
+            .unwrap_or((0, 0));
+        let spec = WindowData {
+            alpha: width,
+            slide,
+            triples: Vec::new(),
+        };
+        let terms = self.item.terms();
+        let rules = &self.rules;
+        let derivation = self
+            .derivations
+            .entry(firing.window.clone())
+            .or_insert_with(|| {
+                WindowDerivation::Expiration(Box::new(IncrementalSdsPlus::plain(rules, &terms)))
+            });
+        let WindowDerivation::Expiration(sds_plus) = derivation else {
+            return HashSet::new();
+        };
+        for (triple, time) in &firing.items {
+            let expiry = spec.expiry(*time);
+            if expiry > firing.valid_at {
+                sds_plus.insert(0, triple, expiry);
+            }
+        }
+        sds_plus.advance(firing.valid_at);
+        sds_plus
+            .component_facts()
+            .remove(&0)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
 }
 
 /// Allow downcasting from trait objects by exposing Any for mutable references
@@ -283,6 +507,10 @@ impl R2ROperator<Triple, Vec<PhysicalOperator>, Vec<(String, String)>> for Simpl
             }
         }
         self.derived_triples.clear();
+
+        if let Some(derived) = self.materialize_kept() {
+            return derived;
+        }
 
         if self.rules.is_empty() {
             return self.materialize_srl();
