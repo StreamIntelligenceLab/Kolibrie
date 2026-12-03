@@ -50,7 +50,8 @@ down anywhere.
 
 1. **`scripts/verify.sh`** runs everything CI blocks on and prints a summary:
    tests, both feature configurations, benches compiled with `--no-run`, `cargo doc`
-   with links denied, the module-graph cycle check, the README examples, the
+   with links denied, the module-graph cycle check, a check that every version
+   number matches the newest `changes.txt` heading, the README examples, the
    examples run end to end, and the Python checks. Compare the test count with the
    known-good baseline, and name any failure you are not fixing.
 2. **`scripts/warning_report.py`**: the warning count must not go up.

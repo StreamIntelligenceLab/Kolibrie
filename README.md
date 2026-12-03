@@ -897,6 +897,97 @@ The same engine is available in four other places:
 - **Playground:** a SPARQL RL rule tab.
 - **Python:** `KolibrieDB.materialize_srl(rule_set, strategy="spec")`.
 
+### Keeping inferences up to date
+
+`materialize_srl` and `materialize_n3` reason once: triples added or deleted afterwards
+are not reasoned over again. `set_entailment` keeps what a rule set infers up to date
+instead, as the data changes by any means: SPARQL Update, `add_triple` or a parser.
+After a change, only what it touches is derived again, and the result is always what
+reasoning from scratch would give.
+
+```rust
+use kolibrie::database::Entailment;
+use n3::srl::{parse_ruleset, Stratification};
+
+db.parse_turtle(r#"
+@prefix ex: <http://example.org/> .
+ex:alice ex:parent ex:bob . ex:bob ex:parent ex:carol .
+ex:alice a ex:Person . ex:bob a ex:Person . ex:carol a ex:Person .
+"#);
+
+let rules = parse_ruleset(r#"
+PREFIX ex: <http://example.org/>
+RULE { ?x ex:ancestor ?y } WHERE { ?x ex:parent ?y }
+RULE { ?x ex:ancestor ?z } WHERE { ?x ex:parent ?y . ?y ex:ancestor ?z }
+RULE { ?x a ex:Root } WHERE { ?x a ex:Person NOT { ?x ex:parent ?p } }
+RULE { ?x ex:ancestors ?n } WHERE { GROUP BY ?x { ?x ex:ancestor ?a } [ ?n := COUNT(*) ] }
+"#, None)
+.expect("the rule set should parse");
+db.set_entailment(Entailment::SparqlRl(rules, Stratification::Spec))
+    .expect("the rule set should run");
+
+execute_sparql_update(
+    "PREFIX ex: <http://example.org/> DELETE DATA { ex:bob ex:parent ex:carol }",
+    &mut db,
+)
+.expect("the update should run");
+
+// Optional: the next SELECT brings the store up to date itself. Here alice and bob
+// lose carol as an ancestor, bob becomes a root, and the counts follow.
+let change = db.maintain_entailment().expect("the rule set should run");
+println!("{} added, {} removed", change.added.len(), change.removed.len());
+
+let ancestors = execute(
+    "PREFIX ex: <http://example.org/> SELECT ?x ?y WHERE { ?x ex:ancestor ?y }",
+    &mut db,
+)
+.expect("the query should run")
+.into_rows();
+```
+
+- `Entailment` takes Datalog rules (`Entailment::Datalog`), a SPARQL 1.2 RL rule set
+  with its stratification (`Entailment::SparqlRl`), or an N3 document
+  (`Entailment::N3`). Setting one replaces any set before.
+- The store is brought up to date before the next `SELECT`, or when
+  `maintain_entailment` is called. That call returns the inferred triples added and
+  removed.
+- Deleting a triple that is only inferred leaves it in place, as what it was inferred
+  from still holds. `clear_entailment` removes the inferred triples and stops keeping
+  them.
+
+How each rule is kept up to date depends on what it uses. The rules are maintained
+stratum by stratum:
+
+- **Triple patterns and filters,** recursive ones included: a deleted triple's
+  consequences are withdrawn only when a search finds no other derivation for them.
+  This is the Forward/Backward/Forward algorithm of Motik et al., *Maintenance of
+  datalog materialisations revisited* (AIJ 2019).
+- **`NOT`** over what lower strata derive: the same way. A triple that starts or stops
+  matching a negation changes only the rule instances it blocks or unblocks.
+- **`GROUP BY` and `SET`:** only the groups, or the solutions, a change touches are
+  computed again.
+- **Recomputed as a whole** when what they read changes: rules with `WHERE GROUND`,
+  heads that make blank nodes or lists, or `BNODE()`, `UUID()` and `STRUUID()`.
+- **Derived from scratch on every change:** SPARQL 1.2 RL with chain stratification,
+  and N3 documents with built-ins, lists, formulas, existentials, backward rules or
+  rules derived at run time.
+
+The reasoners can also be used without a store, each taking insertions and deletions
+in `maintain`:
+
+- `datalog::reasoning::materialisation::dred::DredReasoner` for Datalog rules;
+- `n3::srl::SrlDredReasoner` for SPARQL 1.2 RL;
+- `n3::N3DredReasoner` for N3.
+
+`DredReasoner::with_counting` and `SrlDredReasoner::with_counting` also count how many
+rule instances derive each fact in strata without recursion, so a deletion there needs
+no search. This speeds up large batches of changes but makes loading slower, so it is
+off unless asked for.
+
+In Python, `KolibrieDB.set_entailment(rules, language="srl", strategy="spec")` takes
+SPARQL 1.2 RL (`"srl"`) or N3 (`"n3"`) rules. `maintain_entailment` returns how many
+triples were added and removed. `clear_entailment` and `has_entailment` round it off.
+
 ### RDF Stream Processing
 
 Kolibrie offers two ways to evaluate the same rules over data that keeps changing.
@@ -1055,14 +1146,19 @@ engine.stop();
   window query sees it.
 - A derived fact lasts as long as the facts it was derived from: it is dropped when its
   premises leave their windows, or when the static data it used is removed.
-- `set_cross_window_reasoning_mode` picks `Incremental` (the default), which keeps
-  derived facts between reports, or `Naive`, which derives everything again each time.
+- `set_cross_window_reasoning_mode` picks how derived facts are kept between reports:
+  - `Incremental`, the default for plain rules: a derived fact expires with the facts
+    it came from;
+  - `Naive`: everything is derived again on every report;
+  - `Dred`: each report's change is maintained as `set_entailment` maintains a store
+    (see [Keeping inferences up to date](#keeping-inferences-up-to-date)), for any rules.
 
-Negation and aggregation cannot be kept between reports: a fact derived because
-something is absent stops holding when it arrives. Rules using them, or any other N3
-built-in, are derived again from scratch on every report by the N3 reasoner. The
-scope of `log:notIncludes` or `log:collectAllIn` names the window it reads, and a
-window graph inside the clause works too:
+Expiration cannot handle negation or aggregation: a fact derived because something is
+absent stops holding when it arrives. Rules using them, or any other N3 built-in, are
+by default derived again from scratch on every report by the N3 reasoner, and
+`CrossWindowReasoningMode::Dred` maintains them instead. The scope of
+`log:notIncludes` or `log:collectAllIn` names the window it reads, and a window graph
+inside the clause works too:
 
 ```n3
 @prefix log: <http://www.w3.org/2000/10/swap/log#> .
@@ -1099,6 +1195,18 @@ WHERE {
 ```
 
 Cross-window rules cannot be combined with per-window rules in one engine.
+
+Rules over each window's content, without window graphs, are derived again from the
+window's content on every firing unless `set_window_reasoning_mode` says otherwise:
+
+- `WindowReasoningMode::FromScratch`, the default;
+- `WindowReasoningMode::Dred`: each window keeps what it derived and maintains it as
+  items enter and leave, for any rules;
+- `WindowReasoningMode::ExpirationTime`: each window keeps what it derived and drops
+  what expires with its items, for Datalog rules without negation.
+
+Asking for `Dred` or `ExpirationTime` per window together with cross-window rules is a
+build error.
 
 #### SPARQL 1.2 RL rules over windows
 
@@ -1170,9 +1278,13 @@ by looking at what they use, as it does for N3 rules.
 - **From scratch.** A rule set that uses `FILTER`, `NOT`, `GROUP`, `SET`, `GROUND`,
   `DATA`, or new blank nodes or triple terms in a head can't be maintained that way.
   The SPARQL 1.2 RL engine derives it again from scratch on every report.
+- **Delete and rederive.** `CrossWindowReasoningMode::Dred` maintains any rule set
+  between reports instead, as described in
+  [Keeping inferences up to date](#keeping-inferences-up-to-date). Over each window,
+  `WindowReasoningMode::Dred` does the same.
 - **Build errors.** Asking for `CrossWindowReasoningMode::Incremental` with such a rule
-  set is a build error that names the construct. A cross-window rule set that does
-  not stratify is refused at build too.
+  set is a build error that names the construct, as is `Dred` with proofs enabled.
+  A cross-window rule set that does not stratify is refused at build too.
 
 **Options.**
 
@@ -1182,7 +1294,9 @@ by looking at what they use, as it does for N3 rules.
   across windows. Proofs keep cross-window rules on the from-scratch path.
 
 On the HTTP server, `/rsp/register` and `/rsp-query` take a rule set in the `srl`
-field, with `srl_strategy` choosing the stratification.
+field, with `srl_strategy` choosing the stratification. Both also take
+`cross_window_reasoning` (`incremental`, `naive` or `dred`) and `window_reasoning`
+(`from_scratch`, `dred` or `expiration_time`).
 
 ### Machine Learning Integration
 
