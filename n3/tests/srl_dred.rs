@@ -294,6 +294,42 @@ fn assignments_follow_random_base_changes() {
     follows_random_changes(ASSIGNMENTS, &lines, 12, 60);
 }
 
+const BESIDE_GROUPS: &str = "PREFIX : <http://example/>
+RULE { ?a :reach ?b } WHERE { ?a :edge ?b }
+RULE { ?a :reach ?c } WHERE { ?a :reach ?b . ?b :edge ?c }
+RULE { ?a :out ?n } WHERE { ?a :tag :t GROUP BY ?a { ?a :edge ?b } [ ?n := COUNT(*) ] }
+RULE { ?a :above ?n } WHERE {
+  ?a :limit ?l GROUP BY ?a ?l { ?a :edge ?b . ?b :w ?x FILTER(?x > ?l) } [ ?n := COUNT(*) ]
+}
+RULE { ?a :via ?b ; :viaSum ?s } WHERE { ?a :tag :t GROUP BY ?a ?b { ?a :edge ?b . ?b :w ?x } [ ?s := SUM(?x) ] }
+RULE { ?who :heaviest ?m } WHERE { GROUP { ?p :w ?x } [ ?m := MAX(?x) ] ?who :w ?m }
+RULE { ?a :outDegree ?o ; :inDegree ?i } WHERE {
+  ?a :tag :t GROUP BY ?a { ?a :edge ?b } [ ?o := COUNT(*) ] GROUP BY ?a { ?c :edge ?a } [ ?i := COUNT(*) ]
+}
+RULE { ?a :total ?n } WHERE { ?a :tag :t GROUP { ?x :edge ?y } [ ?n := COUNT(*) ] }
+RULE { ?a :free ?n } WHERE { ?a :tag :t NOT { ?a :blocked ?a } GROUP BY ?a { ?a :reach ?b } [ ?n := COUNT(*) ] }
+RULE { ?a :far ?n } WHERE { ?a :reach ?c . ?c :tag :t GROUP BY ?c { ?c :edge ?d } [ ?n := COUNT(*) ] }";
+
+/// Groups beside patterns, negations and other groups are maintained solution by solution, with
+/// keys bound inside the group, outside it or both, and aggregates a later pattern reads,
+/// checked against a fresh run each step
+#[test]
+fn groups_beside_patterns_follow_random_base_changes() {
+    let mut lines = String::from("PREFIX : <http://example/>\n");
+    for a in 0..4 {
+        lines.push_str(&format!(
+            ":n{a} :w {} .\n:n{a} :w {} .\n:n{a} :tag :t .\n:n{a} :limit {} .\n:n{a} :blocked :n{a} .\n",
+            a + 1,
+            (a * 2) % 3 + 1,
+            a % 3
+        ));
+        for b in 0..4 {
+            lines.push_str(&format!(":n{a} :edge :n{b} .\n"));
+        }
+    }
+    follows_random_changes(BESIDE_GROUPS, &lines, 12, 60);
+}
+
 /// Loads a random part of `data`, then applies random changes from it, comparing with a fresh
 /// run after each one; the rule set must be maintained incrementally
 fn follows_random_changes(rules: &str, data: &str, seeds: u64, steps_per_seed: usize) {

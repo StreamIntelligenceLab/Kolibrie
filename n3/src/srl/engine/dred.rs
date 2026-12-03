@@ -409,26 +409,37 @@ struct KeyedLayer {
     support: HashMap<Triple, usize>,
 }
 
-/// A run-once rule maintained group by group: a `GROUP BY` rule by its groups, and a rule that
-/// assigns by its solutions, each a group of its own keyed by every variable its patterns bind
+/// A run-once rule maintained solution by solution, each keyed by every variable its patterns
+/// outside groups bind and every group's keys
 ///
-/// A `GROUP BY` rule qualifies when its body is the group with filters and assignments after it,
-/// and every key is a variable of one of the group's patterns. An assigning rule qualifies when
-/// its body is patterns, filters, assignments and negations, and no pattern reads what it
-/// assigns. Neither may assign a value that is new on every evaluation.
+/// Evaluating the rule with a key bound evaluates just that solution: the patterns only check
+/// it, each group aggregates only its own key's rows, and an aggregate a later pattern reads
+/// must agree. The rule qualifies when its body is patterns, filters, assignments, negations of
+/// patterns and filters, and groups of patterns, filters and assignments; when every group key
+/// is bound by a pattern of its group or one before it; when no assignment gives a key or a
+/// value new on every evaluation.
 #[derive(Debug)]
 struct Keyed {
     rule: usize,
     keys: Vec<String>,
-    /// The triple patterns every row matches: the group's, or the body's
+    /// The triple patterns outside groups
     patterns: Vec<Atom>,
-    /// The patterns whose facts change rows: `patterns` and those of the body's negations
+    groups: Vec<GroupShape>,
+    /// The patterns whose facts change solutions, with the group each lies in, if any
     ///
     /// A match of a negated pattern binds nothing a later pattern reads, as a variable local to a
-    /// `NOT` cannot be used again, so its bindings narrow the rows it changes and never miss one.
-    seeds: Vec<Atom>,
-    /// What each group concludes, by its key values; a group concluding nothing is left out
+    /// `NOT` cannot be used again, so its bindings narrow the solutions it changes and never miss
+    /// one.
+    seeds: Vec<(Atom, Option<usize>)>,
+    /// What each solution concludes, by its key values; a key concluding nothing is left out
     produced: HashMap<Vec<u32>, Vec<Triple>>,
+}
+
+/// A group's keys and the triple patterns its rows match
+#[derive(Debug)]
+struct GroupShape {
+    keys: Vec<String>,
+    patterns: Vec<Atom>,
 }
 
 impl Keyed {
@@ -436,87 +447,73 @@ impl Keyed {
         if compiled.ground || compiled.head.iter().any(|atom| atom.has_exists()) {
             return None;
         }
-        match compiled.steps.split_first() {
-            Some((
-                Step::Group {
-                    keys, steps: inner, ..
-                },
-                rest,
-            )) => Keyed::grouping(rule, keys, inner, rest),
-            _ => Keyed::assigning(rule, &compiled.steps),
-        }
-    }
-
-    fn grouping(rule: usize, keys: &[String], inner: &[Step], rest: &[Step]) -> Option<Self> {
-        if !rest
-            .iter()
-            .all(|step| matches!(step, Step::Filter(_)) || deterministic_assignment(step))
-        {
-            return None;
-        }
-        // A group holds no negation
+        let plain = |step: &Step| matches!(step, Step::Match(_) | Step::Filter(_));
         let mut patterns = Vec::new();
-        let mut bound = BTreeSet::new();
-        for step in inner {
-            match step {
-                Step::Match(atoms) => {
-                    for atom in atoms {
-                        atom.variables(&mut bound);
-                        patterns.push(atom.clone());
-                    }
-                }
-                Step::Filter(_) => {}
-                step if deterministic_assignment(step) => {}
-                _ => return None,
-            }
-        }
-        if !keys.iter().all(|key| bound.contains(key)) || assigns_any(inner, &bound) {
-            return None;
-        }
-        Some(Keyed {
-            rule,
-            keys: keys.to_vec(),
-            seeds: patterns.clone(),
-            patterns,
-            produced: HashMap::new(),
-        })
-    }
-
-    fn assigning(rule: usize, steps: &[Step]) -> Option<Self> {
-        let mut patterns = Vec::new();
+        let mut groups: Vec<GroupShape> = Vec::new();
         let mut seeds = Vec::new();
         let mut bound = BTreeSet::new();
-        for step in steps {
+        for step in &compiled.steps {
             match step {
                 Step::Match(atoms) => {
                     for atom in atoms {
                         atom.variables(&mut bound);
                         patterns.push(atom.clone());
-                        seeds.push(atom.clone());
+                        seeds.push((atom.clone(), None));
                     }
                 }
                 Step::Filter(_) => {}
                 Step::Not {
                     ground: false,
                     steps,
-                } if steps
-                    .iter()
-                    .all(|step| matches!(step, Step::Match(_) | Step::Filter(_))) =>
-                {
-                    seeds.extend(negated_atoms(steps).into_iter().cloned());
+                } if steps.iter().all(plain) => {
+                    for atom in negated_atoms(steps) {
+                        seeds.push((atom.clone(), None));
+                    }
+                }
+                Step::Group {
+                    keys, steps: inner, ..
+                } => {
+                    // A group holds no negation
+                    let mut rows = BTreeSet::new();
+                    let mut group = Vec::new();
+                    for step in inner {
+                        match step {
+                            Step::Match(atoms) => {
+                                for atom in atoms {
+                                    atom.variables(&mut rows);
+                                    group.push(atom.clone());
+                                    seeds.push((atom.clone(), Some(groups.len())));
+                                }
+                            }
+                            Step::Filter(_) => {}
+                            step if deterministic_assignment(step) => {}
+                            _ => return None,
+                        }
+                    }
+                    let keyed = |key: &String| rows.contains(key) || bound.contains(key);
+                    if !keys.iter().all(keyed) || assigns_any(inner, &rows) {
+                        return None;
+                    }
+                    groups.push(GroupShape {
+                        keys: keys.clone(),
+                        patterns: group,
+                    });
                 }
                 step if deterministic_assignment(step) => {}
                 _ => return None,
             }
         }
+        let mut keys = bound.clone();
+        keys.extend(groups.iter().flat_map(|group| group.keys.iter().cloned()));
         // A key bound before evaluation would meet its assignment, which nothing defines
-        if assigns_any(steps, &bound) {
+        if assigns_any(&compiled.steps, &keys) {
             return None;
         }
         Some(Keyed {
             rule,
-            keys: bound.into_iter().collect(),
+            keys: keys.into_iter().collect(),
             patterns,
+            groups,
             seeds,
             produced: HashMap::new(),
         })
@@ -633,16 +630,57 @@ impl Engine {
             &reasoner.evaluation.index,
             &reasoner.evaluation.sequence,
         );
+        let only = |binding: &Binding, names: &[String]| -> Binding {
+            names
+                .iter()
+                .filter_map(|name| binding.get(name).map(|&id| (name.clone(), id)))
+                .collect()
+        };
         let mut keys = HashSet::new();
-        for atom in &keyed.seeds {
+        for (atom, group) in &keyed.seeds {
             let seeds = matcher.solve(
                 std::slice::from_ref(atom),
                 Some((0, Delta::Facts(delta))),
                 Binding::new(),
             );
             for seed in seeds {
-                for row in matcher.solve(&keyed.patterns, None, seed) {
-                    keys.extend(keyed.key_of(&row));
+                // A group's row changes the solutions with its keys, whatever else they bind
+                let starts = match group {
+                    None => vec![seed],
+                    Some(j) => {
+                        let shape = &keyed.groups[*j];
+                        let mut starts: Vec<Binding> = matcher
+                            .solve(&shape.patterns, None, seed)
+                            .iter()
+                            .map(|row| only(row, &shape.keys))
+                            .collect();
+                        starts.dedup();
+                        starts
+                    }
+                };
+                for start in starts {
+                    let mut rows = matcher.solve(&keyed.patterns, None, start);
+                    // A group key no pattern outside binds comes from the group's own rows
+                    for shape in &keyed.groups {
+                        rows = rows
+                            .into_iter()
+                            .flat_map(|row| {
+                                if shape.keys.iter().all(|key| row.contains_key(key)) {
+                                    return vec![row];
+                                }
+                                matcher
+                                    .solve(&shape.patterns, None, only(&row, &shape.keys))
+                                    .into_iter()
+                                    .map(|inner| {
+                                        let mut row = row.clone();
+                                        row.extend(only(&inner, &shape.keys));
+                                        row
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                    }
+                    keys.extend(rows.iter().filter_map(|row| keyed.key_of(row)));
                 }
             }
         }
