@@ -18,7 +18,7 @@ use crate::rows::RowJoin;
 use crate::rules::Atom;
 use crate::srl::analyze::{dependencies, stratify, Dependency, Stratification};
 use crate::srl::expr::ebv;
-use crate::syntax::srl::RuleSet;
+use crate::syntax::srl::{Expr, RuleSet};
 use crate::terms::TermStore;
 use shared::reasoning::dred::{Change, Dred, DredEngine, Rules, TripleSet};
 use shared::terms::Binding;
@@ -110,7 +110,7 @@ impl SrlDredReasoner {
                 });
             }
         }
-        let grouped = layers
+        let keyed = layers
             .iter()
             .map(|layer| {
                 if layer.once.is_empty() || !layer.general.is_empty() {
@@ -119,9 +119,9 @@ impl SrlDredReasoner {
                 let rules = layer
                     .once
                     .iter()
-                    .map(|&index| Grouped::of(index, &rules[index]))
+                    .map(|&index| Keyed::of(index, &rules[index]))
                     .collect::<Option<Vec<_>>>()?;
-                Some(GroupedLayer {
+                Some(KeyedLayer {
                     rules,
                     support: HashMap::new(),
                 })
@@ -134,7 +134,7 @@ impl SrlDredReasoner {
             run,
             data,
             layers,
-            grouped,
+            keyed,
             error: None,
         };
         let dred = Dred::load(&mut engine, base);
@@ -396,49 +396,65 @@ struct Engine {
     run: Run,
     data: Vec<Triple>,
     layers: Vec<Layer>,
-    /// For each layer of `GROUP BY` rules alone, what each of their groups concludes
-    grouped: Vec<Option<GroupedLayer>>,
+    /// For each layer of run-once rules all maintained group by group, what each group concludes
+    keyed: Vec<Option<KeyedLayer>>,
     error: Option<N3Error>,
 }
 
 /// A layer whose rules are all maintained group by group
 #[derive(Debug)]
-struct GroupedLayer {
-    rules: Vec<Grouped>,
+struct KeyedLayer {
+    rules: Vec<Keyed>,
     /// How many groups of the layer's rules conclude each fact
     support: HashMap<Triple, usize>,
 }
 
-/// A `GROUP BY` rule maintained group by group: its body is the group and filters after it, the
-/// group holds triple patterns and filters, and every key is a variable of one of its patterns
+/// A run-once rule maintained group by group: a `GROUP BY` rule by its groups, and a rule that
+/// assigns by its solutions, each a group of its own keyed by every variable its patterns bind
+///
+/// A `GROUP BY` rule qualifies when its body is the group with filters and assignments after it,
+/// and every key is a variable of one of the group's patterns. An assigning rule qualifies when
+/// its body is patterns, filters, assignments and negations, and no pattern reads what it
+/// assigns. Neither may assign a value that is new on every evaluation.
 #[derive(Debug)]
-struct Grouped {
+struct Keyed {
     rule: usize,
     keys: Vec<String>,
-    /// The group's triple patterns, which every row matches
+    /// The triple patterns every row matches: the group's, or the body's
     patterns: Vec<Atom>,
+    /// The patterns whose facts change rows: `patterns` and those of the body's negations
+    ///
+    /// A match of a negated pattern binds nothing a later pattern reads, as a variable local to a
+    /// `NOT` cannot be used again, so its bindings narrow the rows it changes and never miss one.
+    seeds: Vec<Atom>,
     /// What each group concludes, by its key values; a group concluding nothing is left out
     produced: HashMap<Vec<u32>, Vec<Triple>>,
 }
 
-impl Grouped {
+impl Keyed {
     fn of(rule: usize, compiled: &Compiled) -> Option<Self> {
         if compiled.ground || compiled.head.iter().any(|atom| atom.has_exists()) {
             return None;
         }
-        let (
-            Step::Group {
-                keys, steps: inner, ..
-            },
-            rest,
-        ) = compiled.steps.split_first()?
-        else {
-            return None;
-        };
-        if !rest.iter().all(|step| matches!(step, Step::Filter(_))) {
+        match compiled.steps.split_first() {
+            Some((
+                Step::Group {
+                    keys, steps: inner, ..
+                },
+                rest,
+            )) => Keyed::grouping(rule, keys, inner, rest),
+            _ => Keyed::assigning(rule, &compiled.steps),
+        }
+    }
+
+    fn grouping(rule: usize, keys: &[String], inner: &[Step], rest: &[Step]) -> Option<Self> {
+        if !rest
+            .iter()
+            .all(|step| matches!(step, Step::Filter(_)) || deterministic_assignment(step))
+        {
             return None;
         }
-        // A group holds no negation; one with an assignment is recomputed whole
+        // A group holds no negation
         let mut patterns = Vec::new();
         let mut bound = BTreeSet::new();
         for step in inner {
@@ -450,16 +466,58 @@ impl Grouped {
                     }
                 }
                 Step::Filter(_) => {}
+                step if deterministic_assignment(step) => {}
                 _ => return None,
             }
         }
-        if !keys.iter().all(|key| bound.contains(key)) {
+        if !keys.iter().all(|key| bound.contains(key)) || assigns_any(inner, &bound) {
             return None;
         }
-        Some(Grouped {
+        Some(Keyed {
             rule,
-            keys: keys.clone(),
+            keys: keys.to_vec(),
+            seeds: patterns.clone(),
             patterns,
+            produced: HashMap::new(),
+        })
+    }
+
+    fn assigning(rule: usize, steps: &[Step]) -> Option<Self> {
+        let mut patterns = Vec::new();
+        let mut seeds = Vec::new();
+        let mut bound = BTreeSet::new();
+        for step in steps {
+            match step {
+                Step::Match(atoms) => {
+                    for atom in atoms {
+                        atom.variables(&mut bound);
+                        patterns.push(atom.clone());
+                        seeds.push(atom.clone());
+                    }
+                }
+                Step::Filter(_) => {}
+                Step::Not {
+                    ground: false,
+                    steps,
+                } if steps
+                    .iter()
+                    .all(|step| matches!(step, Step::Match(_) | Step::Filter(_))) =>
+                {
+                    seeds.extend(negated_atoms(steps).into_iter().cloned());
+                }
+                step if deterministic_assignment(step) => {}
+                _ => return None,
+            }
+        }
+        // A key bound before evaluation would meet its assignment, which nothing defines
+        if assigns_any(steps, &bound) {
+            return None;
+        }
+        Some(Keyed {
+            rule,
+            keys: bound.into_iter().collect(),
+            patterns,
+            seeds,
             produced: HashMap::new(),
         })
     }
@@ -471,6 +529,36 @@ impl Grouped {
             .map(|key| binding.get(key).copied())
             .collect()
     }
+}
+
+/// Whether a step is an assignment that gives the same value every time it is evaluated
+fn deterministic_assignment(step: &Step) -> bool {
+    matches!(step, Step::Assign(_, expr) if !makes_fresh(expr))
+}
+
+/// Whether an expression calls a function whose value is new on every evaluation
+fn makes_fresh(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(_) | Expr::Const(_) => false,
+        Expr::Or(a, b) | Expr::And(a, b) | Expr::Binary(_, a, b) => {
+            makes_fresh(a) || makes_fresh(b)
+        }
+        Expr::Not(a) | Expr::Negate(a) | Expr::Plus(a) => makes_fresh(a),
+        Expr::In { value, list, .. } => makes_fresh(value) || list.iter().any(makes_fresh),
+        Expr::Builtin(name, arguments) => {
+            matches!(name.as_str(), "BNODE" | "UUID" | "STRUUID" | "RAND")
+                || arguments.iter().any(makes_fresh)
+        }
+        Expr::Function(_, arguments) => arguments.iter().any(makes_fresh),
+        Expr::Triple(s, p, o) => makes_fresh(s) || makes_fresh(p) || makes_fresh(o),
+    }
+}
+
+/// Whether one of `steps` assigns a variable in `variables`
+fn assigns_any(steps: &[Step], variables: &BTreeSet<String>) -> bool {
+    steps
+        .iter()
+        .any(|step| matches!(step, Step::Assign(var, _) if variables.contains(var)))
 }
 
 impl Engine {
@@ -500,14 +588,10 @@ impl Engine {
 
     /// What each group of a rule concludes over the store, by its key values: the group with
     /// `key`, or every group
-    fn produce(
-        &mut self,
-        grouped: &Grouped,
-        key: Option<&[u32]>,
-    ) -> HashMap<Vec<u32>, Vec<Triple>> {
+    fn produce(&mut self, keyed: &Keyed, key: Option<&[u32]>) -> HashMap<Vec<u32>, Vec<Triple>> {
         let start: Binding = key
             .map(|key| {
-                grouped
+                keyed
                     .keys
                     .iter()
                     .cloned()
@@ -515,20 +599,20 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
-        let rule = &self.rules[grouped.rule];
+        let rule = &self.rules[keyed.rule];
         let solutions =
             self.reasoner
                 .run_steps(&rule.steps, rule.ground, vec![start], None, &self.run);
         let mut parts: HashMap<Vec<u32>, Vec<Binding>> = HashMap::new();
         for solution in solutions {
-            if let Some(key) = grouped.key_of(&solution) {
+            if let Some(key) = keyed.key_of(&solution) {
                 parts.entry(key).or_default().push(solution);
             }
         }
         let mut produced = HashMap::new();
         for (key, part) in parts {
             let facts = self.collecting(Collect::Peek(HashSet::new()), |engine| {
-                let index = grouped.rule;
+                let index = keyed.rule;
                 engine
                     .reasoner
                     .fire(index, &engine.rules[index], part, &engine.run)
@@ -542,7 +626,7 @@ impl Engine {
 
     /// The keys of the groups whose rows `delta` can change: every row matching a fact of it,
     /// over the store as it is, which must hold both the old rows and the new
-    fn affected(&mut self, grouped: &Grouped, delta: &[Triple]) -> HashSet<Vec<u32>> {
+    fn affected(&mut self, keyed: &Keyed, delta: &[Triple]) -> HashSet<Vec<u32>> {
         let reasoner = &mut self.reasoner;
         let mut matcher = reasoner.context.matcher(
             &mut reasoner.store,
@@ -550,15 +634,15 @@ impl Engine {
             &reasoner.evaluation.sequence,
         );
         let mut keys = HashSet::new();
-        for atom in &grouped.patterns {
+        for atom in &keyed.seeds {
             let seeds = matcher.solve(
                 std::slice::from_ref(atom),
                 Some((0, Delta::Facts(delta))),
                 Binding::new(),
             );
             for seed in seeds {
-                for row in matcher.solve(&grouped.patterns, None, seed) {
-                    keys.extend(grouped.key_of(&row));
+                for row in matcher.solve(&keyed.patterns, None, seed) {
+                    keys.extend(keyed.key_of(&row));
                 }
             }
         }
@@ -791,12 +875,12 @@ impl DredEngine for Engine {
             }
             return self.data.clone();
         }
-        if let Some(mut layer) = self.grouped[stratum].take() {
+        if let Some(mut layer) = self.keyed[stratum].take() {
             layer.support.clear();
             let mut concluded = TripleSet::default();
-            for grouped in &mut layer.rules {
-                grouped.produced = self.produce(grouped, None);
-                for fact in grouped.produced.values().flatten() {
+            for keyed in &mut layer.rules {
+                keyed.produced = self.produce(keyed, None);
+                for fact in keyed.produced.values().flatten() {
                     *layer.support.entry(fact.clone()).or_insert(0) += 1;
                     concluded.insert(fact.clone());
                 }
@@ -804,7 +888,7 @@ impl DredEngine for Engine {
             for fact in &concluded {
                 self.reasoner.evaluation.insert(fact.clone());
             }
-            self.grouped[stratum] = Some(layer);
+            self.keyed[stratum] = Some(layer);
             return concluded.into_iter().collect();
         }
         let once = self.layers[stratum].once.clone();
@@ -828,7 +912,7 @@ impl DredEngine for Engine {
         added: &[Triple],
         removed: &[Triple],
     ) -> Option<Change> {
-        let mut layer = self.grouped[stratum].take()?;
+        let mut layer = self.keyed[stratum].take()?;
         // Rows that held before the change are found with what left the store put back
         let restored: Vec<Triple> = removed
             .iter()
@@ -839,7 +923,7 @@ impl DredEngine for Engine {
         let affected: Vec<HashSet<Vec<u32>>> = layer
             .rules
             .iter()
-            .map(|grouped| self.affected(grouped, &delta))
+            .map(|keyed| self.affected(keyed, &delta))
             .collect();
         for fact in &restored {
             self.reasoner.evaluation.remove(fact);
@@ -847,14 +931,14 @@ impl DredEngine for Engine {
 
         // Whether each fact a regrouped group concludes, or concluded, had support before
         let mut held: HashMap<Triple, bool> = HashMap::new();
-        let GroupedLayer { rules, support } = &mut layer;
-        for (grouped, keys) in rules.iter_mut().zip(affected) {
+        let KeyedLayer { rules, support } = &mut layer;
+        for (keyed, keys) in rules.iter_mut().zip(affected) {
             for key in keys {
                 let now = self
-                    .produce(grouped, Some(&key))
+                    .produce(keyed, Some(&key))
                     .remove(&key)
                     .unwrap_or_default();
-                for fact in grouped.produced.remove(&key).unwrap_or_default() {
+                for fact in keyed.produced.remove(&key).unwrap_or_default() {
                     held.entry(fact.clone()).or_insert(true);
                     if let Some(count) = support.get_mut(&fact) {
                         *count -= 1;
@@ -869,7 +953,7 @@ impl DredEngine for Engine {
                     *support.entry(fact.clone()).or_insert(0) += 1;
                 }
                 if !now.is_empty() {
-                    grouped.produced.insert(key, now);
+                    keyed.produced.insert(key, now);
                 }
             }
         }
@@ -883,7 +967,7 @@ impl DredEngine for Engine {
         }
         change.added.sort();
         change.removed.sort();
-        self.grouped[stratum] = Some(layer);
+        self.keyed[stratum] = Some(layer);
         Some(change)
     }
 

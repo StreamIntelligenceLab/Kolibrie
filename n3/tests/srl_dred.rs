@@ -265,6 +265,35 @@ fn groups_follow_random_base_changes() {
     follows_random_changes(GROUPS, &lines, 12, 60);
 }
 
+const ASSIGNMENTS: &str = "PREFIX : <http://example/>
+RULE { ?a :reach ?b } WHERE { ?a :edge ?b }
+RULE { ?a :reach ?c } WHERE { ?a :reach ?b . ?b :edge ?c }
+RULE { ?a :out ?n } WHERE { GROUP BY ?a { ?a :reach ?b } [ ?n := COUNT(*) ] }
+RULE { ?a :in ?n } WHERE { GROUP BY ?a { ?b :edge ?a } [ ?n := COUNT(*) ] SET(?m := ?n * 2) FILTER(?m > 2) }
+RULE { ?a :share ?r } WHERE { ?a :out ?n ; :in ?i SET(?r := ?i / ?n) }
+RULE { ?a :heavy ?v } WHERE { ?a :edge ?b . ?b :w ?x SET(?v := ?x + 1) FILTER(?v > 2) NOT { ?a :blocked ?b } }
+RULE { ?a :lone ?k } WHERE { ?a :w ?x NOT { ?a :edge ?b } SET(?k := ?x * 10) }
+RULE { ?a :weighted ?t } WHERE { GROUP BY ?a { ?a :edge ?b . ?b :w ?x SET(?y := ?x * 2) } [ ?t := SUM(?y) ] }
+RULE { ?a :level ?s } WHERE { ?a :heavy ?v SET(?s := IF(?v > 3, \"high\", \"low\")) }";
+
+/// Assignments are maintained solution by solution, alone, after a group, inside one, beside a
+/// negation and over another assignment's result, checked against a fresh run each step
+#[test]
+fn assignments_follow_random_base_changes() {
+    let mut lines = String::from("PREFIX : <http://example/>\n");
+    for a in 0..4 {
+        lines.push_str(&format!(
+            ":n{a} :w {} .\n:n{a} :w {} .\n",
+            a + 1,
+            (a * 2) % 3 + 1
+        ));
+        for b in 0..4 {
+            lines.push_str(&format!(":n{a} :edge :n{b} .\n:n{a} :blocked :n{b} .\n"));
+        }
+    }
+    follows_random_changes(ASSIGNMENTS, &lines, 12, 60);
+}
+
 /// Loads a random part of `data`, then applies random changes from it, comparing with a fresh
 /// run after each one; the rule set must be maintained incrementally
 fn follows_random_changes(rules: &str, data: &str, seeds: u64, steps_per_seed: usize) {
