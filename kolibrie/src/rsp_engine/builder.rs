@@ -144,6 +144,7 @@ pub struct RSPBuilder<'a, I, O> {
     srl_rules: Option<&'a str>,
     srl_stratification: Stratification,
     srl_proofs: bool,
+    reclaim_stream_terms: bool,
 }
 
 impl<I, O> Debug for RSPBuilder<'_, I, O> {
@@ -167,6 +168,7 @@ impl<I, O> Debug for RSPBuilder<'_, I, O> {
                 &self.cross_window_reasoning_mode,
             )
             .field("window_reasoning_mode", &self.window_reasoning_mode)
+            .field("reclaim_stream_terms", &self.reclaim_stream_terms)
             .finish_non_exhaustive()
     }
 }
@@ -196,6 +198,7 @@ where
             srl_rules: None,
             srl_stratification: Stratification::Spec,
             srl_proofs: false,
+            reclaim_stream_terms: false,
         }
     }
 
@@ -249,6 +252,14 @@ where
     /// [`RSPEngine::srl_proofs`], deriving rules across windows from scratch on every report
     pub fn enable_srl_proofs(mut self) -> RSPBuilder<'a, I, O> {
         self.srl_proofs = true;
+        self
+    }
+
+    /// Frees stream terms from the dictionary once no window can still hold them, so a long
+    /// stream of fresh terms keeps memory bounded; requires the SimpleR2R operator, and `build`
+    /// refuses it together with cross-window reasoning
+    pub fn reclaim_stream_terms(mut self) -> RSPBuilder<'a, I, O> {
+        self.reclaim_stream_terms = true;
         self
     }
 
@@ -617,6 +628,9 @@ where
         .and_then(|mut engine| {
             engine.srl_proof_log = proof_log;
             engine.set_window_reasoning(self.window_reasoning_mode)?;
+            if self.reclaim_stream_terms {
+                engine.enable_term_reclamation()?;
+            }
             Ok(engine)
         })
     }

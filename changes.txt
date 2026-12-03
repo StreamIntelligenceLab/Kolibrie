@@ -9,6 +9,7 @@ Added
 - `RSPBuilder::set_window_reasoning_mode` keeps what rules over each window's content derive across firings: `WindowReasoningMode::Dred` for any rules, `ExpirationTime` for Datalog rules without negation; `FromScratch` stays the default
 - `/rsp/register` and `/rsp-query` take `cross_window_reasoning` (`incremental`, `naive` or `dred`) and `window_reasoning` (`from_scratch`, `dred` or `expiration_time`)
 - The Python `KolibrieDB` has `set_entailment(rules, language="srl", strategy="spec")` for SPARQL 1.2 RL or N3 rules, with `maintain_entailment`, `clear_entailment` and `has_entailment`
+- `RSPBuilder::reclaim_stream_terms` frees stream terms from the dictionary once no window can still hold them, so a long-running stream of fresh terms keeps memory bounded and no longer exhausts the term id space; it is off unless asked for and cannot yet be combined with cross-window reasoning
 
 0.3.3
 Added

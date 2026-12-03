@@ -29,6 +29,13 @@ impl KolibrieDB {
         self.dataset_index.delete_triple(triple)
     }
 
+    /// Whether any triple in the default graph has `id` in some position
+    pub(crate) fn mentions_term(&self, id: u32) -> bool {
+        !self.dataset_index.query(Some(id), None, None).is_empty()
+            || !self.dataset_index.query(None, Some(id), None).is_empty()
+            || !self.dataset_index.query(None, None, Some(id)).is_empty()
+    }
+
     /// Adds an encoded quad, creating its graph if needed
     pub fn add_quad(&mut self, quad: Quad) -> bool {
         self.dataset_index.insert_quad(&quad)

@@ -117,16 +117,32 @@ impl KolibrieDB {
             let mut qt = self.quoted_triple_store.write().unwrap();
             qt.encode(s_id, p_id, o_id)
         } else {
-            let cleaned = if trimmed.starts_with('<') && trimmed.ends_with('>') {
-                trimmed[1..trimmed.len() - 1].to_string()
-            } else if trimmed.starts_with('"') {
-                rdf_term::canonicalise_literal(trimmed)
-                    .unwrap_or_else(|| trimmed.trim_matches('"').to_string())
-            } else {
-                trimmed.to_string()
-            };
+            let cleaned = Self::lexical_term(trimmed);
             let mut dict = self.dictionary.write();
             dict.encode(&cleaned)
+        }
+    }
+
+    /// Encodes a term arriving on a stream, so the dictionary may reclaim it once no window
+    /// holds it; a quoted triple and its parts are kept for good
+    pub(crate) fn encode_stream_term(&self, term: &str) -> u32 {
+        let trimmed = term.trim();
+        if trimmed.starts_with("<<") && trimmed.ends_with(">>") {
+            return self.encode_term_star(trimmed);
+        }
+        let cleaned = Self::lexical_term(trimmed);
+        self.dictionary.write().encode_transient(&cleaned)
+    }
+
+    /// The dictionary text for a trimmed IRI, literal or other non-quoted term
+    fn lexical_term(trimmed: &str) -> String {
+        if trimmed.starts_with('<') && trimmed.ends_with('>') {
+            trimmed[1..trimmed.len() - 1].to_string()
+        } else if trimmed.starts_with('"') {
+            rdf_term::canonicalise_literal(trimmed)
+                .unwrap_or_else(|| trimmed.trim_matches('"').to_string())
+        } else {
+            trimmed.to_string()
         }
     }
 

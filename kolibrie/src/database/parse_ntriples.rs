@@ -119,6 +119,24 @@ impl KolibrieDB {
         self.encode_triples(partial_results)
     }
 
+    /// Parses and encodes stream N-Triples, as terms the dictionary may reclaim once no window
+    /// holds them
+    pub(crate) fn parse_and_encode_stream_ntriples(
+        &mut self,
+        ntriples_data: &str,
+        document: u64,
+    ) -> Vec<Triple> {
+        self.parse_ntriples_in_scope(ntriples_data, document)
+            .into_iter()
+            .flatten()
+            .map(|term| Triple {
+                subject: self.encode_stream_term(&term.subject),
+                predicate: self.encode_stream_term(&term.predicate),
+                object: self.encode_stream_term(&term.object),
+            })
+            .collect()
+    }
+
     /// Parses N-Quads and adds them, preserving named graphs
     pub fn parse_nquads_and_add(&mut self, nquads_data: &str) {
         let document = rdf_term::next_document_scope();
