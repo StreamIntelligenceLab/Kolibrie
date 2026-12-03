@@ -299,6 +299,15 @@ where
             uri,
         }
     }
+    /// The earliest instant an item this window still holds can carry, or `None` when it holds
+    /// none
+    pub(crate) fn holds_items_from(&self) -> Option<usize> {
+        self.active_windows
+            .iter()
+            .filter(|(_, content)| content.len() > 0)
+            .map(|(window, _)| window.open)
+            .min()
+    }
     /// Adds a certain item at `ts`, to every active window whose extent contains it
     pub fn add_to_window(&mut self, event_item: I, ts: usize) {
         // Fire first: a window opened at `ts` that already closes by `ts` can only report empty
