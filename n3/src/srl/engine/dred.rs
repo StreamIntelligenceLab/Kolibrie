@@ -10,7 +10,7 @@
 
 //! A SPARQL 1.2 RL materialisation kept up to date under base graph insertions and deletions
 
-use super::{key, Collect, Compiled, Graph, RowSolution, Run, SrlReasoner, Step};
+use super::{key, seeds_of, Collect, Compiled, Graph, RowSolution, Run, Seed, SrlReasoner, Step};
 use crate::error::N3Error;
 use crate::matcher::{atom_constants, Delta};
 use crate::reasoner::instantiate;
@@ -20,7 +20,7 @@ use crate::srl::analyze::{dependencies, stratify, Dependency, Stratification};
 use crate::srl::expr::ebv;
 use crate::syntax::srl::{Expr, RuleSet};
 use crate::terms::TermStore;
-use shared::reasoning::dred::{Change, Dred, DredEngine, Rules, TripleSet};
+use shared::reasoning::dred::{with_old_store, Change, Dred, DredEngine, Rules, TripleSet};
 use shared::terms::Binding;
 use shared::triple::Triple;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -49,9 +49,24 @@ impl SrlDredReasoner {
     /// # Errors
     /// As [`SrlReasoner::infer_with`]
     pub fn new(
+        reasoner: SrlReasoner,
+        set: &RuleSet,
+        stratification: Stratification,
+    ) -> Result<Self, N3Error> {
+        SrlDredReasoner::with_counting(reasoner, set, stratification, false)
+    }
+
+    /// As [`SrlDredReasoner::new`], and with `counting` set, maintains each layer without
+    /// recursion by counting how many rule instances derive each triple instead of searching for
+    /// another derivation: bulk changes go faster, loading slower
+    ///
+    /// # Errors
+    /// As [`SrlReasoner::infer_with`]
+    pub fn with_counting(
         mut reasoner: SrlReasoner,
         set: &RuleSet,
         stratification: Stratification,
+        counting: bool,
     ) -> Result<Self, N3Error> {
         let base: Vec<Triple> = reasoner.evaluation.order.clone();
         if stratification == Stratification::Chains || reasoner.proofs.is_some() {
@@ -137,7 +152,7 @@ impl SrlDredReasoner {
             keyed,
             error: None,
         };
-        let dred = Dred::load(&mut engine, base);
+        let dred = Dred::load_counting(&mut engine, base, counting);
         engine.check()?;
         let engine = Box::new(engine);
         Ok(SrlDredReasoner {
@@ -579,8 +594,122 @@ impl Engine {
         }
         match std::mem::take(&mut self.reasoner.collect) {
             Collect::Record(seen) | Collect::Peek(seen) => seen,
+            Collect::Tally(tally) => tally.into_iter().collect(),
             Collect::Off => HashSet::new(),
         }
+    }
+
+    /// The bindings a rule's negations see when one of their patterns matches a fact of `delta`:
+    /// only what the steps before each `NOT` bind
+    fn negated_seeds(&mut self, index: usize, delta: &[Triple]) -> Vec<Binding> {
+        let rule = &self.rules[index];
+        let reasoner = &mut self.reasoner;
+        let mut seeds = Vec::new();
+        let mut seen = HashSet::new();
+        for (position, step) in rule.steps.iter().enumerate() {
+            let Step::Not { steps: inner, .. } = step else {
+                continue;
+            };
+            let mut outer = BTreeSet::new();
+            for step in &rule.steps[..position] {
+                if let Step::Match(atoms) = step {
+                    atoms.iter().for_each(|atom| atom.variables(&mut outer));
+                }
+            }
+            for atom in negated_atoms(inner) {
+                let matched = reasoner
+                    .context
+                    .matcher(
+                        &mut reasoner.store,
+                        &reasoner.evaluation.index,
+                        &reasoner.evaluation.sequence,
+                    )
+                    .solve(
+                        std::slice::from_ref(atom),
+                        Some((0, Delta::Facts(delta))),
+                        Binding::new(),
+                    );
+                for mut binding in matched {
+                    binding.retain(|variable, _| outer.contains(variable));
+                    if seen.insert(key(&binding)) {
+                        seeds.push(binding);
+                    }
+                }
+            }
+        }
+        seeds
+    }
+
+    /// What each solution concludes, once for each solution, without storing any
+    fn tallying(&mut self, instances: Vec<(usize, Binding, bool)>) -> Vec<Triple> {
+        self.reasoner.collect = Collect::Tally(Vec::new());
+        for (index, solution, _) in instances {
+            let rule = &self.rules[index];
+            if let Err(error) = self.reasoner.fire(index, rule, vec![solution], &self.run) {
+                self.error.get_or_insert(error);
+            }
+        }
+        match std::mem::take(&mut self.reasoner.collect) {
+            Collect::Tally(tally) => tally,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Each distinct solution of the layer's rules over the store with a body fact in `positive`
+    /// or a negated pattern matching a fact in `negated`, and whether a body fact found it
+    fn touched(
+        &mut self,
+        stratum: usize,
+        positive: &[Triple],
+        negated: &[Triple],
+    ) -> Vec<(usize, Binding, bool)> {
+        let general = self.layers[stratum].general.clone();
+        let mut instances = Vec::new();
+        for index in general {
+            let mut seen = HashSet::new();
+            for (step, atom, _) in seeds_of(&self.rules[index], index) {
+                let seed = Seed {
+                    step,
+                    atom,
+                    delta: Delta::Facts(positive),
+                };
+                let rule = &self.rules[index];
+                for solution in self.reasoner.solutions(rule, Some(seed), &self.run) {
+                    if seen.insert(key(&solution)) {
+                        instances.push((index, solution, true));
+                    }
+                }
+            }
+            let seeds = self.negated_seeds(index, negated);
+            if seeds.is_empty() {
+                continue;
+            }
+            let rule = &self.rules[index];
+            let solutions =
+                self.reasoner
+                    .run_steps(&rule.steps, rule.ground, seeds, None, &self.run);
+            for solution in solutions {
+                if seen.insert(key(&solution)) {
+                    instances.push((index, solution, false));
+                }
+            }
+        }
+        instances
+    }
+
+    /// Whether a solution of rule `index` holds over the store
+    fn fires(&mut self, index: usize, solution: &Binding) -> bool {
+        let rule = &self.rules[index];
+        !self
+            .reasoner
+            .run_steps(
+                &rule.steps,
+                rule.ground,
+                vec![solution.clone()],
+                None,
+                &self.run,
+            )
+            .is_empty()
     }
 
     /// What each group of a rule concludes over the store, by its key values: the group with
@@ -723,45 +852,11 @@ impl DredEngine for Engine {
         let general = self.layers[stratum].general.clone();
         self.collecting(Collect::Peek(HashSet::new()), |engine| {
             for index in general {
-                let rule = &engine.rules[index];
-                let mut seeds = Vec::new();
-                let mut seen = HashSet::new();
-                for (position, step) in rule.steps.iter().enumerate() {
-                    let Step::Not { steps: inner, .. } = step else {
-                        continue;
-                    };
-                    // The negation sees only what the steps before it bound
-                    let mut outer = BTreeSet::new();
-                    for step in &rule.steps[..position] {
-                        if let Step::Match(atoms) = step {
-                            atoms.iter().for_each(|atom| atom.variables(&mut outer));
-                        }
-                    }
-                    let reasoner = &mut engine.reasoner;
-                    for atom in negated_atoms(inner) {
-                        let matched = reasoner
-                            .context
-                            .matcher(
-                                &mut reasoner.store,
-                                &reasoner.evaluation.index,
-                                &reasoner.evaluation.sequence,
-                            )
-                            .solve(
-                                std::slice::from_ref(atom),
-                                Some((0, Delta::Facts(delta))),
-                                Binding::new(),
-                            );
-                        for mut binding in matched {
-                            binding.retain(|variable, _| outer.contains(variable));
-                            if seen.insert(key(&binding)) {
-                                seeds.push(binding);
-                            }
-                        }
-                    }
-                }
+                let seeds = engine.negated_seeds(index, delta);
                 if seeds.is_empty() {
                     continue;
                 }
+                let rule = &engine.rules[index];
                 let steps: Vec<Step> = if checked {
                     rule.steps.clone()
                 } else {
@@ -781,6 +876,48 @@ impl DredEngine for Engine {
         })
         .into_iter()
         .collect()
+    }
+
+    fn is_recursive(&self, stratum: usize) -> bool {
+        self.layers[stratum]
+            .general
+            .iter()
+            .any(|&index| self.recursive[index])
+    }
+
+    fn count_changes(
+        &mut self,
+        stratum: usize,
+        added: &[Triple],
+        removed: &[Triple],
+    ) -> Option<(Vec<Triple>, Vec<Triple>)> {
+        // A `NOT` holds patterns and filters, so a changed fact it matches may leave it as it was:
+        // an instance found only through one is checked in the other state too
+        let mut started = self.touched(stratum, added, removed);
+        let stopped = with_old_store(self, added, removed, |engine| {
+            started
+                .retain(|(index, solution, positive)| *positive || !engine.fires(*index, solution));
+            engine.touched(stratum, removed, added)
+        });
+        let stopped = stopped
+            .into_iter()
+            .filter(|(index, solution, positive)| *positive || !self.fires(*index, solution))
+            .collect();
+        let started = self.tallying(started);
+        let stopped = self.tallying(stopped);
+        Some((started, stopped))
+    }
+
+    fn instances(&mut self, stratum: usize) -> Option<Vec<Triple>> {
+        let general = self.layers[stratum].general.clone();
+        let mut instances = Vec::new();
+        for index in general {
+            let rule = &self.rules[index];
+            for solution in self.reasoner.solutions(rule, None, &self.run) {
+                instances.push((index, solution, true));
+            }
+        }
+        Some(self.tallying(instances))
     }
 
     fn derivations(

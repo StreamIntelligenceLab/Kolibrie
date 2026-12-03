@@ -85,6 +85,19 @@ impl Steps {
 /// Applies random insertions and deletions drawn from `universe`, and after every step checks
 /// the maintained facts and the reported change against a fresh materialisation
 fn check_each_step(rules: &[Rule], terms: &SharedTerms, universe: &[Triple], seeds: u64) {
+    for counting in [false, true] {
+        check_each_step_counting(rules, terms, universe, seeds, counting);
+    }
+}
+
+/// As [`check_each_step`], with strata without recursion counted or not
+fn check_each_step_counting(
+    rules: &[Rule],
+    terms: &SharedTerms,
+    universe: &[Triple],
+    seeds: u64,
+    counting: bool,
+) {
     let positive = rules.iter().all(|r| r.negative_premise.is_empty());
     for seed in 1..=seeds {
         let mut steps = Steps(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -93,8 +106,9 @@ fn check_each_step(rules: &[Rule], terms: &SharedTerms, universe: &[Triple], see
             .filter(|_| steps.below(3) == 0)
             .cloned()
             .collect();
-        let mut maintained = DredReasoner::new(rules.to_vec(), terms.clone(), initial)
-            .expect("the rules are stratifiable");
+        let mut maintained =
+            DredReasoner::with_counting(rules.to_vec(), terms.clone(), initial, counting)
+                .expect("the rules are stratifiable");
         for step in 0..120 {
             let mut pick = |count: usize| -> Vec<Triple> {
                 (0..steps.below(count))
@@ -111,7 +125,10 @@ fn check_each_step(rules: &[Rule], terms: &SharedTerms, universe: &[Triple], see
                 .expect("the rules are stratifiable")
                 .facts();
             if let Some(mismatch) = Mismatch::between(&after, &fresh) {
-                panic!("seed {seed} step {step} (+{insertions:?} -{deletions:?}): {mismatch}");
+                panic!(
+                    "counting {counting} seed {seed} step {step} (+{insertions:?} \
+                     -{deletions:?}): {mismatch}"
+                );
             }
             if positive {
                 let oracle = semi_naive(rules, terms, maintained.base());

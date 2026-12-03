@@ -147,6 +147,8 @@ enum Collect {
     Record(HashSet<Triple>),
     /// Records them without adding any
     Peek(HashSet<Triple>),
+    /// Records every one without adding any, once for each solution concluding it
+    Tally(Vec<Triple>),
 }
 
 /// The witnesses of head blank nodes, by rule index and solution
@@ -563,6 +565,10 @@ impl SrlReasoner {
             Collect::Off => {}
             Collect::Record(seen) => seen.extend(triples.iter().map(|(t, _)| t.clone())),
             Collect::Peek(seen) => {
+                seen.extend(triples.into_iter().map(|(t, _)| t));
+                return Ok(());
+            }
+            Collect::Tally(seen) => {
                 seen.extend(triples.into_iter().map(|(t, _)| t));
                 return Ok(());
             }

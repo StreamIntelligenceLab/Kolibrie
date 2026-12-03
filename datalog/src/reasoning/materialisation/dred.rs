@@ -15,7 +15,7 @@ use crate::reasoning::rules::{evaluate_filters, join_order, matches_rule_pattern
 use crate::reasoning::Reasoner;
 use shared::dataset_index::{DatasetIndex, GraphId};
 use shared::dictionary::Dictionary;
-use shared::reasoning::dred::{Change, Dred, DredEngine, Rules, TripleSet};
+use shared::reasoning::dred::{with_old_store, Change, Dred, DredEngine, Rules, TripleSet};
 use shared::rule::{pattern_variables, Rule};
 use shared::term_encoder::SharedTerms;
 use shared::terms::{Term, TriplePattern};
@@ -28,7 +28,7 @@ type Binding = HashMap<String, u32>;
 /// A stratified Datalog materialisation maintained by delete and rederive
 ///
 /// Negated premises are honoured: a rule set whose negation runs through its own recursion is
-/// refused. Strata with negation or without a premise are recomputed when their input changes.
+/// refused. Strata with a rule without a premise are recomputed when their input changes.
 #[derive(Debug, Clone)]
 pub struct DredReasoner {
     engine: Engine,
@@ -42,6 +42,18 @@ impl DredReasoner {
         terms: SharedTerms,
         base: impl IntoIterator<Item = Triple>,
     ) -> Result<Self, String> {
+        DredReasoner::with_counting(rules, terms, base, false)
+    }
+
+    /// As [`DredReasoner::new`], and with `counting` set, maintains each stratum without recursion
+    /// by counting how many rule instances derive each fact instead of searching for another
+    /// derivation: bulk changes go faster, loading slower
+    pub fn with_counting(
+        rules: Vec<Rule>,
+        terms: SharedTerms,
+        base: impl IntoIterator<Item = Triple>,
+        counting: bool,
+    ) -> Result<Self, String> {
         let mut reasoner = Reasoner::new();
         reasoner.adopt_terms(terms);
         for rule in rules {
@@ -49,7 +61,7 @@ impl DredReasoner {
         }
         let strata = stratify(&reasoner.rules)?;
         let mut engine = Engine { reasoner, strata };
-        let dred = Dred::load(&mut engine, base);
+        let dred = Dred::load_counting(&mut engine, base, counting);
         Ok(DredReasoner { engine, dred })
     }
 
@@ -328,6 +340,63 @@ impl Engine {
         ControlFlow::Continue(())
     }
 
+    /// One conclusion for each distinct rule instance that fires over the store and has a
+    /// premise in `positive` or a negated premise in `negated`
+    fn touched(
+        &self,
+        stratum: usize,
+        positive: &[Triple],
+        negated: &[Triple],
+    ) -> Option<Vec<Triple>> {
+        let engine = self;
+        let mut instances: Vec<(usize, Binding)> = Vec::new();
+        let mut seen: HashSet<(usize, Vec<(String, u32)>)> = HashSet::new();
+        let mut keep = |r: usize, binding: Binding| {
+            let mut key: Vec<(String, u32)> =
+                binding.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            key.sort();
+            if seen.insert((r, key)) {
+                instances.push((r, binding));
+            }
+        };
+        for &r in &engine.strata[stratum].rules {
+            let rule = &engine.reasoner.rules[r];
+            for (i, premise) in rule.premise.iter().enumerate() {
+                let seeds: Vec<Binding> = positive
+                    .iter()
+                    .filter_map(|fact| {
+                        let mut binding = Binding::new();
+                        matches_rule_pattern(premise, fact, &mut binding).then_some(binding)
+                    })
+                    .collect();
+                if !seeds.is_empty() {
+                    for binding in engine.join_rest(rule, i, seeds) {
+                        keep(r, binding);
+                    }
+                }
+            }
+            for pattern in &rule.negative_premise {
+                for fact in negated {
+                    let mut seed = Binding::new();
+                    if matches_rule_pattern(pattern, fact, &mut seed) {
+                        let _ = engine.each_solution(&rule.premise, seed, &mut |binding| {
+                            keep(r, binding.clone());
+                            ControlFlow::Continue(())
+                        });
+                    }
+                }
+            }
+        }
+        engine.with_dictionary(|dictionary| {
+            let mut out = Vec::new();
+            for (r, binding) in instances.drain(..) {
+                let rule = &engine.reasoner.rules[r];
+                engine.conclude(rule, vec![binding], true, dictionary, &mut out);
+            }
+            out
+        })
+    }
+
     /// Every binding satisfying all of a rule's premises over the store
     fn solutions(&self, rule: &Rule) -> Vec<Binding> {
         match rule.premise.first() {
@@ -421,6 +490,36 @@ impl DredEngine for Engine {
             out
         })
         .unwrap_or_default()
+    }
+
+    fn is_recursive(&self, stratum: usize) -> bool {
+        self.strata[stratum].recursive
+    }
+
+    fn count_changes(
+        &mut self,
+        stratum: usize,
+        added: &[Triple],
+        removed: &[Triple],
+    ) -> Option<(Vec<Triple>, Vec<Triple>)> {
+        // A negated premise binds nothing of its own, so matching a changed fact decides it
+        let started = self.touched(stratum, added, removed)?;
+        let stopped = with_old_store(self, added, removed, |engine| {
+            engine.touched(stratum, removed, added)
+        })?;
+        Some((started, stopped))
+    }
+
+    fn instances(&mut self, stratum: usize) -> Option<Vec<Triple>> {
+        let engine = &*self;
+        engine.with_dictionary(|dictionary| {
+            let mut out = Vec::new();
+            for &r in &engine.strata[stratum].rules {
+                let rule = &engine.reasoner.rules[r];
+                engine.conclude(rule, engine.solutions(rule), true, dictionary, &mut out);
+            }
+            out
+        })
     }
 
     fn fire_negated(&mut self, stratum: usize, delta: &[Triple], checked: bool) -> Vec<Triple> {

@@ -73,6 +73,7 @@ fn check_case(
     case: &Case,
     stratification: Stratification,
     seed: u64,
+    counting: bool,
 ) -> Result<Option<bool>, String> {
     let text = std::fs::read_to_string(&case.action).map_err(|e| e.to_string())?;
     let base_iri = format!("file://{}", case.action.display());
@@ -106,8 +107,8 @@ fn check_case(
         return Ok(None);
     }
 
-    let mut maintained =
-        SrlDredReasoner::new(reasoner, &set, stratification).map_err(|e| e.to_string())?;
+    let mut maintained = SrlDredReasoner::with_counting(reasoner, &set, stratification, counting)
+        .map_err(|e| e.to_string())?;
     let mut steps = Steps(0x9e37_79b9_7f4a_7c15 ^ (seed << 8) ^ case.name.len() as u64 | 1);
     for step in 0..STEPS {
         let base: Vec<Triple> = maintained.base().iter().cloned().collect();
@@ -155,12 +156,15 @@ fn check(dirs: &[&str], stratification: Stratification) -> (usize, usize) {
                 continue;
             }
             for seed in 0..SEEDS {
-                match check_case(&case, stratification, seed) {
-                    Ok(Some(true)) => incremental += 1,
-                    Ok(Some(false)) => from_scratch += 1,
-                    Ok(None) => {}
-                    Err(reason) => {
-                        failures.push(format!("{dir}/{} seed {seed}: {reason}", case.name))
+                for counting in [false, true] {
+                    match check_case(&case, stratification, seed, counting) {
+                        Ok(Some(true)) => incremental += 1,
+                        Ok(Some(false)) => from_scratch += 1,
+                        Ok(None) => {}
+                        Err(reason) => failures.push(format!(
+                            "{dir}/{} seed {seed} counting {counting}: {reason}",
+                            case.name
+                        )),
                     }
                 }
             }
@@ -335,7 +339,7 @@ fn groups_beside_patterns_follow_random_base_changes() {
 fn follows_random_changes(rules: &str, data: &str, seeds: u64, steps_per_seed: usize) {
     let set = parse_ruleset(rules, None).expect("parses");
     let data = n3::srl::parse_turtle(data, None).expect("data").statements;
-    for seed in 1..=seeds {
+    for (seed, counting) in (1..=seeds).flat_map(|seed| [(seed, false), (seed, true)]) {
         let mut reasoner = SrlReasoner::new();
         reasoner.pin_clock(CLOCK);
         let universe: Vec<Triple> = data
@@ -350,7 +354,8 @@ fn follows_random_changes(rules: &str, data: &str, seeds: u64, steps_per_seed: u
             .collect();
         reasoner.load_triples(&initial);
         let mut maintained =
-            SrlDredReasoner::new(reasoner, &set, Stratification::Spec).expect("maintains");
+            SrlDredReasoner::with_counting(reasoner, &set, Stratification::Spec, counting)
+                .expect("maintains");
         assert!(maintained.is_incremental());
         for step in 0..steps_per_seed {
             let mut pick = |count: usize| -> Vec<Triple> {
@@ -369,7 +374,7 @@ fn follows_random_changes(rules: &str, data: &str, seeds: u64, steps_per_seed: u
             let actual = statements(maintained.store(), maintained.facts());
             assert!(
                 n3::srl::iso::isomorphic(&actual, &expected),
-                "seed {seed} step {step}: extra {:?} missing {:?}",
+                "seed {seed} counting {counting} step {step}: extra {:?} missing {:?}",
                 n3::srl::iso::difference(&actual, &expected),
                 n3::srl::iso::difference(&expected, &actual)
             );

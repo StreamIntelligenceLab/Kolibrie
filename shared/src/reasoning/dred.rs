@@ -47,6 +47,34 @@ pub trait DredEngine {
     /// Whether a change to `fact` can change what a stratum derives
     fn affected_by(&self, stratum: usize, fact: &Triple) -> bool;
 
+    /// Whether some rule of a stratum reads what a rule of the stratum concludes; a stratum that
+    /// does not can have its derivations counted
+    fn is_recursive(&self, _stratum: usize) -> bool {
+        true
+    }
+
+    /// For a monotone stratum without recursion, after `added` entered the store and `removed`
+    /// left it, one conclusion for each distinct rule instance that fires now and did not, and
+    /// one for each that fired and does not, or `None` when the engine does not count instances
+    ///
+    /// [`with_old_store`] shows the store as it was. An instance with a body fact in `added` did
+    /// not fire before, and one with a body fact in `removed` does not fire now; one found only
+    /// through a negated pattern must be checked in the other state too.
+    fn count_changes(
+        &mut self,
+        _stratum: usize,
+        _added: &[Triple],
+        _removed: &[Triple],
+    ) -> Option<(Vec<Triple>, Vec<Triple>)> {
+        None
+    }
+
+    /// One conclusion for each instance of a monotone stratum's rules that fires over the store,
+    /// without storing any, or `None` when the engine does not count instances
+    fn instances(&mut self, _stratum: usize) -> Option<Vec<Triple>> {
+        None
+    }
+
     /// Whether a stratum also reads the base facts on their own, so that a base change leaving
     /// the store as it was still changes what it derives; such a stratum is recomputed then
     fn reads_base(&self, _stratum: usize) -> bool {
@@ -105,6 +133,26 @@ pub trait DredEngine {
 
     /// Takes `fact` out of the store, returning whether it was there
     fn remove(&mut self, fact: &Triple) -> bool;
+}
+
+/// Runs `inspect` over the store as it was before `added` entered it and `removed` left it, then
+/// puts the store back
+pub fn with_old_store<E: DredEngine + ?Sized, R>(
+    engine: &mut E,
+    added: &[Triple],
+    removed: &[Triple],
+    inspect: impl FnOnce(&mut E) -> R,
+) -> R {
+    let restored: Vec<&Triple> = removed.iter().filter(|fact| engine.insert(fact)).collect();
+    let hidden: Vec<&Triple> = added.iter().filter(|fact| engine.remove(fact)).collect();
+    let result = inspect(engine);
+    for fact in hidden {
+        engine.insert(fact);
+    }
+    for fact in restored {
+        engine.remove(fact);
+    }
+    result
 }
 
 /// Which rules of a stratum [`DredEngine::derivations`] looks at
@@ -169,12 +217,22 @@ impl Net {
 #[derive(Debug, Clone)]
 pub struct Dred {
     base: TripleSet,
-    owners: HashMap<Triple, Vec<usize>, TermBuildHasher>,
+    owners: HashMap<Triple, Vec<Owner>, TermBuildHasher>,
     /// How many facts each stratum derives
     owned: Vec<usize>,
+    /// Whether each stratum's derivations are counted, in each owner's count of what it derives
+    counted: Vec<bool>,
     cutoff_share: f64,
     cutoff_floor: usize,
     backward_budget: Option<usize>,
+}
+
+/// A stratum's claim on a fact
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Owner {
+    stratum: usize,
+    /// How many of the stratum's rule instances conclude the fact, when the stratum counts them
+    count: u32,
 }
 
 impl Default for Dred {
@@ -183,6 +241,7 @@ impl Default for Dred {
             base: TripleSet::default(),
             owners: HashMap::default(),
             owned: Vec::new(),
+            counted: Vec::new(),
             cutoff_share: 0.5,
             cutoff_floor: 64,
             backward_budget: None,
@@ -193,12 +252,36 @@ impl Default for Dred {
 impl Dred {
     /// Materialises `base` from scratch, stratum by stratum
     pub fn load(engine: &mut impl DredEngine, base: impl IntoIterator<Item = Triple>) -> Self {
+        Dred::load_counting(engine, base, false)
+    }
+
+    /// As [`Dred::load`], and with `counting` set, keeps for each monotone stratum without
+    /// recursion how many rule instances conclude each fact, so that it is maintained by counting
+    /// rather than by searching for other derivations
+    pub fn load_counting(
+        engine: &mut impl DredEngine,
+        base: impl IntoIterator<Item = Triple>,
+        counting: bool,
+    ) -> Self {
         let mut dred = Dred::default();
         for fact in base {
             engine.insert(&fact);
             dred.base.insert(fact);
         }
+        dred.counted = vec![false; engine.strata()];
         for stratum in 0..engine.strata() {
+            let countable = counting
+                && engine.is_monotone(stratum)
+                && !engine.is_recursive(stratum)
+                && !engine.reads_base(stratum);
+            if let Some(instances) = countable.then(|| engine.instances(stratum)).flatten() {
+                dred.counted[stratum] = true;
+                for fact in instances {
+                    dred.count_up(&fact, stratum);
+                    engine.insert(&fact);
+                }
+                continue;
+            }
             for fact in engine.recompute(stratum) {
                 dred.own(&fact, stratum);
             }
@@ -271,7 +354,7 @@ impl Dred {
             match self.owners.get(fact) {
                 Some(owners) => {
                     for owner in owners {
-                        suspects[*owner].insert(fact.clone());
+                        suspects[owner.stratum].insert(fact.clone());
                     }
                 }
                 None => {
@@ -296,6 +379,12 @@ impl Dred {
             if own.is_empty() && !base_read && !net.touches(engine, stratum) {
                 continue;
             }
+            // Counted claims rest on lower strata alone, so suspects need no check
+            if self.counted.get(stratum) == Some(&true)
+                && self.count(engine, stratum, &mut suspects, &mut net)
+            {
+                continue;
+            }
             if engine.is_monotone(stratum) && !base_read {
                 self.forward_backward_forward(engine, stratum, own, &mut suspects, &mut net);
             } else if base_read || !self.regroup(engine, stratum, &mut suspects, &mut net) {
@@ -307,10 +396,10 @@ impl Dred {
 
     fn own(&mut self, fact: &Triple, stratum: usize) -> bool {
         let owners = self.owners.entry(fact.clone()).or_default();
-        if owners.contains(&stratum) {
+        if owners.iter().any(|owner| owner.stratum == stratum) {
             return false;
         }
-        owners.push(stratum);
+        owners.push(Owner { stratum, count: 0 });
         if self.owned.len() <= stratum {
             self.owned.resize(stratum + 1, 0);
         }
@@ -321,7 +410,37 @@ impl Dred {
     fn owned_by(&self, fact: &Triple, stratum: usize) -> bool {
         self.owners
             .get(fact)
-            .is_some_and(|owners| owners.contains(&stratum))
+            .is_some_and(|owners| owners.iter().any(|owner| owner.stratum == stratum))
+    }
+
+    /// Counts one more instance of a stratum concluding `fact`, returning whether the stratum
+    /// claims it now and did not
+    fn count_up(&mut self, fact: &Triple, stratum: usize) -> bool {
+        let owners = self.owners.entry(fact.clone()).or_default();
+        if let Some(owner) = owners.iter_mut().find(|owner| owner.stratum == stratum) {
+            owner.count += 1;
+            return false;
+        }
+        owners.push(Owner { stratum, count: 1 });
+        if self.owned.len() <= stratum {
+            self.owned.resize(stratum + 1, 0);
+        }
+        self.owned[stratum] += 1;
+        true
+    }
+
+    /// Counts one instance fewer; at none the stratum drops its claim as [`Dred::disown`] does,
+    /// returning whether nothing keeps the fact
+    fn count_down(&mut self, fact: &Triple, stratum: usize, suspects: &mut [TripleSet]) -> bool {
+        let Some(owner) = self
+            .owners
+            .get_mut(fact)
+            .and_then(|owners| owners.iter_mut().find(|owner| owner.stratum == stratum))
+        else {
+            return false;
+        };
+        owner.count = owner.count.saturating_sub(1);
+        owner.count == 0 && self.disown(fact, stratum, suspects)
     }
 
     /// Whether `fact` stays in the store whatever this stratum decides: it is a base fact, or a
@@ -331,7 +450,7 @@ impl Dred {
             || self
                 .owners
                 .get(fact)
-                .is_some_and(|owners| owners.iter().any(|owner| *owner < stratum))
+                .is_some_and(|owners| owners.iter().any(|owner| owner.stratum < stratum))
     }
 
     /// Drops a stratum's claim on `fact`, returning whether nothing keeps it in the store; a
@@ -341,7 +460,7 @@ impl Dred {
             return false;
         };
         let before = owners.len();
-        owners.retain(|owner| *owner != stratum);
+        owners.retain(|owner| owner.stratum != stratum);
         if owners.len() < before {
             self.owned[stratum] -= 1;
         }
@@ -349,8 +468,8 @@ impl Dred {
             self.owners.remove(fact);
             return !self.base.contains(fact);
         }
-        for owner in owners.iter().filter(|owner| **owner > stratum) {
-            suspects[*owner].insert(fact.clone());
+        for owner in owners.iter().filter(|owner| owner.stratum > stratum) {
+            suspects[owner.stratum].insert(fact.clone());
         }
         false
     }
@@ -651,6 +770,40 @@ impl Dred {
             .all(|premise| self.premise_holds(premise, stratum, proof))
     }
 
+    /// Brings a counted stratum up to date, returning whether the engine could count
+    fn count(
+        &mut self,
+        engine: &mut impl DredEngine,
+        stratum: usize,
+        suspects: &mut [TripleSet],
+        net: &mut Net,
+    ) -> bool {
+        let read = |facts: &TripleSet| -> Vec<Triple> {
+            facts
+                .iter()
+                .filter(|fact| engine.affected_by(stratum, fact))
+                .cloned()
+                .collect()
+        };
+        let (added, removed) = (read(&net.added), read(&net.removed));
+        let Some((started, stopped)) = engine.count_changes(stratum, &added, &removed) else {
+            self.counted[stratum] = false;
+            return false;
+        };
+        // Counting up first leaves a fact that one instance replaces with another in the store
+        for fact in started {
+            if self.count_up(&fact, stratum) && engine.insert(&fact) {
+                net.add(&fact);
+            }
+        }
+        for fact in stopped {
+            if self.count_down(&fact, stratum, suspects) && engine.remove(&fact) {
+                net.remove(&fact);
+            }
+        }
+        true
+    }
+
     /// Brings a stratum up to date group by group when the engine can, returning whether it did
     ///
     /// Its suspects need no check: the stratum reads nothing it derives, so its claims rest on
@@ -688,10 +841,14 @@ impl Dred {
         suspects: &mut [TripleSet],
         net: &mut Net,
     ) {
+        // A recomputed stratum's claims carry no count, so it is no longer counted
+        if let Some(counted) = self.counted.get_mut(stratum) {
+            *counted = false;
+        }
         let previous: Vec<Triple> = self
             .owners
             .iter()
-            .filter(|(_, owners)| owners.contains(&stratum))
+            .filter(|(_, owners)| owners.iter().any(|owner| owner.stratum == stratum))
             .map(|(fact, _)| fact.clone())
             .collect();
         let mut withdrawn = TripleSet::default();
@@ -860,6 +1017,19 @@ mod tests {
             }
         }
 
+        /// The head of each rule, its only instance, that holds and has a positive atom in
+        /// `positive` or a negative one in `negated`
+        fn touched(&self, stratum: usize, positive: &[Triple], negated: &[Triple]) -> Vec<Triple> {
+            let touches =
+                |atoms: &[u32], facts: &[Triple]| atoms.iter().any(|a| facts.contains(&atom(*a)));
+            self.strata[stratum]
+                .iter()
+                .filter(|r| touches(&r.positive, positive) || touches(&r.negative, negated))
+                .filter(|r| self.holds(r))
+                .map(|r| atom(r.head))
+                .collect()
+        }
+
         fn reads_itself(&self, stratum: usize) -> bool {
             let rules = &self.strata[stratum];
             rules.iter().any(|r| {
@@ -976,6 +1146,39 @@ mod tests {
             }
         }
 
+        fn is_recursive(&self, stratum: usize) -> bool {
+            let rules = &self.strata[stratum];
+            rules.iter().any(|r| {
+                r.positive
+                    .iter()
+                    .any(|a| rules.iter().any(|h| h.head == *a))
+            })
+        }
+
+        fn count_changes(
+            &mut self,
+            stratum: usize,
+            added: &[Triple],
+            removed: &[Triple],
+        ) -> Option<(Vec<Triple>, Vec<Triple>)> {
+            // A negated atom matching a changed fact decides the instance, so no check is needed
+            let started = self.touched(stratum, added, removed);
+            let stopped = with_old_store(self, added, removed, |toy| {
+                toy.touched(stratum, removed, added)
+            });
+            Some((started, stopped))
+        }
+
+        fn instances(&mut self, stratum: usize) -> Option<Vec<Triple>> {
+            Some(
+                self.strata[stratum]
+                    .iter()
+                    .filter(|r| self.holds(r))
+                    .map(|r| atom(r.head))
+                    .collect(),
+            )
+        }
+
         fn maintain_groups(
             &mut self,
             stratum: usize,
@@ -1027,8 +1230,11 @@ mod tests {
         for budget in [None, Some(1), Some(0)] {
             for maintains_negation in [true, false] {
                 for maintains_groups in [true, false] {
-                    let engine = || Toy::new(program(), maintains_negation, maintains_groups);
-                    check_each_step_budget(program, &engine, initial, steps, cutoff, budget);
+                    for counting in [true, false] {
+                        let engine = || Toy::new(program(), maintains_negation, maintains_groups);
+                        let settings = (cutoff, budget, counting);
+                        check_each_step_budget(program, &engine, initial, steps, settings);
+                    }
                 }
             }
         }
@@ -1039,11 +1245,10 @@ mod tests {
         engine: &dyn Fn() -> Toy,
         initial: &[u32],
         steps: &[(&[u32], &[u32])],
-        cutoff: Option<(f64, usize)>,
-        budget: Option<usize>,
+        (cutoff, budget, counting): (Option<(f64, usize)>, Option<usize>, bool),
     ) {
         let mut engine = engine();
-        let mut dred = Dred::load(&mut engine, initial.iter().map(|a| atom(*a)));
+        let mut dred = Dred::load_counting(&mut engine, initial.iter().map(|a| atom(*a)), counting);
         if let Some((share, floor)) = cutoff {
             dred.set_overdeletion_cutoff(share, floor);
         }
