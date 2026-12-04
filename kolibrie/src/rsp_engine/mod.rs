@@ -859,7 +859,8 @@ where
                     register_window!(SingleThread, window, processor);
                 }
                 OperationMode::MultiThread => {
-                    let progress = Arc::new(WindowProgress::default());
+                    let progress =
+                        Arc::new(WindowProgress::new(self.window_configs[window_idx].width));
                     window_progress.push(progress.clone());
                     window_threads.push(register_window!(
                         MultiThread,
@@ -1096,19 +1097,20 @@ where
         let Some(reclaimer) = &mut self.term_reclaimer else {
             return;
         };
-        let Some(now) = reclaimer.due() else {
+        let held = self.windows.iter().map(|window| window.holds_items_from());
+        let Some(cutoff) = reclaimer.due(held) else {
             return;
         };
         let mut store = self.r2r.lock().unwrap();
         let Some(simple_r2r) = store.as_any_mut().downcast_mut::<SimpleR2R>() else {
             return;
         };
-        let freed = reclaimer.sweep(now, |id| simple_r2r.holds_term(id));
-        debug!("Reclaimed {} stream terms at {}", freed, now);
+        let freed = reclaimer.sweep(cutoff, |id| simple_r2r.holds_term(id));
+        debug!("Reclaimed {} stream terms seen before {}", freed, cutoff);
     }
 
     /// Frees stream terms from the dictionary once no window can still hold them; requires the
-    /// SimpleR2R operator and is refused with cross-window reasoning
+    /// SimpleR2R operator, and is refused with any reasoning or results that outlive a report
     pub(crate) fn enable_term_reclamation(&mut self) -> Result<(), String> {
         if self.cross_window_enabled {
             return Err(
@@ -1122,6 +1124,18 @@ where
                 .as_any_mut()
                 .downcast_mut::<SimpleR2R>()
                 .ok_or("reclaiming stream terms requires the SimpleR2R operator")?;
+            if simple_r2r.window_reasoning() != WindowReasoningMode::FromScratch {
+                return Err(
+                    "reclaiming stream terms requires rules over each window to be \
+                            evaluated from scratch, as their incremental state outlives a report"
+                        .to_string(),
+                );
+            }
+            if simple_r2r.hybrid_enabled() {
+                return Err("reclaiming stream terms cannot be combined with hybrid \
+                            probabilistic results, which are kept between reports"
+                    .to_string());
+            }
             simple_r2r.reclaim_stream_terms();
             simple_r2r.item.terms()
         };

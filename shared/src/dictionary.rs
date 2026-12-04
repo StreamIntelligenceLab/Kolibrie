@@ -24,13 +24,12 @@ pub struct Dictionary {
     stream_slots: Vec<StreamSlot>,
     stream_free: VecDeque<(u32, u64)>,
     reuse_before: u64,
-    high_water: u64,
 }
 
 /// What a stream id currently holds
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamSlot {
-    Transient(u64),
+    Transient { last_seen: u64, pending: u32 },
     Pinned,
     Free,
 }
@@ -45,7 +44,6 @@ impl Dictionary {
             stream_slots: Vec::new(),
             stream_free: VecDeque::new(),
             reuse_before: 0,
-            high_water: 0,
         }
     }
 
@@ -70,10 +68,12 @@ impl Dictionary {
     }
 
     /// Returns `value`'s id, interning it as a stream term that [`Self::sweep`] may reclaim once
-    /// nothing has touched it for a horizon
+    /// every occurrence encoded this way has arrived through [`Self::touch`] and left the windows
     pub fn encode_transient(&mut self, value: &str) -> u32 {
         if let Some(&id) = self.string_to_id.get(value) {
-            self.touch(id, self.high_water);
+            if let Some(StreamSlot::Transient { pending, .. }) = self.stream_slot_mut(id) {
+                *pending = pending.saturating_add(1);
+            }
             return id;
         }
         let id = match self.reusable_stream_id() {
@@ -91,45 +91,51 @@ impl Dictionary {
             }
         };
         let slot = Self::slot_index(id);
-        self.stream_slots[slot] = StreamSlot::Transient(self.high_water);
+        self.stream_slots[slot] = StreamSlot::Transient {
+            last_seen: 0,
+            pending: 1,
+        };
         self.string_to_id.insert(value.to_string(), id);
         self.id_to_string.insert(id, value.to_string());
         id
     }
 
-    /// Records that a stream term was seen at `stamp`, which keeps it until a sweep past
-    /// `stamp` plus the horizon
+    /// Records that an occurrence of a stream term arrived at `stamp`
     pub fn touch(&mut self, id: u32, stamp: u64) {
-        self.high_water = self.high_water.max(stamp);
-        if let Some(StreamSlot::Transient(last_seen)) = self.stream_slot_mut(id) {
+        if let Some(StreamSlot::Transient { last_seen, pending }) = self.stream_slot_mut(id) {
             *last_seen = (*last_seen).max(stamp);
+            *pending = pending.saturating_sub(1);
         }
     }
 
     /// Keeps a stream term for good, for when something outside the stream holds its id
     pub fn pin(&mut self, id: u32) {
-        if let Some(slot @ StreamSlot::Transient(_)) = self.stream_slot_mut(id) {
+        if let Some(slot @ StreamSlot::Transient { .. }) = self.stream_slot_mut(id) {
             *slot = StreamSlot::Pinned;
         }
     }
 
-    /// Frees every stream term last seen before `now - horizon` that `is_live` rejects, returning
-    /// how many were freed; a freed id is reused only after a further horizon
-    pub fn sweep(&mut self, now: u64, horizon: u64, mut is_live: impl FnMut(u32) -> bool) -> usize {
-        let cutoff = now.saturating_sub(horizon);
-        self.high_water = self.high_water.max(now);
-        self.reuse_before = self.reuse_before.max(cutoff);
+    /// Frees every stream term with no occurrence still to arrive, last seen before `cutoff`,
+    /// that `is_live` rejects, returning how many were freed; a freed id is reused only once the
+    /// cutoff has moved `quarantine` past the sweep that freed it
+    pub fn sweep(
+        &mut self,
+        cutoff: u64,
+        quarantine: u64,
+        mut is_live: impl FnMut(u32) -> bool,
+    ) -> usize {
+        self.reuse_before = self.reuse_before.max(cutoff.saturating_sub(quarantine));
         let freed_at = self
             .stream_free
             .back()
-            .map_or(now, |&(_, last)| last.max(now));
+            .map_or(cutoff, |&(_, last)| last.max(cutoff));
         let mut freed = 0;
         for slot in 0..self.stream_slots.len() {
-            let StreamSlot::Transient(last_seen) = self.stream_slots[slot] else {
+            let StreamSlot::Transient { last_seen, pending } = self.stream_slots[slot] else {
                 continue;
             };
             let id = QUOTED_TRIPLE_ID_BIT - 1 - slot as u32;
-            if last_seen >= cutoff || is_live(id) {
+            if pending > 0 || last_seen >= cutoff || is_live(id) {
                 continue;
             }
             if let Some(text) = self.id_to_string.remove(&id) {
@@ -260,6 +266,13 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// Encodes `value` as a stream term and records it arriving at `ts`
+    fn arrive(dictionary: &mut Dictionary, value: &str, ts: u64) -> u32 {
+        let id = dictionary.encode_transient(value);
+        dictionary.touch(id, ts);
+        id
+    }
+
     #[test]
     fn stream_ids_grow_down_from_the_quoted_triple_range_and_decode() {
         let mut dictionary = Dictionary::new();
@@ -274,14 +287,12 @@ mod tests {
     }
 
     #[test]
-    fn a_sweep_frees_stream_terms_not_seen_within_the_horizon() {
+    fn a_sweep_frees_stream_terms_last_seen_before_the_cutoff() {
         let mut dictionary = Dictionary::new();
-        let old = dictionary.encode_transient("urn:old");
-        dictionary.touch(old, 10);
-        let recent = dictionary.encode_transient("urn:recent");
-        dictionary.touch(recent, 95);
+        let old = arrive(&mut dictionary, "urn:old", 10);
+        let recent = arrive(&mut dictionary, "urn:recent", 95);
 
-        assert_eq!(dictionary.sweep(100, 20, |_| false), 1);
+        assert_eq!(dictionary.sweep(80, 20, |_| false), 1);
         assert_eq!(dictionary.decode(old), None);
         assert!(!dictionary.string_to_id.contains_key("urn:old"));
         assert_eq!(dictionary.decode(recent), Some("urn:recent"));
@@ -291,9 +302,9 @@ mod tests {
     fn a_sweep_keeps_static_pinned_and_live_terms() {
         let mut dictionary = Dictionary::new();
         let static_id = dictionary.encode("urn:static");
-        let promoted = dictionary.encode_transient("urn:also-in-a-rule");
+        let promoted = arrive(&mut dictionary, "urn:also-in-a-rule", 0);
         assert_eq!(dictionary.encode("urn:also-in-a-rule"), promoted);
-        let still_held = dictionary.encode_transient("urn:still-in-a-window");
+        let still_held = arrive(&mut dictionary, "urn:still-in-a-window", 0);
 
         assert_eq!(dictionary.sweep(1_000, 10, |id| id == still_held), 0);
         assert_eq!(dictionary.decode(static_id), Some("urn:static"));
@@ -303,14 +314,30 @@ mod tests {
     }
 
     #[test]
-    fn a_freed_id_is_reused_only_after_a_further_horizon() {
+    fn a_term_parsed_but_not_yet_arrived_is_kept() {
         let mut dictionary = Dictionary::new();
-        let freed = dictionary.encode_transient("urn:gone");
+        let waiting = dictionary.encode_transient("urn:in-a-parsed-batch");
+        assert_eq!(dictionary.sweep(1_000, 10, |_| false), 0);
+
+        dictionary.encode_transient("urn:in-a-parsed-batch");
+        dictionary.touch(waiting, 0);
+        assert_eq!(
+            dictionary.sweep(2_000, 10, |_| false),
+            0,
+            "a second parsed occurrence is still to arrive"
+        );
+        dictionary.touch(waiting, 0);
+        assert_eq!(dictionary.sweep(3_000, 10, |_| false), 1);
+    }
+
+    #[test]
+    fn a_freed_id_is_reused_only_after_the_quarantine() {
+        let mut dictionary = Dictionary::new();
+        let freed = arrive(&mut dictionary, "urn:gone", 0);
         assert_eq!(dictionary.sweep(100, 50, |_| false), 1);
 
-        let during_quarantine = dictionary.encode_transient("urn:fresh");
+        let during_quarantine = arrive(&mut dictionary, "urn:fresh", 120);
         assert_ne!(during_quarantine, freed);
-        dictionary.touch(during_quarantine, 120);
 
         dictionary.sweep(150, 50, |_| false);
         assert_eq!(dictionary.encode_transient("urn:after-quarantine"), freed);
@@ -321,20 +348,19 @@ mod tests {
     fn a_bounded_stream_keeps_the_dictionary_bounded() {
         let mut dictionary = Dictionary::new();
         dictionary.encode("urn:predicate");
-        let horizon = 100;
+        let window = 100;
         for ts in 0..100_000u64 {
-            let id = dictionary.encode_transient(&format!("urn:event{ts}"));
-            dictionary.touch(id, ts);
-            if ts % horizon == 0 {
-                dictionary.sweep(ts, horizon, |_| false);
+            arrive(&mut dictionary, &format!("urn:event{ts}"), ts);
+            if ts % window == 0 {
+                dictionary.sweep(ts.saturating_sub(window), window, |_| false);
             }
         }
         assert!(
-            dictionary.id_to_string.len() < 4 * horizon as usize,
+            dictionary.id_to_string.len() < 4 * window as usize,
             "{} terms kept",
             dictionary.id_to_string.len()
         );
-        assert!(QUOTED_TRIPLE_ID_BIT - dictionary.stream_floor() < 4 * horizon as u32);
+        assert!(QUOTED_TRIPLE_ID_BIT - dictionary.stream_floor() < 4 * window as u32);
     }
 
     #[test]
@@ -357,7 +383,7 @@ mod tests {
     #[test]
     fn merging_a_stream_term_pins_it() {
         let mut other = Dictionary::new();
-        let id = other.encode_transient("urn:event");
+        let id = arrive(&mut other, "urn:event", 0);
         let mut dictionary = Dictionary::new();
         dictionary.merge(&other);
         assert_eq!(dictionary.decode(id), Some("urn:event"));
