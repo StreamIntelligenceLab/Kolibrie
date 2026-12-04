@@ -110,6 +110,7 @@ pub struct SimpleR2R {
     window_sizes: HashMap<String, (u64, u64)>,
     firing: Option<Firing>,
     derivations: HashMap<String, WindowDerivation>,
+    stream_terms: bool,
 }
 
 impl std::fmt::Debug for SimpleR2R {
@@ -178,7 +179,18 @@ impl SimpleR2R {
             window_sizes: HashMap::new(),
             firing: None,
             derivations: HashMap::new(),
+            stream_terms: false,
         }
+    }
+
+    /// Encodes parsed stream data as terms the dictionary may reclaim once no window holds them
+    pub(crate) fn reclaim_stream_terms(&mut self) {
+        self.stream_terms = true;
+    }
+
+    /// Whether any triple in the store mentions `id`
+    pub(crate) fn holds_term(&self, id: u32) -> bool {
+        self.item.mentions_term(id)
     }
 
     /// As [`Self::new`], choosing how queries are executed
@@ -201,6 +213,7 @@ impl SimpleR2R {
             window_sizes: HashMap::new(),
             firing: None,
             derivations: HashMap::new(),
+            stream_terms: false,
         }
     }
 
@@ -576,6 +589,11 @@ impl R2ROperator<Triple, Vec<PhysicalOperator>, Vec<(String, String)>> for Simpl
     }
 
     fn parse_data(&mut self, data: &str) -> Vec<Triple> {
+        if self.stream_terms {
+            return self
+                .item
+                .parse_and_encode_stream_ntriples(data, self.document);
+        }
         self.item
             .parse_and_encode_ntriples_in_scope(data, self.document)
     }

@@ -49,8 +49,10 @@ use shared::triple::Triple;
 pub mod builder;
 mod cross_window_rules;
 mod period_buffer;
+mod term_reclamation;
 
 use period_buffer::PeriodBuffer;
+use term_reclamation::{TermReclaimer, WindowProgress};
 
 use cross_window_rules::{
     lower_n3, lower_sparql_rule, lower_srl, LoweredN3, LoweredSrl, RuleWindows,
@@ -409,13 +411,15 @@ macro_rules! register_window {
     (SingleThread, $window:expr, $processor:expr) => {
         $window.register_callback(Box::new($processor));
     };
-    (MultiThread, $window:expr, $processor:expr, $window_iri:expr) => {{
+    (MultiThread, $window:expr, $processor:expr, $window_iri:expr, $progress:expr) => {{
         let receiver = $window.register();
         thread::spawn(move || {
             loop {
                 match receiver.recv() {
                     Ok(content) => {
+                        let valid_at = content.valid_at();
                         $processor(content);
+                        $progress.processed(valid_at);
                     }
                     Err(_) => {
                         debug!("Shutting down window {}!", $window_iri);
@@ -469,6 +473,8 @@ where
     hybrid_seed_registry: Arc<Mutex<SeedRegistry>>,
     latest_hybrid_results: Arc<Mutex<HashMap<String, HashMap<Triple, HybridProbabilityResult>>>>,
     srl_proof_log: Option<SrlProofLog>,
+    window_progress: Vec<Arc<WindowProgress>>,
+    term_reclaimer: Option<TermReclaimer>,
 }
 
 impl<I, O> Debug for RSPEngine<I, O>
@@ -778,6 +784,8 @@ where
             hybrid_seed_registry: Arc::new(Mutex::new(SeedRegistry::new())),
             latest_hybrid_results: Arc::new(Mutex::new(HashMap::new())),
             srl_proof_log: None,
+            window_progress: Vec::new(),
+            term_reclaimer: None,
         };
 
         match operation_mode {
@@ -804,6 +812,7 @@ where
             || self.rsp_query_plan.static_data_plan.is_some();
 
         let mut window_threads = Vec::new();
+        let mut window_progress = Vec::new();
         for (window_idx, window) in self.windows.iter_mut().enumerate() {
             let query = self.rsp_query_plan.window_plans[window_idx].clone();
             let window_iri = self.window_configs[window_idx].window_iri.clone();
@@ -850,16 +859,20 @@ where
                     register_window!(SingleThread, window, processor);
                 }
                 OperationMode::MultiThread => {
+                    let progress = Arc::new(WindowProgress::default());
+                    window_progress.push(progress.clone());
                     window_threads.push(register_window!(
                         MultiThread,
                         window,
                         processor,
-                        window_iri_for_thread
+                        window_iri_for_thread,
+                        progress
                     ));
                 }
             }
         }
         self.window_threads = window_threads;
+        self.window_progress = window_progress;
     }
 
     /// Starts the coordinator thread that joins results from several windows, respecting
@@ -1030,6 +1043,7 @@ where
         }
 
         let input_norm = normalize_stream_iri(stream_iri);
+        self.observe(&event_item, ts);
 
         for (window_idx, window_config) in self.window_configs.iter().enumerate() {
             if window_config.stream_iri.starts_with('?') {
@@ -1046,6 +1060,7 @@ where
                 }
             }
         }
+        self.reclaim_terms();
     }
 
     /// Moves every window's clock to `ts` without adding an item, so windows that close by `ts`
@@ -1061,6 +1076,67 @@ where
         {
             self.process_single_thread_window_results();
         }
+        if let Some(reclaimer) = &mut self.term_reclaimer {
+            reclaimer.advance(ts);
+        }
+        self.reclaim_terms();
+    }
+
+    /// Stamps a triple's terms with the time it arrived, when terms are reclaimed
+    fn observe(&mut self, item: &I, ts: usize) {
+        if let Some(reclaimer) = &mut self.term_reclaimer {
+            if let Some(triple) = (item as &dyn std::any::Any).downcast_ref::<Triple>() {
+                reclaimer.observe(triple, ts);
+            }
+        }
+    }
+
+    /// Frees the stream terms no window can still hold, once a sweep is due
+    fn reclaim_terms(&mut self) {
+        let Some(reclaimer) = &mut self.term_reclaimer else {
+            return;
+        };
+        let Some(now) = reclaimer.due() else {
+            return;
+        };
+        let mut store = self.r2r.lock().unwrap();
+        let Some(simple_r2r) = store.as_any_mut().downcast_mut::<SimpleR2R>() else {
+            return;
+        };
+        let freed = reclaimer.sweep(now, |id| simple_r2r.holds_term(id));
+        debug!("Reclaimed {} stream terms at {}", freed, now);
+    }
+
+    /// Frees stream terms from the dictionary once no window can still hold them; requires the
+    /// SimpleR2R operator and is refused with cross-window reasoning
+    pub(crate) fn enable_term_reclamation(&mut self) -> Result<(), String> {
+        if self.cross_window_enabled {
+            return Err(
+                "reclaiming stream terms cannot be combined with cross-window reasoning yet"
+                    .to_string(),
+            );
+        }
+        let terms = {
+            let mut store = self.r2r.lock().unwrap();
+            let simple_r2r = store
+                .as_any_mut()
+                .downcast_mut::<SimpleR2R>()
+                .ok_or("reclaiming stream terms requires the SimpleR2R operator")?;
+            simple_r2r.reclaim_stream_terms();
+            simple_r2r.item.terms()
+        };
+        for (window, progress) in self.windows.iter_mut().zip(&self.window_progress) {
+            let progress = progress.clone();
+            window.register_callback(Box::new(move |_| progress.sent()));
+        }
+        self.term_reclaimer = Some(TermReclaimer::new(
+            terms,
+            self.window_configs
+                .iter()
+                .map(|window| (window.width, window.slide)),
+            self.window_progress.clone(),
+        ));
+        Ok(())
     }
 
     /// Evaluates and publishes whatever the windows currently hold, for
@@ -1177,9 +1253,11 @@ where
 
     /// Legacy method for backward compatibility
     pub fn add(&mut self, event_item: I, ts: usize) {
+        self.observe(&event_item, ts);
         for window in &mut self.windows {
             window.add_to_window(event_item.clone(), ts);
         }
+        self.reclaim_terms();
     }
 
     /// Chooses how the rules over each window's content are evaluated as the window slides
@@ -1267,6 +1345,9 @@ where
     pub fn add_static_triples(&mut self, triples: &[Triple]) {
         let mut db = self.static_db.lock().unwrap();
         for triple in triples {
+            if let Some(reclaimer) = &self.term_reclaimer {
+                reclaimer.pin(triple);
+            }
             db.add_triple(triple.clone());
         }
     }
@@ -1331,6 +1412,9 @@ where
             self.process_single_thread_window_results();
         }
 
+        if let Some(reclaimer) = &self.term_reclaimer {
+            reclaimer.pin(&triple);
+        }
         let (event, seed_id) = {
             let mut registry = self
                 .hybrid_seed_registry
