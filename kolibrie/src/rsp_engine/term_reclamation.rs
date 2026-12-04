@@ -15,14 +15,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// How far one window's thread has got through the reports its window sent
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct WindowProgress {
+    width: usize,
     sent: AtomicUsize,
     processed: AtomicUsize,
     processed_until: AtomicUsize,
 }
 
 impl WindowProgress {
+    /// Progress of a window of `width`, before any report
+    pub(crate) fn new(width: usize) -> Self {
+        WindowProgress {
+            width,
+            sent: AtomicUsize::new(0),
+            processed: AtomicUsize::new(0),
+            processed_until: AtomicUsize::new(0),
+        }
+    }
+
     /// Counts a report the window sent to its thread
     pub(crate) fn sent(&self) {
         self.sent.fetch_add(1, Ordering::SeqCst);
@@ -34,14 +45,13 @@ impl WindowProgress {
         self.processed.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The latest instant no unprocessed report of this window can describe items before, given
-    /// the stream has reached `ingested`
-    fn settled_until(&self, ingested: usize) -> usize {
+    /// The earliest instant an item in a report sent but not yet processed can carry, or `None`
+    /// when every report sent has been processed
+    fn in_flight_from(&self) -> Option<usize> {
         if self.processed.load(Ordering::SeqCst) == self.sent.load(Ordering::SeqCst) {
-            ingested
-        } else {
-            self.processed_until.load(Ordering::SeqCst).min(ingested)
+            return None;
         }
+        Some((self.processed_until.load(Ordering::SeqCst) + 1).saturating_sub(self.width))
     }
 }
 
@@ -49,10 +59,10 @@ impl WindowProgress {
 #[derive(Debug)]
 pub(crate) struct TermReclaimer {
     terms: SharedTerms,
-    horizon: u64,
+    quarantine: u64,
     sweep_every: usize,
     ingested: usize,
-    last_sweep: usize,
+    last_cutoff: usize,
     in_flight: Vec<Arc<WindowProgress>>,
 }
 
@@ -72,10 +82,10 @@ impl TermReclaimer {
         }
         TermReclaimer {
             terms,
-            horizon: (widest + longest_slide) as u64,
+            quarantine: (widest + longest_slide) as u64,
             sweep_every: shortest_slide.max(1),
             ingested: 0,
-            last_sweep: 0,
+            last_cutoff: 0,
             in_flight,
         }
     }
@@ -102,21 +112,24 @@ impl TermReclaimer {
         }
     }
 
-    /// The instant a sweep should run at, if one is due
-    pub(crate) fn due(&self) -> Option<usize> {
-        let now = self
-            .in_flight
-            .iter()
-            .map(|window| window.settled_until(self.ingested))
+    /// The cutoff a sweep should use, if one is due, given the earliest instant each window's
+    /// buffer still holds items from
+    pub(crate) fn due(&self, held: impl IntoIterator<Item = Option<usize>>) -> Option<usize> {
+        let cutoff = held
+            .into_iter()
+            .chain(self.in_flight.iter().map(|window| window.in_flight_from()))
+            .flatten()
             .min()
-            .unwrap_or(self.ingested);
-        (now >= self.last_sweep + self.sweep_every).then_some(now)
+            .unwrap_or(self.ingested + 1);
+        (cutoff >= self.last_cutoff + self.sweep_every).then_some(cutoff)
     }
 
-    /// Frees the terms last seen a horizon before `now` that `is_live` rejects, returning how many
-    pub(crate) fn sweep(&mut self, now: usize, is_live: impl FnMut(u32) -> bool) -> usize {
-        self.last_sweep = now;
-        self.terms.write().sweep(now as u64, self.horizon, is_live)
+    /// Frees the terms last seen before `cutoff` that `is_live` rejects, returning how many
+    pub(crate) fn sweep(&mut self, cutoff: usize, is_live: impl FnMut(u32) -> bool) -> usize {
+        self.last_cutoff = cutoff;
+        self.terms
+            .write()
+            .sweep(cutoff as u64, self.quarantine, is_live)
     }
 }
 
@@ -125,28 +138,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unprocessed_report_holds_back_the_sweep() {
-        let window = Arc::new(WindowProgress::default());
+    fn the_oldest_held_item_bounds_the_cutoff() {
+        let mut reclaimer = TermReclaimer::new(SharedTerms::new(), [(10, 5), (10, 5)], vec![]);
+        reclaimer.advance(100);
+        assert_eq!(reclaimer.due([None, None]), Some(101));
+        assert_eq!(
+            reclaimer.due([Some(95), Some(20)]),
+            Some(20),
+            "a quiet window still holds items from 20"
+        );
+    }
+
+    #[test]
+    fn an_unprocessed_report_holds_back_the_cutoff() {
+        let window = Arc::new(WindowProgress::new(10));
         let mut reclaimer = TermReclaimer::new(SharedTerms::new(), [(10, 5)], vec![window.clone()]);
         reclaimer.advance(100);
-        assert_eq!(reclaimer.due(), Some(100));
+        assert_eq!(reclaimer.due([None]), Some(101));
 
         window.sent();
         assert_eq!(
-            reclaimer.due(),
+            reclaimer.due([None]),
             None,
             "nothing processed yet, so nothing is settled"
         );
-        window.processed(60);
-        assert_eq!(reclaimer.due(), Some(100));
+        window.processed(59);
+        assert_eq!(reclaimer.due([None]), Some(101));
 
         window.sent();
         window.sent();
-        window.processed(80);
+        window.processed(79);
         assert_eq!(
-            reclaimer.due(),
-            Some(80),
-            "one report is still in flight after 80"
+            reclaimer.due([None]),
+            Some(70),
+            "a report after the one valid at 79 holds items from 70 on"
         );
     }
 
@@ -154,11 +179,13 @@ mod tests {
     fn a_sweep_waits_for_the_shortest_slide() {
         let mut reclaimer = TermReclaimer::new(SharedTerms::new(), [(10, 5), (20, 2)], vec![]);
         reclaimer.advance(10);
-        let now = reclaimer.due().expect("due after the first slide");
-        reclaimer.sweep(now, |_| false);
+        let cutoff = reclaimer
+            .due([None, None])
+            .expect("due after the first slide");
+        reclaimer.sweep(cutoff, |_| false);
         reclaimer.advance(11);
-        assert_eq!(reclaimer.due(), None);
+        assert_eq!(reclaimer.due([None, None]), None);
         reclaimer.advance(12);
-        assert_eq!(reclaimer.due(), Some(12));
+        assert_eq!(reclaimer.due([None, None]), Some(13));
     }
 }

@@ -108,6 +108,12 @@ where
         self.inner.add_to_window(item, ts);
     }
 
+    /// The earliest instant an item this window still holds can carry, or `None` when it holds
+    /// none
+    pub(crate) fn holds_items_from(&self) -> Option<usize> {
+        self.inner.holds_items_from()
+    }
+
     /// Moves the window's clock to `ts`, reporting the windows that close by then
     pub fn advance_time(&mut self, ts: usize) {
         self.inner.advance_time(ts);

@@ -12,6 +12,7 @@
 
 use kolibrie::rsp_engine::{
     OperationMode, QueryExecutionMode, RSPBuilder, RSPEngine, ResultConsumer, SimpleR2R,
+    WindowReasoningMode,
 };
 use shared::quoted_triple_store::QUOTED_TRIPLE_ID_BIT;
 use shared::term_encoder::SharedTerms;
@@ -67,9 +68,28 @@ fn run_with(
 
 impl Run {
     fn push(&mut self, ntriples: &str, ts: usize) {
+        self.push_to("stream1", ntriples, ts);
+    }
+
+    fn push_to(&mut self, stream: &str, ntriples: &str, ts: usize) {
         for triple in self.engine.parse_data(ntriples) {
-            self.engine.add_to_stream("stream1", triple, ts);
+            self.engine.add_to_stream(stream, triple, ts);
         }
+    }
+
+    fn values_of(&self, variable: &str) -> Vec<String> {
+        let mut values: Vec<String> = self
+            .sorted_rows()
+            .iter()
+            .flat_map(|row| {
+                row.iter()
+                    .filter(|(k, _)| k == variable)
+                    .map(|(_, v)| v.clone())
+            })
+            .collect();
+        values.sort();
+        values.dedup();
+        values
     }
 
     fn term_count(&self) -> usize {
@@ -359,4 +379,125 @@ fn reclaiming_terms_is_refused_with_cross_window_rules() {
         .build()
         .expect_err("refused");
     assert!(error.contains("reclaiming stream terms"), "{error}");
+}
+
+const TWO_STREAMS: &str = r#"
+    REGISTER RSTREAM <http://out/stream> AS
+    SELECT ?tick ?value
+    FROM NAMED WINDOW :w1 ON :stream1 [RANGE 4 STEP 2]
+    FROM NAMED WINDOW :w2 ON :stream2 [RANGE 4 STEP 2]
+    WHERE {
+        WINDOW :w1 { ?tick <http://test/tick> ?n . }
+        WINDOW :w2 { ?sensor <http://test/value> ?value . }
+    }
+"#;
+
+fn a_quiet_stream_keeps_its_window_terms(mode: OperationMode) {
+    let feed = |run: &mut Run| {
+        run.push_to(
+            "stream2",
+            "<http://test/s1> <http://test/value> \"while-quiet\" .",
+            1,
+        );
+        for ts in 1..400 {
+            run.push(
+                &format!("<http://test/tick{ts}> <http://test/tick> \"{ts}\" ."),
+                ts,
+            );
+        }
+        run.push_to(
+            "stream2",
+            "<http://test/s2> <http://test/value> \"resumed\" .",
+            400,
+        );
+        run.engine.advance_time(500);
+        run.engine.stop();
+    };
+    let mut kept = run(TWO_STREAMS, "", mode, false, Duration::ZERO);
+    let mut reclaimed = run(TWO_STREAMS, "", mode, true, Duration::ZERO);
+    feed(&mut kept);
+    feed(&mut reclaimed);
+    assert_eq!(kept.values_of("value"), ["resumed", "while-quiet"]);
+    assert_eq!(reclaimed.values_of("value"), kept.values_of("value"));
+}
+
+#[test]
+fn a_quiet_stream_keeps_its_window_terms_single_thread() {
+    a_quiet_stream_keeps_its_window_terms(OperationMode::SingleThread);
+}
+
+#[test]
+fn a_quiet_stream_keeps_its_window_terms_multi_thread() {
+    a_quiet_stream_keeps_its_window_terms(OperationMode::MultiThread);
+}
+
+#[test]
+fn a_batch_parsed_before_a_time_jump_keeps_its_terms() {
+    let feed = |run: &mut Run| {
+        run.push("<http://test/early> <http://test/value> \"early\" .", 0);
+        let batch = run.engine.parse_data(
+            "<http://test/x> <http://test/value> \"x\" .\n<http://test/y> <http://test/value> \"y\" .",
+        );
+        for triple in batch {
+            run.engine.add_to_stream("stream1", triple, 1_000);
+        }
+        run.engine.advance_time(1_100);
+    };
+    let mut kept = run(
+        READINGS,
+        "",
+        OperationMode::SingleThread,
+        false,
+        Duration::ZERO,
+    );
+    let mut reclaimed = run(
+        READINGS,
+        "",
+        OperationMode::SingleThread,
+        true,
+        Duration::ZERO,
+    );
+    feed(&mut kept);
+    feed(&mut reclaimed);
+    assert_eq!(kept.values_of("value"), ["early", "x", "y"]);
+    assert_eq!(reclaimed.values_of("value"), kept.values_of("value"));
+}
+
+fn refusal(builder: RSPBuilder<'_, Triple, Row>) -> String {
+    builder
+        .add_r2r(Box::new(SimpleR2R::new()))
+        .set_operation_mode(OperationMode::SingleThread)
+        .reclaim_stream_terms()
+        .build()
+        .expect_err("refused")
+}
+
+#[test]
+fn reclaiming_terms_is_refused_with_incremental_window_reasoning() {
+    let error = refusal(
+        RSPBuilder::new()
+            .add_rsp_ql_query(ALERTS)
+            .add_rules(ALERT_RULE)
+            .set_window_reasoning_mode(WindowReasoningMode::Dred),
+    );
+    assert!(error.contains("from scratch"), "{error}");
+}
+
+#[test]
+fn reclaiming_terms_is_refused_with_hybrid_results() {
+    let query = r#"
+        REGISTER RSTREAM <http://out/stream> AS
+        SELECT ?s
+        FROM NAMED WINDOW :w ON :stream1 [RANGE 4 STEP 2]
+        WHERE { WINDOW :w { ?s <http://test/result> <http://test/yes> . } }
+    "#;
+    let rule = "RULE :Hybrid PROB(provenance=hybrid, threshold=0.7) :- \
+                CONSTRUCT { ?s <http://test/result> <http://test/yes> . } \
+                WHERE { ?s <http://test/input> <http://test/yes> . } .";
+    let error = refusal(
+        RSPBuilder::new()
+            .add_rsp_ql_query(query)
+            .add_sparql_rules(vec![rule.to_string()]),
+    );
+    assert!(error.contains("hybrid"), "{error}");
 }

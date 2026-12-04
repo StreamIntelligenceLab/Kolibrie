@@ -257,7 +257,7 @@ where
 
     /// Frees stream terms from the dictionary once no window can still hold them, so a long
     /// stream of fresh terms keeps memory bounded; requires the SimpleR2R operator, and `build`
-    /// refuses it together with cross-window reasoning
+    /// refuses it with cross-window reasoning, incremental window reasoning or hybrid results
     pub fn reclaim_stream_terms(mut self) -> RSPBuilder<'a, I, O> {
         self.reclaim_stream_terms = true;
         self
