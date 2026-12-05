@@ -83,7 +83,13 @@ pub fn read_xml(text: &str) -> Result<Answer, String> {
                             attributes.get("xml:lang").cloned(),
                         ));
                         if empty {
-                            finish_value(&mut value, &text_buffer, &binding, &mut row, &mut boolean)?;
+                            finish_value(
+                                &mut value,
+                                &text_buffer,
+                                &binding,
+                                &mut row,
+                                &mut boolean,
+                            )?;
                         }
                     }
                     _ => {}
@@ -268,7 +274,9 @@ pub fn read_result_graph(statements: &[Statement]) -> Result<Answer, String> {
     let objects = |subject: &Node, predicate: &str| -> Vec<Node> {
         statements
             .iter()
-            .filter(|s| &s.subject == subject && matches!(&s.predicate, Node::Iri(p) if p == predicate))
+            .filter(|s| {
+                &s.subject == subject && matches!(&s.predicate, Node::Iri(p) if p == predicate)
+            })
             .map(|s| s.object.clone())
             .collect()
     };
@@ -280,7 +288,9 @@ pub fn read_result_graph(statements: &[Statement]) -> Result<Answer, String> {
         })
         .map(|s| s.subject.clone())
         .ok_or("no rs:ResultSet")?;
-    if let Some(Node::Literal { lexical, .. }) = objects(&result_set, &format!("{RS}boolean")).first() {
+    if let Some(Node::Literal { lexical, .. }) =
+        objects(&result_set, &format!("{RS}boolean")).first()
+    {
         return Ok(Answer::Boolean(lexical == "true"));
     }
     let variables: Vec<String> = objects(&result_set, &format!("{RS}resultVariable"))

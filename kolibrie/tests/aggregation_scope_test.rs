@@ -141,7 +141,10 @@ fn averaging_uses_every_row_in_the_group() {
         // The mean of integers is a decimal
         rows2(&[
             ("urn:eng", &decimal("500.0")),
-            ("urn:sales", &decimal("133.33333333333333333333333333333333")),
+            (
+                "urn:sales",
+                &decimal("133.33333333333333333333333333333333")
+            ),
         ])
     );
 }

@@ -13,6 +13,7 @@
 pub mod engine;
 pub mod exec_stats;
 mod expressions;
+mod join_table;
 mod modifiers;
 mod paths;
 

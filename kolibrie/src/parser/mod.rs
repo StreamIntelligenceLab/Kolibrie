@@ -44,18 +44,17 @@ mod update;
 
 pub use convert::convert_combined_rule;
 pub(crate) use convert::{convert_triple_pattern, rule_filter_condition};
-pub use expressions::parse_expression;
-pub(crate) use expressions::sparql_builtin_name;
-pub(crate) use triples::{collection_members, parse_property_path};
 #[cfg(test)]
 pub(crate) use expressions::parse_arithmetic_expression;
 pub(crate) use expressions::parse_arithmetic_operand;
+pub use expressions::parse_expression;
+pub(crate) use expressions::sparql_builtin_name;
 pub(crate) use request::{
-    parse_combined_query_nom, parse_combined_query_with_options_nom,
-    sparql_is_variable,
+    parse_combined_query_nom, parse_combined_query_with_options_nom, sparql_is_variable,
 };
 use request::{parse_sparql11_query_nom, parse_sparql11_update_nom};
 use rule::parse_standalone_rule_nom;
+pub(crate) use triples::{collection_members, parse_property_path};
 
 use crate::parse_error::{ParseError, ParseResult};
 use shared::query::{CombinedQuery, CombinedRule};

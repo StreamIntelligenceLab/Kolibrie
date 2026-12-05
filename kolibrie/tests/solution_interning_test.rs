@@ -117,11 +117,8 @@ fn database_with_shared_objects() -> KolibrieDB {
 #[test]
 fn distinct_merges_values_seen_in_different_chunks() {
     let mut database = database_with_shared_objects();
-    let solutions = execute(
-        "SELECT DISTINCT ?o WHERE { ?s <urn:p> ?o }",
-        &mut database,
-    )
-    .expect("query should run");
+    let solutions = execute("SELECT DISTINCT ?o WHERE { ?s <urn:p> ?o }", &mut database)
+        .expect("query should run");
     assert_eq!(
         solutions.len(),
         2,

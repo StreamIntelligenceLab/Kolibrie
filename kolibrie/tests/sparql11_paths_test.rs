@@ -38,7 +38,10 @@ fn a_sequence_joins_its_steps_and_keeps_each_route() {
     let mut database = chain();
     // a reaches c both directly and through b, and d two ways
     assert_eq!(
-        query(&mut database, "SELECT ?y { <urn:a> <urn:next>/<urn:next> ?y }"),
+        query(
+            &mut database,
+            "SELECT ?y { <urn:a> <urn:next>/<urn:next> ?y }"
+        ),
         rows1(&["urn:c", "urn:d"])
     );
     assert_eq!(
@@ -54,7 +57,10 @@ fn a_sequence_joins_its_steps_and_keeps_each_route() {
 fn an_alternative_is_a_union_and_an_inverse_swaps_the_ends() {
     let mut database = chain();
     assert_eq!(
-        query(&mut database, "SELECT ?v { <urn:a> <urn:name>|<urn:type> ?v }"),
+        query(
+            &mut database,
+            "SELECT ?v { <urn:a> <urn:name>|<urn:type> ?v }"
+        ),
         rows1(&["A", "urn:Start"])
     );
     assert_eq!(
@@ -136,7 +142,10 @@ fn zero_or_one_gives_each_end_once() {
     );
     // a reaches c by two routes of two steps, but `?` keeps each end once
     assert_eq!(
-        query(&mut database, "SELECT ?y { <urn:a> (<urn:next>/<urn:next>)? ?y }"),
+        query(
+            &mut database,
+            "SELECT ?y { <urn:a> (<urn:next>/<urn:next>)? ?y }"
+        ),
         rows1(&["urn:a", "urn:c", "urn:d"])
     );
 }
@@ -145,7 +154,10 @@ fn zero_or_one_gives_each_end_once() {
 fn a_closure_repeats_a_whole_sequence() {
     let mut database = chain();
     assert_eq!(
-        query(&mut database, "SELECT ?y { <urn:b> (<urn:next>/<urn:next>)+ ?y }"),
+        query(
+            &mut database,
+            "SELECT ?y { <urn:b> (<urn:next>/<urn:next>)+ ?y }"
+        ),
         rows1(&["urn:d"])
     );
     assert_eq!(
@@ -162,7 +174,10 @@ fn a_negated_set_matches_any_other_predicate_either_way() {
         rows1(&["A", "urn:Node", "urn:Start"])
     );
     assert_eq!(
-        query(&mut database, "SELECT ?v { <urn:a> !(<urn:next>|a|<urn:type>) ?v }"),
+        query(
+            &mut database,
+            "SELECT ?v { <urn:a> !(<urn:next>|a|<urn:type>) ?v }"
+        ),
         rows1(&["A"])
     );
     // `^` entries walk triples backward: what points at c, other than by a name
@@ -171,7 +186,10 @@ fn a_negated_set_matches_any_other_predicate_either_way() {
         rows1(&["urn:a", "urn:b"])
     );
     assert_eq!(
-        query(&mut database, "SELECT ?x { <urn:c> !(<urn:next>|^<urn:name>) ?x }"),
+        query(
+            &mut database,
+            "SELECT ?x { <urn:c> !(<urn:next>|^<urn:name>) ?x }"
+        ),
         rows1(&["urn:a", "urn:b"])
     );
 }

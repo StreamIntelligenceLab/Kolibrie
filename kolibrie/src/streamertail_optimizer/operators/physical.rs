@@ -90,6 +90,17 @@ pub enum PhysicalOperator {
         /// The optional group's filters over each merged solution; `None` is true
         condition: Option<RowExpression>,
     },
+    /// `OPTIONAL` by pushing each left solution, tagged with its position, into the optional
+    /// pattern, which must give the same answer as evaluating it on its own and joining. Each
+    /// left solution keeps the matches that satisfy the condition, or stands alone
+    BindLeftJoin {
+        /// The solutions kept in any case, pushed into the right side
+        left: Box<PhysicalOperator>,
+        /// The optional pattern
+        right: Box<PhysicalOperator>,
+        /// The optional group's filters over each merged solution; `None` is true
+        condition: Option<RowExpression>,
+    },
     /// `MINUS` by build and probe: the right side, evaluated on its own, is hashed on the shared
     /// variables, and a left solution survives unless a right one is compatible with it on a
     /// variable both bind
@@ -236,6 +247,7 @@ impl PhysicalOperator {
             | Self::HashJoin { left, right }
             | Self::NestedLoopJoin { left, right }
             | Self::HashLeftJoin { left, right, .. }
+            | Self::BindLeftJoin { left, right, .. }
             | Self::HashMinus { left, right } => vec![left, right],
             Self::ExistsMark { input, pattern, .. } => vec![input, pattern],
         }
@@ -359,6 +371,18 @@ impl PhysicalOperator {
                     condition,
                 }
             }
+            Self::BindLeftJoin {
+                left,
+                right,
+                condition,
+            } => {
+                let left = boxed(left);
+                Self::BindLeftJoin {
+                    left,
+                    right: boxed(right),
+                    condition,
+                }
+            }
             Self::HashMinus { left, right } => {
                 let left = boxed(left);
                 Self::HashMinus {
@@ -475,6 +499,19 @@ impl PhysicalOperator {
         condition: Option<RowExpression>,
     ) -> Self {
         Self::HashLeftJoin {
+            left: Box::new(left),
+            right: Box::new(right),
+            condition,
+        }
+    }
+
+    /// Creates an `OPTIONAL` that pushes the left solutions into the optional pattern
+    pub fn bind_left_join(
+        left: PhysicalOperator,
+        right: PhysicalOperator,
+        condition: Option<RowExpression>,
+    ) -> Self {
+        Self::BindLeftJoin {
             left: Box::new(left),
             right: Box::new(right),
             condition,
@@ -670,7 +707,8 @@ impl PhysicalOperator {
             }
             Self::HashJoin { left, right }
             | Self::NestedLoopJoin { left, right }
-            | Self::HashLeftJoin { left, right, .. } => {
+            | Self::HashLeftJoin { left, right, .. }
+            | Self::BindLeftJoin { left, right, .. } => {
                 left.extend_output_variables(variables);
                 let mut from_right = Vec::new();
                 right.extend_output_variables(&mut from_right);

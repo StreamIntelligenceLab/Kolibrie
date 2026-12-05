@@ -102,7 +102,15 @@ fn assign(
         });
         if consistent {
             used[candidate] = true;
-            if assign(expected, position + 1, actual, candidates, used, forward, backward) {
+            if assign(
+                expected,
+                position + 1,
+                actual,
+                candidates,
+                used,
+                forward,
+                backward,
+            ) {
                 return true;
             }
             used[candidate] = false;

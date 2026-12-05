@@ -464,7 +464,6 @@ impl Streamertail {
 
     /// Recursively finds the best plan using dynamic programming with memoization
     fn find_best_plan_recursive(&mut self, logical_plan: &LogicalOperator) -> PhysicalOperator {
-
         if let LogicalOperator::Projection {
             predicate: proj_pred,
             variables,
@@ -570,6 +569,13 @@ impl Streamertail {
             } => {
                 let left = self.find_best_plan_recursive(left);
                 let right = self.find_best_plan_recursive(right);
+                if Self::accepts_bindings(&right) {
+                    candidates.push(PhysicalOperator::bind_left_join(
+                        left.clone(),
+                        right.clone(),
+                        condition.clone(),
+                    ));
+                }
                 candidates.push(PhysicalOperator::hash_left_join(
                     left,
                     right,

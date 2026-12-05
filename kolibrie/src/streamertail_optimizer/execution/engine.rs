@@ -12,6 +12,7 @@
 
 use super::super::operators::PhysicalOperator;
 use super::exec_stats::exec_count;
+use super::join_table::{key_hash, JoinTable};
 
 use crate::database::KolibrieDB;
 use rayon::prelude::*;
@@ -111,6 +112,67 @@ mod tests {
                 index
             );
         }
+    }
+
+    #[test]
+    fn a_large_hash_join_minus_and_exists_agree_with_pairwise_checks() {
+        // Above the size at which the table is built in parallel parts; every seventh right row
+        // leaves the shared variable unbound
+        let left: Bindings = Bindings::from_parts(
+            vec!["x".to_string(), "a".to_string()],
+            (0..2_000u32).map(|i| vec![i % 700, i]).collect(),
+        );
+        let right: Bindings = Bindings::from_parts(
+            vec!["x".to_string(), "b".to_string()],
+            (0..40_000u32)
+                .map(|i| vec![if i % 7 == 0 { UNBOUND } else { i % 1_000 }, i])
+                .collect(),
+        );
+        let small_right = Bindings::from_parts(
+            right.schema().to_vec(),
+            right
+                .cells()
+                .iter()
+                .filter(|row| row[1] % 50 == 0)
+                .cloned()
+                .collect(),
+        );
+        assert_eq!(
+            sorted(ExecutionEngine::hash_join_solution_sequences(
+                left.clone(),
+                small_right.clone()
+            )),
+            sorted(ExecutionEngine::join_solution_sequences(
+                left.clone(),
+                small_right
+            )),
+        );
+        let joined = ExecutionEngine::hash_join_solution_sequences(left.clone(), right.clone());
+        let unbound_rights = right.cells().iter().filter(|r| r[0] == UNBOUND).count();
+        let expected: usize = left
+            .cells()
+            .iter()
+            .map(|l| {
+                unbound_rights
+                    + right
+                        .cells()
+                        .iter()
+                        .filter(|r| r[0] == l[0])
+                        .count()
+            })
+            .sum();
+        assert_eq!(joined.len(), expected);
+
+        // MINUS: an unbound shared variable removes nothing
+        let bound_right = Bindings::from_parts(
+            right.schema().to_vec(),
+            vec![vec![5, 0], vec![UNBOUND, 1]],
+        );
+        let kept = ExecutionEngine::hash_minus(left.clone(), bound_right);
+        assert_eq!(
+            kept.len(),
+            left.cells().iter().filter(|l| l[0] != 5).count()
+        );
     }
 
     #[test]
@@ -856,6 +918,10 @@ struct JoinLayout {
     from_left: Vec<Option<usize>>,
     from_right: Vec<Option<usize>>,
     shared: Vec<usize>,
+    /// The left side's columns of the shared variables
+    left_key: Vec<usize>,
+    /// The right side's columns of the shared variables
+    right_key: Vec<usize>,
 }
 
 impl JoinLayout {
@@ -874,14 +940,18 @@ impl JoinLayout {
             .iter()
             .map(|name| right.iter().position(|candidate| candidate == name))
             .collect();
-        let shared = (0..schema.len())
+        let shared: Vec<usize> = (0..schema.len())
             .filter(|&column| from_left[column].is_some() && from_right[column].is_some())
             .collect();
+        let left_key = shared.iter().filter_map(|&c| from_left[c]).collect();
+        let right_key = shared.iter().filter_map(|&c| from_right[c]).collect();
         Self {
             schema,
             from_left,
             from_right,
             shared,
+            left_key,
+            right_key,
         }
     }
 
@@ -927,15 +997,18 @@ impl JoinLayout {
             .collect()
     }
 
-    /// A row's key over the shared variables, or `None` if it leaves one unbound
-    fn key(&self, row: &[u32], side: &[Option<usize>]) -> Option<Vec<u32>> {
-        self.shared
-            .iter()
-            .map(|&column| match side[column].map(|c| row[c]) {
-                Some(UNBOUND) | None => None,
-                Some(id) => Some(id),
-            })
-            .collect()
+    /// The positions of the right rows a left row may join with: those with its shared values,
+    /// then those leaving a shared variable unbound; every row when it leaves one unbound itself
+    fn candidates<'t>(
+        &self,
+        left: &[u32],
+        table: &'t JoinTable,
+        every: &'t [u32],
+    ) -> (&'t [u32], &'t [u32]) {
+        match key_hash(left, &self.left_key) {
+            Some(hash) => (table.probe(hash), &table.unkeyed),
+            None => (every, &[]),
+        }
     }
 }
 
@@ -1042,7 +1115,7 @@ impl ExecutionEngine {
         operator: &PhysicalOperator,
         database: &KolibrieDB,
         context: &ExecutionContext,
-        mut incoming: Bindings,
+        incoming: Bindings,
     ) -> Bindings {
         if incoming.is_empty() {
             return Bindings::empty();
@@ -1060,20 +1133,21 @@ impl ExecutionEngine {
                 super::paths::path_scan(database, pattern, context, incoming)
             }
             PhysicalOperator::Union { branches } => {
+                // The branches run in parallel and are concatenated in order
+                let outputs: Vec<Bindings> = branches
+                    .par_iter()
+                    .map(|branch| {
+                        Self::execute_with_ids_and_input(
+                            branch,
+                            database,
+                            context,
+                            incoming.clone(),
+                        )
+                    })
+                    .collect();
                 let mut results = Bindings::empty();
-                let last = branches.len().saturating_sub(1);
-                for (index, branch) in branches.iter().enumerate() {
-                    let branch_input = if index == last {
-                        std::mem::take(&mut incoming)
-                    } else {
-                        incoming.clone()
-                    };
-                    results.append(Self::execute_with_ids_and_input(
-                        branch,
-                        database,
-                        context,
-                        branch_input,
-                    ));
+                for output in outputs {
+                    results.append(output);
                 }
                 results
             }
@@ -1083,59 +1157,12 @@ impl ExecutionEngine {
             PhysicalOperator::Filter { input, condition } => {
                 let input_results =
                     Self::execute_with_ids_and_input(input, database, context, incoming);
-                let (schema, cells) = input_results.into_parts();
-                if let ConditionExpression::Sparql(expression) = &condition.expression {
-                    let kept =
-                        super::expressions::filter_rows(expression, &schema, cells, database);
-                    return Bindings::from_parts(schema, kept);
-                }
-                let kept: Vec<Vec<u32>> = cells
-                    .into_par_iter()
-                    .chunks(FILTER_LOCK_CHUNK)
-                    .flat_map_iter(|chunk| {
-                        let dict = database.dictionary.read();
-                        let kept: Vec<Vec<u32>> = chunk
-                            .into_iter()
-                            .filter(|row| condition.evaluate_with_ids(row, &schema, &dict))
-                            .collect();
-                        drop(dict);
-                        kept.into_iter()
-                    })
-                    .collect();
-                Bindings::from_parts(schema, kept)
+                Self::apply_filter(condition, input_results, database)
             }
             PhysicalOperator::Projection { input, variables } => {
                 let input_results =
                     Self::execute_with_ids_and_input(input, database, context, incoming);
-
-                let stripped_vars: Vec<String> = variables
-                    .iter()
-                    .map(|v| Self::normalize_variable(v).to_string())
-                    .collect();
-
-                let columns: Vec<usize> = stripped_vars
-                    .iter()
-                    .filter_map(|variable| input_results.column(variable))
-                    .collect();
-                // Keeping every column in place is no projection at all
-                if columns.len() == input_results.schema().len()
-                    && columns
-                        .iter()
-                        .enumerate()
-                        .all(|(index, &column)| index == column)
-                {
-                    return input_results;
-                }
-                let kept_schema: Vec<String> = columns
-                    .iter()
-                    .map(|&column| input_results.schema()[column].clone())
-                    .collect();
-                let cells: Vec<Vec<u32>> = input_results
-                    .cells()
-                    .par_iter()
-                    .map(|row| columns.iter().map(|&column| row[column]).collect())
-                    .collect();
-                Bindings::from_parts(kept_schema, cells)
+                Self::apply_projection(variables, input_results)
             }
             PhysicalOperator::BindJoin { left, right } => {
                 let left_results =
@@ -1143,12 +1170,8 @@ impl ExecutionEngine {
                 Self::execute_bind_join(right, database, context, left_results)
             }
             PhysicalOperator::HashJoin { left, right } => {
-                let left_results =
-                    Self::execute_with_ids_and_input(left, database, context, incoming);
-                if left_results.is_empty() {
-                    return Bindings::empty();
-                }
-                let right_results = Self::execute_with_ids_and_context(right, database, context);
+                let (left_results, right_results) =
+                    Self::both_sides(left, right, database, context, incoming);
                 Self::hash_join_solution_sequences(left_results, right_results)
             }
             PhysicalOperator::HashLeftJoin {
@@ -1156,23 +1179,30 @@ impl ExecutionEngine {
                 right,
                 condition,
             } => {
-                let left_results =
-                    Self::execute_with_ids_and_input(left, database, context, incoming);
+                // The optional pattern is evaluated on its own, as SPARQL's LeftJoin says
+                let (left_results, right_results) =
+                    Self::both_sides(left, right, database, context, incoming);
                 if left_results.is_empty() {
                     return Bindings::empty();
                 }
-                // The optional pattern is evaluated on its own, as SPARQL's LeftJoin says
-                let right_results = Self::execute_with_ids_and_context(right, database, context);
                 Self::hash_left_join(left_results, right_results, condition.as_ref(), database)
             }
-            PhysicalOperator::HashMinus { left, right } => {
+            PhysicalOperator::BindLeftJoin {
+                left,
+                right,
+                condition,
+            } => {
                 let left_results =
                     Self::execute_with_ids_and_input(left, database, context, incoming);
+                Self::bind_left_join(left_results, right, condition.as_ref(), database, context)
+            }
+            PhysicalOperator::HashMinus { left, right } => {
+                // The subtracted pattern is evaluated on its own, as SPARQL's Minus says
+                let (left_results, right_results) =
+                    Self::both_sides(left, right, database, context, incoming);
                 if left_results.is_empty() {
                     return Bindings::empty();
                 }
-                // The subtracted pattern is evaluated on its own, as SPARQL's Minus says
-                let right_results = Self::execute_with_ids_and_context(right, database, context);
                 Self::hash_minus(left_results, right_results)
             }
             PhysicalOperator::ExistsMark {
@@ -1190,12 +1220,8 @@ impl ExecutionEngine {
                 }
             }
             PhysicalOperator::NestedLoopJoin { left, right } => {
-                let left_results =
-                    Self::execute_with_ids_and_input(left, database, context, incoming);
-                if left_results.is_empty() {
-                    return Bindings::empty();
-                }
-                let right_results = Self::execute_with_ids_and_context(right, database, context);
+                let (left_results, right_results) =
+                    Self::both_sides(left, right, database, context, incoming);
                 Self::join_solution_sequences(left_results, right_results)
             }
             PhysicalOperator::StarJoin { join_var, patterns } => {
@@ -1239,7 +1265,16 @@ impl ExecutionEngine {
                 offset,
                 limit,
             } => {
-                let input = Self::execute_with_ids_and_input(input, database, context, incoming);
+                let input = match limit {
+                    Some(limit) => Self::execute_limited(
+                        input,
+                        database,
+                        context,
+                        incoming,
+                        offset.saturating_add(*limit),
+                    ),
+                    None => Self::execute_with_ids_and_input(input, database, context, incoming),
+                };
                 super::modifiers::slice_rows(input, *offset, *limit)
             }
             PhysicalOperator::Bind {
@@ -1817,6 +1852,149 @@ impl ExecutionEngine {
         }
     }
 
+    /// `input` without the solutions failing `condition`, in parallel
+    fn apply_filter(
+        condition: &super::super::types::Condition,
+        input: Bindings,
+        database: &KolibrieDB,
+    ) -> Bindings {
+        let (schema, cells) = input.into_parts();
+        if let ConditionExpression::Sparql(expression) = &condition.expression {
+            let kept = super::expressions::filter_rows(expression, &schema, cells, database);
+            return Bindings::from_parts(schema, kept);
+        }
+        let kept: Vec<Vec<u32>> = cells
+            .into_par_iter()
+            .chunks(FILTER_LOCK_CHUNK)
+            .flat_map_iter(|chunk| {
+                let dict = database.dictionary.read();
+                let kept: Vec<Vec<u32>> = chunk
+                    .into_iter()
+                    .filter(|row| condition.evaluate_with_ids(row, &schema, &dict))
+                    .collect();
+                drop(dict);
+                kept.into_iter()
+            })
+            .collect();
+        Bindings::from_parts(schema, kept)
+    }
+
+    /// `input` restricted to `variables`
+    fn apply_projection(variables: &[String], input: Bindings) -> Bindings {
+        let stripped_vars: Vec<String> = variables
+            .iter()
+            .map(|v| Self::normalize_variable(v).to_string())
+            .collect();
+
+        let columns: Vec<usize> = stripped_vars
+            .iter()
+            .filter_map(|variable| input.column(variable))
+            .collect();
+        // Keeping every column in place is no projection at all
+        if columns.len() == input.schema().len()
+            && columns
+                .iter()
+                .enumerate()
+                .all(|(index, &column)| index == column)
+        {
+            return input;
+        }
+        let kept_schema: Vec<String> = columns
+            .iter()
+            .map(|&column| input.schema()[column].clone())
+            .collect();
+        let cells: Vec<Vec<u32>> = input
+            .cells()
+            .par_iter()
+            .map(|row| columns.iter().map(|&column| row[column]).collect())
+            .collect();
+        Bindings::from_parts(kept_schema, cells)
+    }
+
+    /// The first `wanted` solutions of `operator`, and possibly more, without computing all of
+    /// them where it can. A chain of bind joins, filters, projections and extensions is
+    /// row by row over its first input: that input is computed, then pushed through the chain in
+    /// growing batches until enough solutions come out
+    fn execute_limited(
+        operator: &PhysicalOperator,
+        database: &KolibrieDB,
+        context: &ExecutionContext,
+        incoming: Bindings,
+        wanted: usize,
+    ) -> Bindings {
+        let mut stages: Vec<&PhysicalOperator> = Vec::new();
+        let mut base = operator;
+        loop {
+            match base {
+                PhysicalOperator::Filter { input, .. }
+                | PhysicalOperator::Projection { input, .. }
+                | PhysicalOperator::Extend { input, .. }
+                | PhysicalOperator::BindJoin { left: input, .. } => {
+                    stages.push(base);
+                    base = input;
+                }
+                _ => break,
+            }
+        }
+        if !stages
+            .iter()
+            .any(|stage| matches!(stage, PhysicalOperator::BindJoin { .. }))
+        {
+            return Self::execute_with_ids_and_input(operator, database, context, incoming);
+        }
+        let (schema, rows) =
+            Self::execute_with_ids_and_input(base, database, context, incoming).into_parts();
+        let mut output = Bindings::empty();
+        let mut start = 0;
+        let mut batch = wanted.max(64);
+        while start < rows.len() && output.len() < wanted {
+            let end = (start + batch).min(rows.len());
+            let mut current = Bindings::from_parts(schema.clone(), rows[start..end].to_vec());
+            for stage in stages.iter().rev() {
+                current = match stage {
+                    PhysicalOperator::Filter { condition, .. } => {
+                        Self::apply_filter(condition, current, database)
+                    }
+                    PhysicalOperator::Projection { variables, .. } => {
+                        Self::apply_projection(variables, current)
+                    }
+                    PhysicalOperator::Extend {
+                        variable,
+                        expression,
+                        ..
+                    } => super::expressions::extend_rows(current, variable, expression, database),
+                    PhysicalOperator::BindJoin { right, .. } => {
+                        Self::execute_bind_join(right, database, context, current)
+                    }
+                    _ => unreachable!("only row-by-row stages are collected"),
+                };
+            }
+            if output.is_empty() && current.is_empty() {
+                // Keep the schema, as computing everything would
+                output = Bindings::from_parts(current.schema().to_vec(), Vec::new());
+            } else {
+                output.append(current);
+            }
+            start = end;
+            batch = batch.saturating_mul(2);
+        }
+        output
+    }
+
+    /// The two sides of a join that evaluates its right side on its own, run in parallel
+    fn both_sides(
+        left: &PhysicalOperator,
+        right: &PhysicalOperator,
+        database: &KolibrieDB,
+        context: &ExecutionContext,
+        incoming: Bindings,
+    ) -> (Bindings, Bindings) {
+        rayon::join(
+            || Self::execute_with_ids_and_input(left, database, context, incoming),
+            || Self::execute_with_ids_and_context(right, database, context),
+        )
+    }
+
     /// Feeds a solution sequence into a dependent plan in parallel chunks, concatenated in chunk
     /// order to match a sequential pass
     fn execute_bind_join(
@@ -1886,43 +2064,38 @@ impl ExecutionEngine {
             return Self::join_solution_sequences(left, right);
         }
 
-        let mut table: HashMap<Vec<u32>, Vec<&Vec<u32>>> = HashMap::new();
-        let mut unkeyed: Vec<&Vec<u32>> = Vec::new();
-        for right_row in right.cells() {
-            match layout.key(right_row, &layout.from_right) {
-                Some(key) => table.entry(key).or_default().push(right_row),
-                None => unkeyed.push(right_row),
-            }
-        }
-
-        let any_left_row_unkeyed = left
-            .cells()
-            .iter()
-            .any(|row| layout.key(row, &layout.from_left).is_none());
-        let all_right: Vec<&Vec<u32>> = if any_left_row_unkeyed {
-            right.cells().iter().collect()
-        } else {
-            Vec::new()
-        };
-
+        let right_rows = right.cells();
+        let table = JoinTable::build(right_rows, &layout.right_key);
+        let every = Self::every_position(&left, layout, right_rows.len());
+        let (table, every) = (&table, every.as_slice());
         let rows: Vec<Vec<u32>> = left
             .cells()
             .par_iter()
             .flat_map_iter(|left_row| {
-                let (probed, residual) = match layout.key(left_row, &layout.from_left) {
-                    Some(key) => (
-                        table.get(&key).map(Vec::as_slice).unwrap_or(&[]),
-                        unkeyed.as_slice(),
-                    ),
-                    None => (all_right.as_slice(), &[][..]),
-                };
+                let (probed, residual) = layout.candidates(left_row, table, every);
                 probed
                     .iter()
                     .chain(residual.iter())
-                    .filter_map(move |right_row| layout.merge(left_row, right_row))
+                    .filter_map(move |&position| {
+                        layout.merge(left_row, &right_rows[position as usize])
+                    })
             })
             .collect();
         Bindings::from_parts(layout.schema.clone(), rows)
+    }
+
+    /// Every right position, which a left row leaving a shared variable unbound is checked
+    /// against; empty when no left row does
+    fn every_position(left: &Bindings, layout: &JoinLayout, right_len: usize) -> Vec<u32> {
+        let any_unkeyed = left
+            .cells()
+            .iter()
+            .any(|row| key_hash(row, &layout.left_key).is_none());
+        if any_unkeyed {
+            (0..right_len as u32).collect()
+        } else {
+            Vec::new()
+        }
     }
 
     /// `OPTIONAL`: builds on the right side, then probes with the left in parallel chunks. Each
@@ -1935,15 +2108,10 @@ impl ExecutionEngine {
         database: &KolibrieDB,
     ) -> Bindings {
         let layout = &JoinLayout::new(left.schema(), right.schema());
-        let mut table: HashMap<Vec<u32>, Vec<&Vec<u32>>> = HashMap::new();
-        let mut unkeyed: Vec<&Vec<u32>> = Vec::new();
-        for right_row in right.cells() {
-            match layout.key(right_row, &layout.from_right) {
-                Some(key) => table.entry(key).or_default().push(right_row),
-                None => unkeyed.push(right_row),
-            }
-        }
-        let all_right: Vec<&Vec<u32>> = right.cells().iter().collect();
+        let right_rows = right.cells();
+        let table = &JoinTable::build(right_rows, &layout.right_key);
+        let every = Self::every_position(&left, layout, right_rows.len());
+        let every = every.as_slice();
 
         let rows: Vec<Vec<u32>> = left
             .cells()
@@ -1956,15 +2124,10 @@ impl ExecutionEngine {
                     |holds| {
                         let mut rows = Vec::with_capacity(chunk.len());
                         for left_row in chunk {
-                            let (probed, residual) = match layout.key(left_row, &layout.from_left) {
-                                Some(key) => (
-                                    table.get(&key).map(Vec::as_slice).unwrap_or(&[]),
-                                    unkeyed.as_slice(),
-                                ),
-                                None => (all_right.as_slice(), &[][..]),
-                            };
+                            let (probed, residual) = layout.candidates(left_row, table, every);
                             let before = rows.len();
-                            for right_row in probed.iter().chain(residual.iter()) {
+                            for &position in probed.iter().chain(residual.iter()) {
+                                let right_row = &right_rows[position as usize];
                                 if let Some(merged) = layout.merge(left_row, right_row) {
                                     if holds(&merged) {
                                         rows.push(merged);
@@ -1984,6 +2147,113 @@ impl ExecutionEngine {
         Bindings::from_parts(layout.schema.clone(), rows)
     }
 
+    /// `OPTIONAL` with the left solutions pushed into the optional pattern, each tagged with its
+    /// position. The tagged matches come back grouped by position; each left solution keeps those
+    /// that satisfy `condition`, or stands alone. Output follows left order
+    fn bind_left_join(
+        left: Bindings,
+        right: &PhysicalOperator,
+        condition: Option<&RowExpression>,
+        database: &KolibrieDB,
+        context: &ExecutionContext,
+    ) -> Bindings {
+        const TAG: &str = " optional row";
+        if left.is_empty() {
+            return left;
+        }
+        let (schema, cells) = left.into_parts();
+        let mut tagged_schema = schema.clone();
+        tagged_schema.push(TAG.to_string());
+        let tagged: Vec<Vec<u32>> = cells
+            .par_iter()
+            .enumerate()
+            .map(|(position, row)| {
+                let mut row = Vec::with_capacity(row.len() + 4);
+                row.extend_from_slice(&cells[position]);
+                row.push(position as u32);
+                row
+            })
+            .collect();
+        let found = Self::execute_bind_join(
+            right,
+            database,
+            context,
+            Bindings::from_parts(tagged_schema, tagged),
+        );
+        let Some(tag) = found.column(TAG) else {
+            // The pattern dropped the tag; evaluate it on its own instead
+            let right_results = Self::execute_with_ids_and_context(right, database, context);
+            return Self::hash_left_join(
+                Bindings::from_parts(schema, cells),
+                right_results,
+                condition,
+                database,
+            );
+        };
+        let (found_schema, mut found_rows) = found.into_parts();
+        if !found_rows
+            .windows(2)
+            .all(|pair| pair[0][tag] <= pair[1][tag])
+        {
+            found_rows.par_sort_by_key(|row| row[tag]);
+        }
+        let out_schema: Vec<String> = found_schema
+            .iter()
+            .enumerate()
+            .filter(|&(column, _)| column != tag)
+            .map(|(_, name)| name.clone())
+            .collect();
+        let width = out_schema.len();
+        let left_columns: Vec<usize> = schema
+            .iter()
+            .map(|name| {
+                out_schema
+                    .iter()
+                    .position(|candidate| candidate == name)
+                    .expect("a pushed-in variable stays in the output")
+            })
+            .collect();
+        // Where each left position's matches start among the found rows
+        let mut starts = vec![0usize; cells.len() + 1];
+        for row in &found_rows {
+            starts[row[tag] as usize + 1] += 1;
+        }
+        for position in 0..cells.len() {
+            starts[position + 1] += starts[position];
+        }
+        let (found_rows, starts, left_columns) = (&found_rows, &starts, &left_columns);
+        let positions: Vec<usize> = (0..cells.len()).collect();
+        let rows: Vec<Vec<u32>> = positions
+            .par_chunks(FILTER_LOCK_CHUNK)
+            .flat_map_iter(|chunk| {
+                super::expressions::with_row_test(condition, &out_schema, database, |holds| {
+                    let mut rows = Vec::with_capacity(chunk.len());
+                    for &position in chunk {
+                        let before = rows.len();
+                        for found_row in &found_rows[starts[position]..starts[position + 1]] {
+                            let mut merged = Vec::with_capacity(width);
+                            merged.extend_from_slice(&found_row[..tag]);
+                            merged.extend_from_slice(&found_row[tag + 1..]);
+                            if holds(&merged) {
+                                rows.push(merged);
+                            }
+                        }
+                        if rows.len() == before {
+                            let mut alone = vec![UNBOUND; width];
+                            for (column, &value) in left_columns.iter().zip(&cells[position]) {
+                                alone[*column] = value;
+                            }
+                            rows.push(alone);
+                        }
+                    }
+                    rows
+                })
+                .into_iter()
+            })
+            .collect();
+        Bindings::from_parts(out_schema, rows)
+    }
+
     /// `MINUS`: keeps, in order and in parallel, the left solutions no right solution removes.
     /// Right solutions binding every shared variable go in a hash set probed by key; the rest,
     /// and left solutions that leave a shared variable unbound, are checked pairwise
@@ -1993,26 +2263,16 @@ impl ExecutionEngine {
         if layout.shared.is_empty() || right.is_empty() {
             return left;
         }
-        let mut keys: HashSet<Vec<u32>> = HashSet::new();
-        let mut partial: Vec<&Vec<u32>> = Vec::new();
-        for right_row in right.cells() {
-            match layout.key(right_row, &layout.from_right) {
-                Some(key) => {
-                    keys.insert(key);
-                }
-                None => partial.push(right_row),
-            }
-        }
+        let right_rows = right.cells();
+        let table = JoinTable::build(right_rows, &layout.right_key);
         let layout = &layout;
-        let removes = |left_row: &[u32]| match layout.key(left_row, &layout.from_left) {
-            Some(key) => {
-                keys.contains(&key)
-                    || partial
-                        .iter()
-                        .any(|right_row| layout.minus_removes(left_row, right_row))
-            }
-            None => right
-                .cells()
+        let removes = |left_row: &[u32]| match key_hash(left_row, &layout.left_key) {
+            Some(hash) => table
+                .probe(hash)
+                .iter()
+                .chain(table.unkeyed.iter())
+                .any(|&position| layout.minus_removes(left_row, &right_rows[position as usize])),
+            None => right_rows
                 .iter()
                 .any(|right_row| layout.minus_removes(left_row, right_row)),
         };
@@ -2095,26 +2355,20 @@ impl ExecutionEngine {
             return input;
         }
         let layout = JoinLayout::new(input.schema(), found.schema());
-        let mut keys: HashSet<Vec<u32>> = HashSet::new();
-        let mut partial: Vec<&Vec<u32>> = Vec::new();
-        for row in found.cells() {
-            match layout.key(row, &layout.from_right) {
-                Some(key) => {
-                    keys.insert(key);
-                }
-                None => partial.push(row),
-            }
-        }
+        let found_rows = found.cells();
+        let table = JoinTable::build(found_rows, &layout.right_key);
         let layout = &layout;
         let compatible = |row: &[u32], other: &[u32]| layout.merge(row, other).is_some();
         let holds: Vec<bool> = input
             .cells()
             .par_iter()
-            .map(|row| match layout.key(row, &layout.from_left) {
-                Some(key) => {
-                    keys.contains(&key) || partial.iter().any(|other| compatible(row, other))
-                }
-                None => found.cells().iter().any(|other| compatible(row, other)),
+            .map(|row| match key_hash(row, &layout.left_key) {
+                Some(hash) => table
+                    .probe(hash)
+                    .iter()
+                    .chain(table.unkeyed.iter())
+                    .any(|&position| compatible(row, &found_rows[position as usize])),
+                None => found_rows.iter().any(|other| compatible(row, other)),
             })
             .collect();
         Self::bind_truth(input, variable, holds, database)

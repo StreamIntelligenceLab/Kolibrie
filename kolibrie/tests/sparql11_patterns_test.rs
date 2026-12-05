@@ -267,8 +267,14 @@ fn exists_is_a_value_inside_any_expression() {
              BIND(EXISTS { ?s <urn:knows> ?f } AS ?has) FILTER(?s = <urn:ann> || ?s = <urn:cy>) }"
         ),
         rows2(&[
-            ("Ann", "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"),
-            ("Cy", "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"),
+            (
+                "Ann",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+            ),
+            (
+                "Cy",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+            ),
         ])
     );
     assert_eq!(

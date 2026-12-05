@@ -6,8 +6,7 @@ use kolibrie::{
     ml_policy::MlExecutionContext,
     program::{
         compile_program, compile_program_with_n3, execute_program, parse_probability_literal,
-        query_program_result,
-        PredictionSnapshot, ProgramOptions, ProgramTimings,
+        query_program_result, PredictionSnapshot, ProgramOptions, ProgramTimings,
     },
 };
 use ml::{MlpNeuralPredicate, OutputType};

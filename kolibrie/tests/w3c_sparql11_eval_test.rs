@@ -68,7 +68,8 @@ struct QueryShape {
 }
 
 fn query_shape(text: &str, request: &Path) -> Result<QueryShape, String> {
-    let (_, parsed) = parse_combined_query(text).map_err(|error| format!("parse error: {error:?}"))?;
+    let (_, parsed) =
+        parse_combined_query(text).map_err(|error| format!("parse error: {error:?}"))?;
     let (form, query) = match parsed.sparql.as_ref() {
         Some(SparqlOperation::Select(query)) => ("SELECT", query),
         Some(SparqlOperation::Ask(query)) => ("ASK", query),
@@ -297,7 +298,11 @@ fn the_engine_answers_the_w3c_sparql_evaluation_tests() {
         return;
     }
     let cases = all_cases();
-    assert!(cases.len() > 500, "only {} evaluation tests found", cases.len());
+    assert!(
+        cases.len() > 500,
+        "only {} evaluation tests found",
+        cases.len()
+    );
     let known = known_failures();
 
     // Silence the panic messages of tests that are expected to fail
@@ -342,8 +347,11 @@ fn the_engine_answers_the_w3c_sparql_evaluation_tests() {
         let header = "# W3C evaluation tests that do not pass yet, one `suite/directory/test` per line,\n\
                       # with the first line of the failure after `#`. Rewritten by running the test with\n\
                       # W3C_WRITE_KNOWN_FAILURES=1; the list must only shrink.\n";
-        fs::write(known_failures_file(), format!("{header}{}\n", failing.join("\n")))
-            .expect("known failures are writable");
+        fs::write(
+            known_failures_file(),
+            format!("{header}{}\n", failing.join("\n")),
+        )
+        .expect("known failures are writable");
         return;
     }
     assert!(

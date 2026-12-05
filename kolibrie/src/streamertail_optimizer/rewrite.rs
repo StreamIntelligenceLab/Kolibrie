@@ -381,10 +381,7 @@ mod tests {
             ),
             condition(Expr::Not(Box::new(bound("c")))),
         );
-        assert!(matches!(
-            rewrite(plan),
-            LogicalOperator::Selection { .. }
-        ));
+        assert!(matches!(rewrite(plan), LogicalOperator::Selection { .. }));
     }
 
     #[test]

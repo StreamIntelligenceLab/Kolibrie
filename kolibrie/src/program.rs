@@ -945,9 +945,9 @@ fn lower_n3_term(node: &n3::syntax::Node, in_body: bool) -> Result<LexTerm, Stri
         Node::Blank(_) => {
             Err("a blank node in a rule head would mint a new node, which programs do not".into())
         }
-        Node::List(_) => {
-            Err(format!("a list `{node}` is only supported as the subject of a math: built-in"))
-        }
+        Node::List(_) => Err(format!(
+            "a list `{node}` is only supported as the subject of a math: built-in"
+        )),
         Node::Formula(_) => Err(format!("a nested formula `{node}` is not supported")),
     }
 }
@@ -1015,15 +1015,18 @@ fn check_builtin_feedback(rules: &[CompiledRule]) -> Result<(), ProgramError> {
             })
             .collect();
         let feeds = rule.conclusion.iter().any(|(s, _, o)| {
-            [s, o]
-                .iter()
-                .any(|term| matches!(term, LexTerm::Variable(name) if computed.contains(name.as_str())))
+            [s, o].iter().any(
+                |term| matches!(term, LexTerm::Variable(name) if computed.contains(name.as_str())),
+            )
         });
         if !feeds {
             continue;
         }
-        let mut reached: HashSet<Option<String>> =
-            rule.conclusion.iter().map(|(_, p, _)| predicate(p)).collect();
+        let mut reached: HashSet<Option<String>> = rule
+            .conclusion
+            .iter()
+            .map(|(_, p, _)| predicate(p))
+            .collect();
         loop {
             let before = reached.len();
             for other in rules {

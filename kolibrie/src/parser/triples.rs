@@ -237,7 +237,10 @@ pub(super) fn sparql_path_tree(input: &str) -> IResult<&str, PropertyPath<'_>> {
         alternatives.push(path);
         remaining = next;
     }
-    Ok((remaining, single_or(alternatives, PropertyPath::Alternative)))
+    Ok((
+        remaining,
+        single_or(alternatives, PropertyPath::Alternative),
+    ))
 }
 
 /// One path, or the paths combined

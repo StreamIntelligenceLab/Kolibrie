@@ -33,8 +33,8 @@ use shared::dataset_index::{GraphTerm, QuadPattern};
 use shared::expr::iri::resolve_iri;
 use shared::expr::{Expr, Node, RowExpression};
 use shared::query::{
-    Aggregate, Expression, FilterExpression, GroupGraphPattern, LexicalTriplePattern,
-    PropertyPath, SelectQuery, SortDirection, SubQuery, Value, ValuesClause,
+    Aggregate, Expression, FilterExpression, GroupGraphPattern, LexicalTriplePattern, PropertyPath,
+    SelectQuery, SortDirection, SubQuery, Value, ValuesClause,
 };
 use shared::terms::{Term, TriplePattern};
 use std::borrow::Cow;
@@ -249,7 +249,11 @@ impl<'q, 'd> Translator<'q, 'd> {
     }
 
     /// Triples whose blank nodes are already variables, joined
-    fn scans(&mut self, triples: Vec<(String, String, String)>, graph: &GraphTerm) -> LogicalOperator {
+    fn scans(
+        &mut self,
+        triples: Vec<(String, String, String)>,
+        graph: &GraphTerm,
+    ) -> LogicalOperator {
         let mut plan = LogicalOperator::unit();
         for (subject, predicate, object) in triples {
             let triple = self.triple((&subject, &predicate, &object));
@@ -305,7 +309,8 @@ impl<'q, 'd> Translator<'q, 'd> {
                 .any(|end| matches!(end, Term::QuotedTriple(_)))
         {
             return Err(
-                "a quoted triple pattern at the end of a property path is not supported".to_string(),
+                "a quoted triple pattern at the end of a property path is not supported"
+                    .to_string(),
             );
         }
         Ok(match path {
@@ -359,14 +364,14 @@ impl<'q, 'd> Translator<'q, 'd> {
                     (None, None) => unreachable!("a negated set has a forward or inverse part"),
                 }
             }
-            PropertyPath::ZeroOrMore(_) | PropertyPath::OneOrMore(_) | PropertyPath::ZeroOrOne(_) => {
-                LogicalOperator::path(PathPattern {
-                    subject,
-                    path: self.path_expr(path)?,
-                    object,
-                    graph: graph.clone(),
-                })
-            }
+            PropertyPath::ZeroOrMore(_)
+            | PropertyPath::OneOrMore(_)
+            | PropertyPath::ZeroOrOne(_) => LogicalOperator::path(PathPattern {
+                subject,
+                path: self.path_expr(path)?,
+                object,
+                graph: graph.clone(),
+            }),
         })
     }
 

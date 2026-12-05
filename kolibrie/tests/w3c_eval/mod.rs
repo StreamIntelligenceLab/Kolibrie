@@ -144,10 +144,16 @@ fn read_manifest(manifest: &Path, directory: &str) -> Vec<Case> {
         })
     };
     let value = |subject: &Node, predicate: &str| values(subject, predicate).into_iter().next();
-    let Some(entries) = document.statements.iter().find_map(|s| match (&s.predicate, &s.object) {
-        (Node::Iri(p), Node::List(items)) if *p == format!("{MF}entries") => Some(items.clone()),
-        _ => None,
-    }) else {
+    let Some(entries) = document
+        .statements
+        .iter()
+        .find_map(|s| match (&s.predicate, &s.object) {
+            (Node::Iri(p), Node::List(items)) if *p == format!("{MF}entries") => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+    else {
         return Vec::new();
     };
 
@@ -237,8 +243,8 @@ fn read_manifest(manifest: &Path, directory: &str) -> Vec<Case> {
 
 /// The triples of a data or result file, by its extension
 pub fn read_graph(path: &Path) -> Result<Vec<Statement>, String> {
-    let text =
-        fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let base = file_iri(path);
     match path.extension().and_then(|e| e.to_str()) {
         Some("ttl") | Some("nt") => n3::srl::parse_turtle(&text, Some(&base))
@@ -286,9 +292,9 @@ pub fn load(database: &mut KolibrieDB, graphs: &[GraphFile]) -> Result<(), Strin
             let predicate = write(&statement.predicate)?;
             let object = write(&statement.object)?;
             match &graph.name {
-                Some(name) => nquads.push_str(&format!(
-                    "{subject} {predicate} {object} <{name}> .\n"
-                )),
+                Some(name) => {
+                    nquads.push_str(&format!("{subject} {predicate} {object} <{name}> .\n"))
+                }
                 None => nquads.push_str(&format!("{subject} {predicate} {object} .\n")),
             }
         }

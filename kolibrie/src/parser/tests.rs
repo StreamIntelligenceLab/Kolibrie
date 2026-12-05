@@ -1258,11 +1258,14 @@ mod sparql11 {
         assert_eq!(parse_property_path("!()").unwrap(), P::Negated(Vec::new()));
         assert_eq!(
             parse_property_path("^(<urn:a>?)*").unwrap(),
-            P::Inverse(Box::new(P::ZeroOrMore(Box::new(P::ZeroOrOne(Box::new(p(
-                "<urn:a>"
-            )))))))
+            P::Inverse(Box::new(P::ZeroOrMore(Box::new(P::ZeroOrOne(Box::new(
+                p("<urn:a>")
+            ))))))
         );
-        assert!(parse_property_path("<urn:a> ?x").is_err(), "a trailing variable");
+        assert!(
+            parse_property_path("<urn:a> ?x").is_err(),
+            "a trailing variable"
+        );
     }
 
     #[test]

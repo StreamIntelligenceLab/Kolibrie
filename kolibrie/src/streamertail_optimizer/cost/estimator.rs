@@ -141,16 +141,22 @@ impl<'a> CostEstimator<'a> {
                     input_cardinality.saturating_mul(CostConstants::COST_PER_FILTER),
                 )
             }
-            PhysicalOperator::BindJoin { left, right } => {
+            PhysicalOperator::BindJoin { left, right }
+            | PhysicalOperator::BindLeftJoin { left, right, .. } => {
                 let left_cost = self.estimate_cost(left);
                 let left_cardinality = self.estimate_output_cardinality(left);
                 let output = self.estimate_output_cardinality(plan);
 
-                let per_left_row = if self.shares_a_variable(left, right) {
+                let mut per_left_row = if self.shares_a_variable(left, right) {
                     CostConstants::COST_PER_PROBE.saturating_mul(Self::probe_width(right).max(1))
                 } else {
                     self.estimate_cost(right).max(CostConstants::COST_PER_PROBE)
                 };
+                if matches!(plan, PhysicalOperator::BindLeftJoin { .. }) {
+                    // Each left solution is tagged, and its matches gathered back by the tag
+                    per_left_row =
+                        per_left_row.saturating_add(2 * CostConstants::COST_PER_ROW_JOIN);
+                }
 
                 left_cost
                     .saturating_add(left_cardinality.saturating_mul(per_left_row))
@@ -533,7 +539,8 @@ impl<'a> CostEstimator<'a> {
             PhysicalOperator::BindJoin { left, right }
             | PhysicalOperator::HashJoin { left, right }
             | PhysicalOperator::NestedLoopJoin { left, right }
-            | PhysicalOperator::HashLeftJoin { left, right, .. } => {
+            | PhysicalOperator::HashLeftJoin { left, right, .. }
+            | PhysicalOperator::BindLeftJoin { left, right, .. } => {
                 Self::collect_scan_patterns(left, out);
                 Self::collect_scan_patterns(right, out);
             }
@@ -709,7 +716,8 @@ impl<'a> CostEstimator<'a> {
                 // At most the input, and a MINUS rarely removes everything; a mark keeps all
                 self.estimate_output_cardinality_in_context(input, active_graph)
             }
-            PhysicalOperator::HashLeftJoin { left, right, .. } => {
+            PhysicalOperator::HashLeftJoin { left, right, .. }
+            | PhysicalOperator::BindLeftJoin { left, right, .. } => {
                 // Every left solution survives, matched or not
                 let left_cardinality =
                     self.estimate_output_cardinality_in_context(left, active_graph);
@@ -862,15 +870,20 @@ impl<'a> CostEstimator<'a> {
             PathExpr::Link(predicate) => self.stats.get_predicate_cardinality(*predicate),
             PathExpr::Negated(_) => self.stats.total_triples,
             PathExpr::Inverse(inner) => self.path_pairs(inner),
-            PathExpr::Sequence(steps) => steps.iter().map(|step| self.path_pairs(step)).max().unwrap_or(0),
+            PathExpr::Sequence(steps) => steps
+                .iter()
+                .map(|step| self.path_pairs(step))
+                .max()
+                .unwrap_or(0),
             PathExpr::Alternative(paths) => paths
                 .iter()
                 .map(|path| self.path_pairs(path))
                 .fold(0u64, u64::saturating_add),
             PathExpr::OneOrMore(inner) => self.path_pairs(inner).saturating_mul(4),
-            PathExpr::ZeroOrMore(inner) => {
-                self.path_pairs(inner).saturating_mul(4).saturating_add(nodes)
-            }
+            PathExpr::ZeroOrMore(inner) => self
+                .path_pairs(inner)
+                .saturating_mul(4)
+                .saturating_add(nodes),
             PathExpr::ZeroOrOne(inner) => self.path_pairs(inner).saturating_add(nodes),
         }
     }
@@ -879,9 +892,9 @@ impl<'a> CostEstimator<'a> {
     fn path_predicate(path: &PathExpr) -> Option<u32> {
         match path {
             PathExpr::Link(predicate) => Some(*predicate),
-            PathExpr::OneOrMore(inner) | PathExpr::ZeroOrMore(inner) | PathExpr::ZeroOrOne(inner) => {
-                Self::path_predicate(inner)
-            }
+            PathExpr::OneOrMore(inner)
+            | PathExpr::ZeroOrMore(inner)
+            | PathExpr::ZeroOrOne(inner) => Self::path_predicate(inner),
             _ => None,
         }
     }

@@ -6,9 +6,8 @@ use kolibrie::ml_policy::MlExecutionContext;
 use kolibrie::parser::parse_combined_query;
 use kolibrie::program::{
     compile_program, compile_program_with_n3, execute_program, parse_probability_literal,
-    query_program_result,
-    CompiledProgram, PredictionSnapshot, ProgramError, ProgramOptions, ProgramResult,
-    PublishedProgramResult, ResourceError, RuleMode,
+    query_program_result, CompiledProgram, PredictionSnapshot, ProgramError, ProgramOptions,
+    ProgramResult, PublishedProgramResult, ResourceError, RuleMode,
 };
 use kolibrie::rule_execution::process_rule_definition;
 use shared::dictionary::Dictionary;
@@ -1026,7 +1025,9 @@ fn n3_rules_reject_what_a_program_cannot_run() {
     for (index, program) in cases.iter().enumerate() {
         match compile_n3("", program) {
             Err(ProgramError::Unsupported(_)) => {}
-            other => panic!("case {index} must be rejected as unsupported, got {other:?}:\n{program}"),
+            other => {
+                panic!("case {index} must be rejected as unsupported, got {other:?}:\n{program}")
+            }
         }
     }
     assert!(matches!(

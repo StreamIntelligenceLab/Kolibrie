@@ -469,7 +469,11 @@ pub(super) fn sparql_query_body<'a>(
         from_named: dataset.1,
         pattern,
         group_vars: modifiers.group.iter().map(|(key, _)| *key).collect(),
-        group_aliases: modifiers.group.into_iter().map(|(_, alias)| alias).collect(),
+        group_aliases: modifiers
+            .group
+            .into_iter()
+            .map(|(_, alias)| alias)
+            .collect(),
         having: modifiers.having,
         order_conditions: modifiers.order,
         limit: modifiers.limit,
@@ -522,7 +526,11 @@ pub(super) fn sparql_select_core(
         from_named,
         pattern,
         group_vars: modifiers.group.iter().map(|(key, _)| *key).collect(),
-        group_aliases: modifiers.group.into_iter().map(|(_, alias)| alias).collect(),
+        group_aliases: modifiers
+            .group
+            .into_iter()
+            .map(|(_, alias)| alias)
+            .collect(),
         having: modifiers.having,
         order_conditions: modifiers.order,
         limit: modifiers.limit,
