@@ -115,7 +115,7 @@ fn a_typed_integer_sums_as_a_number() {
     );
     assert_eq!(
         rows,
-        vec![vec!["58".to_string()]],
+        vec![vec![format!("\"58\"^^<{XSD_INTEGER}>")]],
         "30 + 7 + 21; a typed integer must be read through its lexical form"
     );
 }

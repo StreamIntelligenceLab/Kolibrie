@@ -2,6 +2,12 @@ mod common;
 use common::query;
 use kolibrie::database::KolibrieDB;
 
+/// A count, as SPARQL returns it: an `xsd:integer`
+fn integer(count: &str) -> String {
+    format!("\"{count}\"^^<http://www.w3.org/2001/XMLSchema#integer>")
+}
+
+/// Runs `input` at top level and as a sub-select; each expected count is written bare
 fn parity(input: &str, expected: Vec<Vec<&str>>) {
     for text in [
         input.to_string(),
@@ -10,7 +16,7 @@ fn parity(input: &str, expected: Vec<Vec<&str>>) {
         let mut db = KolibrieDB::new();
         let expected: Vec<Vec<String>> = expected
             .iter()
-            .map(|row| row.iter().map(|v| v.to_string()).collect())
+            .map(|row| row.iter().map(|count| integer(count)).collect())
             .collect();
         assert_eq!(query(&mut db, &text), expected, "{text}");
     }

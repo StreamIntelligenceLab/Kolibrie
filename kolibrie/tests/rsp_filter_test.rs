@@ -53,9 +53,11 @@ fn values_of(rows: &[Row], variable: &str) -> Vec<String> {
     values
 }
 
+// Typed numbers: FILTER compares by SPARQL's rules, where a plain string such as "360" is no
+// number and comparing it with one is an error
 const READINGS: &str = r#"
-<http://ex.org/m1> <http://ex.org/value> "240" .
-<http://ex.org/m2> <http://ex.org/value> "360" .
+<http://ex.org/m1> <http://ex.org/value> "240"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://ex.org/m2> <http://ex.org/value> "360"^^<http://www.w3.org/2001/XMLSchema#integer> .
 "#;
 
 #[test]
@@ -91,8 +93,8 @@ fn outer_filter_across_window_and_static_data() {
     )
     .expect("builds");
     engine.add_static_ntriples(
-        r#"<http://ex.org/m1> <http://ex.org/limit> "300" .
-        <http://ex.org/m2> <http://ex.org/limit> "300" ."#,
+        r#"<http://ex.org/m1> <http://ex.org/limit> "300"^^<http://www.w3.org/2001/XMLSchema#integer> .
+        <http://ex.org/m2> <http://ex.org/limit> "300"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
     );
     push(&mut engine, READINGS, 0);
     push(
@@ -214,8 +216,8 @@ fn filter_inside_a_window_joined_with_static_data() {
     )
     .expect("builds");
     engine.add_static_ntriples(
-        r#"<http://ex.org/m1> <http://ex.org/limit> "300" .
-        <http://ex.org/m2> <http://ex.org/limit> "300" ."#,
+        r#"<http://ex.org/m1> <http://ex.org/limit> "300"^^<http://www.w3.org/2001/XMLSchema#integer> .
+        <http://ex.org/m2> <http://ex.org/limit> "300"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
     );
     push(&mut engine, READINGS, 0);
     push(

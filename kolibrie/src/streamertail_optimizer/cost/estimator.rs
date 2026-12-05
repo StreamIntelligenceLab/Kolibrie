@@ -11,7 +11,7 @@
 //! [`CostEstimator`]: predicting cardinality and work for a candidate plan
 
 use super::super::operators::PhysicalOperator;
-use super::super::types::{Condition, ConditionExpression};
+use super::super::types::{Condition, ConditionExpression, PathExpr, PathPattern};
 use super::super::DatasetView;
 use crate::stats::DatabaseStats;
 use shared::dataset_index::{GraphId, GraphTerm, QuadPattern};
@@ -111,6 +111,13 @@ impl<'a> CostEstimator<'a> {
                         .saturating_mul(CostConstants::COST_PER_ROW_INDEX_SCAN),
                 )
             }
+            PhysicalOperator::PathScan { pattern } => {
+                // A walk visits each node it reaches and looks up its next steps
+                CostConstants::COST_PER_SCAN_PROBE.saturating_add(
+                    self.estimate_path_cardinality(pattern, &HashSet::new())
+                        .saturating_mul(2 * CostConstants::COST_PER_ROW_INDEX_SCAN),
+                )
+            }
             PhysicalOperator::Union { branches } => branches
                 .iter()
                 .map(|branch| self.estimate_cost(branch))
@@ -149,7 +156,34 @@ impl<'a> CostEstimator<'a> {
                     .saturating_add(left_cardinality.saturating_mul(per_left_row))
                     .saturating_add(output.saturating_mul(CostConstants::COST_PER_ROW_JOIN))
             }
-            PhysicalOperator::HashJoin { left, right } => {
+            PhysicalOperator::ExistsMark {
+                input,
+                pattern,
+                hashed,
+                ..
+            } => {
+                let input_cardinality = self.estimate_output_cardinality(input);
+                let marking = if *hashed {
+                    // The pattern once on its own, then one hash probe per solution
+                    self.estimate_cost(pattern).saturating_add(
+                        input_cardinality
+                            .saturating_add(self.estimate_output_cardinality(pattern))
+                            .saturating_mul(CostConstants::COST_PER_ROW_JOIN),
+                    )
+                } else {
+                    // Every solution tagged, copied into the pattern's index probes and carried
+                    // back out, which outweighs the probes themselves
+                    input_cardinality.saturating_mul(
+                        CostConstants::COST_PER_PROBE
+                            .saturating_mul(Self::probe_width(pattern).max(1))
+                            .saturating_add(2 * CostConstants::COST_PER_ROW_JOIN),
+                    )
+                };
+                self.estimate_cost(input).saturating_add(marking)
+            }
+            PhysicalOperator::HashJoin { left, right }
+            | PhysicalOperator::HashLeftJoin { left, right, .. }
+            | PhysicalOperator::HashMinus { left, right } => {
                 let left_cost = self.estimate_cost(left);
                 let right_cost = self.estimate_cost(right);
                 let left_cardinality = self.estimate_output_cardinality(left);
@@ -201,19 +235,28 @@ impl<'a> CostEstimator<'a> {
             PhysicalOperator::InMemoryBuffer { content, .. } => {
                 (content.len() as u64).saturating_mul(CostConstants::TUPLE_COST)
             }
-            PhysicalOperator::Subquery { inner, spec } => {
-                let inner_cost = self.estimate_cost(inner);
-                let inner_card = self.estimate_output_cardinality(inner);
-
-                let materialization_cost = inner_card * CostConstants::TUPLE_COST;
-                let projection_width =
-                    spec.projection
-                        .as_ref()
-                        .map_or(0, |projection| projection.len()) as u64;
-                let projection_cost = inner_card * projection_width;
-
-                inner_cost + materialization_cost + projection_cost
+            PhysicalOperator::HashGroup {
+                input, aggregates, ..
+            } => {
+                let input_cardinality = self.estimate_output_cardinality(input);
+                let per_row = CostConstants::COST_PER_ROW_JOIN
+                    .saturating_add(aggregates.len() as u64 * CostConstants::COST_PER_FILTER);
+                self.estimate_cost(input)
+                    .saturating_add(input_cardinality.saturating_mul(per_row))
             }
+            PhysicalOperator::Sort { input, keys, .. } => {
+                let n = self.estimate_output_cardinality(input).max(1);
+                let comparisons = n.saturating_mul(u64::from(n.ilog2().max(1)));
+                self.estimate_cost(input).saturating_add(
+                    comparisons.saturating_mul(keys.len() as u64 * CostConstants::COST_PER_FILTER),
+                )
+            }
+            PhysicalOperator::HashDistinct { input } => {
+                let n = self.estimate_output_cardinality(input);
+                self.estimate_cost(input)
+                    .saturating_add(n.saturating_mul(CostConstants::COST_PER_ROW_JOIN))
+            }
+            PhysicalOperator::Slice { input, .. } => self.estimate_cost(input),
             PhysicalOperator::Bind {
                 input,
                 function_name,
@@ -229,6 +272,11 @@ impl<'a> CostEstimator<'a> {
                 };
 
                 input_cost + (input_cardinality * function_cost)
+            }
+            PhysicalOperator::Extend { input, .. } => {
+                let input_cost = self.estimate_cost(input);
+                let input_cardinality = self.estimate_output_cardinality(input);
+                input_cost + input_cardinality * CostConstants::COST_PER_PROJECTION * 2
             }
             PhysicalOperator::Values { values, .. } => {
                 (values.len() as u64) * CostConstants::TUPLE_COST
@@ -468,6 +516,7 @@ impl<'a> CostEstimator<'a> {
                 "isTRIPLE" => 0.1,
                 _ => 0.5,
             },
+            ConditionExpression::Sparql(_) => 0.5,
         }
     }
 
@@ -477,14 +526,21 @@ impl<'a> CostEstimator<'a> {
             PhysicalOperator::TableScan { pattern } | PhysicalOperator::IndexScan { pattern } => {
                 out.push(pattern.clone())
             }
+            PhysicalOperator::PathScan { pattern } => out.push(Self::path_as_scan(pattern)),
             PhysicalOperator::Filter { input, .. }
             | PhysicalOperator::Projection { input, .. }
             | PhysicalOperator::Graph { input, .. } => Self::collect_scan_patterns(input, out),
             PhysicalOperator::BindJoin { left, right }
             | PhysicalOperator::HashJoin { left, right }
-            | PhysicalOperator::NestedLoopJoin { left, right } => {
+            | PhysicalOperator::NestedLoopJoin { left, right }
+            | PhysicalOperator::HashLeftJoin { left, right, .. } => {
                 Self::collect_scan_patterns(left, out);
                 Self::collect_scan_patterns(right, out);
+            }
+            // The subtracted side binds nothing the plan returns
+            PhysicalOperator::HashMinus { left: input, .. }
+            | PhysicalOperator::ExistsMark { input, .. } => {
+                Self::collect_scan_patterns(input, out);
             }
             PhysicalOperator::StarJoin { patterns, .. } => {
                 out.extend(patterns.iter().map(|p| QuadPattern {
@@ -620,6 +676,9 @@ impl<'a> CostEstimator<'a> {
                     self.estimate_quad_cardinality(pattern)
                 }
             }
+            PhysicalOperator::PathScan { pattern } => {
+                self.estimate_path_cardinality(pattern, &HashSet::new())
+            }
             PhysicalOperator::Union { branches } => branches
                 .iter()
                 .map(|branch| self.estimate_output_cardinality_in_context(branch, active_graph))
@@ -644,6 +703,29 @@ impl<'a> CostEstimator<'a> {
                 }
                 let selectivity = self.estimate_selectivity(condition);
                 ((input_cardinality as f64 * selectivity) as u64).max(1)
+            }
+            PhysicalOperator::HashMinus { left: input, .. }
+            | PhysicalOperator::ExistsMark { input, .. } => {
+                // At most the input, and a MINUS rarely removes everything; a mark keeps all
+                self.estimate_output_cardinality_in_context(input, active_graph)
+            }
+            PhysicalOperator::HashLeftJoin { left, right, .. } => {
+                // Every left solution survives, matched or not
+                let left_cardinality =
+                    self.estimate_output_cardinality_in_context(left, active_graph);
+                let right_cardinality =
+                    self.estimate_output_cardinality_in_context(right, active_graph);
+                let mut left_patterns = Vec::new();
+                let mut right_patterns = Vec::new();
+                Self::collect_scan_patterns(left, &mut left_patterns);
+                Self::collect_scan_patterns(right, &mut right_patterns);
+                self.estimate_join_cardinality_from_patterns(
+                    left_cardinality,
+                    right_cardinality,
+                    &left_patterns,
+                    &right_patterns,
+                )
+                .max(left_cardinality)
             }
             PhysicalOperator::BindJoin { left, right }
             | PhysicalOperator::HashJoin { left, right }
@@ -685,10 +767,27 @@ impl<'a> CostEstimator<'a> {
                 ((base as f64 * filter_factor) as u64).max(1)
             }
             PhysicalOperator::InMemoryBuffer { content, .. } => content.len() as u64,
-            PhysicalOperator::Subquery { inner, .. } => {
-                self.estimate_output_cardinality_in_context(inner, active_graph)
+            PhysicalOperator::HashGroup { input, keys, .. } => {
+                if keys.is_empty() {
+                    return 1;
+                }
+                // Without key statistics, assume a group gathers ten solutions
+                (self.estimate_output_cardinality_in_context(input, active_graph) / 10).max(1)
             }
-            PhysicalOperator::Bind { input, .. } => {
+            PhysicalOperator::Sort { input, .. } | PhysicalOperator::HashDistinct { input } => {
+                self.estimate_output_cardinality_in_context(input, active_graph)
+            }
+            PhysicalOperator::Slice {
+                input,
+                offset,
+                limit,
+            } => {
+                let remaining = self
+                    .estimate_output_cardinality_in_context(input, active_graph)
+                    .saturating_sub(*offset as u64);
+                limit.map_or(remaining, |limit| remaining.min(limit as u64))
+            }
+            PhysicalOperator::Bind { input, .. } | PhysicalOperator::Extend { input, .. } => {
                 self.estimate_output_cardinality_in_context(input, active_graph)
             }
             PhysicalOperator::Values { values, .. } => values.len() as u64,
@@ -712,25 +811,92 @@ impl<'a> CostEstimator<'a> {
     fn probe_width(plan: &PhysicalOperator) -> u64 {
         match plan {
             PhysicalOperator::TableScan { .. } | PhysicalOperator::IndexScan { .. } => 1,
+            // A walk from a bound end looks up several steps
+            PhysicalOperator::PathScan { .. } => 4,
             PhysicalOperator::StarJoin { patterns, .. } => patterns.len() as u64,
-            PhysicalOperator::Union { branches } => branches
-                .iter()
+            _ => plan
+                .children()
+                .into_iter()
                 .map(Self::probe_width)
                 .fold(0u64, u64::saturating_add),
-            PhysicalOperator::Graph { input, .. }
-            | PhysicalOperator::Filter { input, .. }
-            | PhysicalOperator::Projection { input, .. }
-            | PhysicalOperator::Subquery { inner: input, .. }
-            | PhysicalOperator::Bind { input, .. }
-            | PhysicalOperator::MLPredict { input, .. } => Self::probe_width(input),
-            PhysicalOperator::BindJoin { left, right }
-            | PhysicalOperator::HashJoin { left, right }
-            | PhysicalOperator::NestedLoopJoin { left, right } => {
-                Self::probe_width(left).saturating_add(Self::probe_width(right))
+        }
+    }
+
+    /// The pairs a path pattern yields, given the variables already bound
+    pub fn estimate_path_cardinality(&self, pattern: &PathPattern, bound: &HashSet<String>) -> u64 {
+        let graph = self.graph_term_cardinality(&pattern.graph);
+        if graph == 0 {
+            return 0;
+        }
+        let pairs = self.path_pairs(&pattern.path).max(1);
+        let is_bound = |term: &Term| match term {
+            Term::Constant(_) => true,
+            Term::Variable(name) => bound.contains(normalize_variable(name)),
+            Term::QuotedTriple(_) => false,
+        };
+        let predicate = Self::path_predicate(&pattern.path);
+        let mut divisor: u64 = 1;
+        if is_bound(&pattern.subject) {
+            divisor = divisor.saturating_mul(match predicate {
+                Some(predicate) => self.stats.get_predicate_distinct_subjects(predicate).max(1),
+                None => self.stats.distinct_subjects.max(1),
+            });
+        }
+        if is_bound(&pattern.object) {
+            divisor = divisor.saturating_mul(match predicate {
+                Some(predicate) => self.stats.get_predicate_distinct_objects(predicate).max(1),
+                None => self.stats.distinct_objects.max(1),
+            });
+        }
+        (pairs / divisor).max(1)
+    }
+
+    /// The pairs a path links with neither end bound. A closure is taken to reach a few times
+    /// what one step does, and a path that may be walked zero times links every node to itself
+    fn path_pairs(&self, path: &PathExpr) -> u64 {
+        let nodes = self
+            .stats
+            .distinct_subjects
+            .saturating_add(self.stats.distinct_objects);
+        match path {
+            PathExpr::Link(predicate) => self.stats.get_predicate_cardinality(*predicate),
+            PathExpr::Negated(_) => self.stats.total_triples,
+            PathExpr::Inverse(inner) => self.path_pairs(inner),
+            PathExpr::Sequence(steps) => steps.iter().map(|step| self.path_pairs(step)).max().unwrap_or(0),
+            PathExpr::Alternative(paths) => paths
+                .iter()
+                .map(|path| self.path_pairs(path))
+                .fold(0u64, u64::saturating_add),
+            PathExpr::OneOrMore(inner) => self.path_pairs(inner).saturating_mul(4),
+            PathExpr::ZeroOrMore(inner) => {
+                self.path_pairs(inner).saturating_mul(4).saturating_add(nodes)
             }
-            PhysicalOperator::Unit
-            | PhysicalOperator::InMemoryBuffer { .. }
-            | PhysicalOperator::Values { .. } => 0,
+            PathExpr::ZeroOrOne(inner) => self.path_pairs(inner).saturating_add(nodes),
+        }
+    }
+
+    /// The one predicate a path repeats, such as `p` of `p+`
+    fn path_predicate(path: &PathExpr) -> Option<u32> {
+        match path {
+            PathExpr::Link(predicate) => Some(*predicate),
+            PathExpr::OneOrMore(inner) | PathExpr::ZeroOrMore(inner) | PathExpr::ZeroOrOne(inner) => {
+                Self::path_predicate(inner)
+            }
+            _ => None,
+        }
+    }
+
+    /// A path pattern as the scan pattern join estimates read: its ends, and its predicate when
+    /// it repeats one, or a variable no other pattern shares
+    pub fn path_as_scan(pattern: &PathPattern) -> QuadPattern {
+        QuadPattern {
+            subject: pattern.subject.clone(),
+            predicate: match Self::path_predicate(&pattern.path) {
+                Some(predicate) => Term::Constant(predicate),
+                None => Term::Variable(format!(" path{:p}", pattern)),
+            },
+            object: pattern.object.clone(),
+            graph: pattern.graph.clone(),
         }
     }
 

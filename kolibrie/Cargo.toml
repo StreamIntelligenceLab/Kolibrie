@@ -98,6 +98,11 @@ path = "benches/optimizer_hotpath.rs"
 harness = false
 
 [[bench]]
+name = "sparql11_shapes"
+path = "benches/sparql11_shapes.rs"
+harness = false
+
+[[bench]]
 name = "micro_dictionary"
 path = "benches/micro_dictionary.rs"
 harness = false

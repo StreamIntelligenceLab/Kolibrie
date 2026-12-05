@@ -110,10 +110,49 @@ impl Streamertail {
         }
     }
 
-    /// Finds the best physical plan for a logical plan
+    /// Finds the best physical plan for a logical plan: rewritten, its joins ordered, each
+    /// operator's algorithm chosen by cost, and each filter placed where its variables are first
+    /// bound. A plan planned before, such as a stream query's for each window, is reused
     pub fn find_best_plan(&mut self, logical_plan: &LogicalOperator) -> PhysicalOperator {
-        let reordered = self.reorder_logical(logical_plan);
-        self.find_best_plan_recursive(&reordered)
+        let key = self.create_memo_key(logical_plan);
+        if let Some(plan) = key.as_ref().and_then(|key| self.memo.get(key)) {
+            return plan.clone();
+        }
+        let rewritten = super::rewrite::rewrite(logical_plan.clone());
+        let reordered = self.reorder_logical(&rewritten);
+        let plan = Self::place_filters(self.find_best_plan_recursive(&reordered));
+        self.memoize(key, plan)
+    }
+
+    /// Moves each filter over a join onto the side that binds every variable it reads, so it
+    /// drops solutions before they are joined further. Only the join order, known now, says how
+    /// deep a filter over a basic graph pattern can go
+    fn place_filters(plan: PhysicalOperator) -> PhysicalOperator {
+        let plan = plan.map_children(Self::place_filters);
+        match plan {
+            PhysicalOperator::Filter { input, condition } => Self::sink_filter(*input, condition),
+            other => other,
+        }
+    }
+
+    fn sink_filter(plan: PhysicalOperator, condition: super::types::Condition) -> PhysicalOperator {
+        let reads = condition.variables();
+        let covers = |side: &PhysicalOperator| {
+            let certain = Self::certain_variables(side);
+            reads.iter().all(|name| certain.contains(name))
+        };
+        match plan {
+            PhysicalOperator::BindJoin { left, right } if covers(&left) => {
+                PhysicalOperator::bind_join(Self::sink_filter(*left, condition), *right)
+            }
+            PhysicalOperator::HashJoin { left, right } if covers(&left) => {
+                PhysicalOperator::hash_join(Self::sink_filter(*left, condition), *right)
+            }
+            PhysicalOperator::HashJoin { left, right } if covers(&right) => {
+                PhysicalOperator::hash_join(*left, Self::sink_filter(*right, condition))
+            }
+            other => PhysicalOperator::filter(other, condition),
+        }
     }
 
     /// Reorders each uninterrupted group of same-scope scans so every scan after the first shares a
@@ -121,6 +160,14 @@ impl Streamertail {
     fn reorder_logical(&self, plan: &LogicalOperator) -> LogicalOperator {
         match plan {
             LogicalOperator::Join { left, right } => {
+                let mut operands = Vec::new();
+                Self::flatten_join(plan, &mut operands);
+                if operands
+                    .iter()
+                    .any(|operand| matches!(operand, LogicalOperator::Path { .. }))
+                {
+                    return self.order_path_group(operands);
+                }
                 if self.homogeneous_scan_scope(plan).is_some() {
                     let mut patterns = Vec::new();
                     Self::flatten_scan_group(plan, &mut patterns);
@@ -130,39 +177,80 @@ impl Streamertail {
                 }
                 LogicalOperator::join(self.reorder_logical(left), self.reorder_logical(right))
             }
-            LogicalOperator::Graph { input, graph } => {
-                LogicalOperator::graph(self.reorder_logical(input), graph.clone())
-            }
-            LogicalOperator::Selection {
-                predicate,
-                condition,
-            } => LogicalOperator::selection(self.reorder_logical(predicate), condition.clone()),
-            LogicalOperator::Projection {
-                predicate,
-                variables,
-            } => LogicalOperator::projection(self.reorder_logical(predicate), variables.clone()),
-            LogicalOperator::Union { branches } => LogicalOperator::union(
-                branches
-                    .iter()
-                    .map(|branch| self.reorder_logical(branch))
-                    .collect(),
-            ),
-            LogicalOperator::Subquery { inner, spec } => {
-                LogicalOperator::subquery(self.reorder_logical(inner), spec.clone())
-            }
-            LogicalOperator::Bind {
-                input,
-                function_name,
-                arguments,
-                output_variable,
-            } => LogicalOperator::bind(
-                self.reorder_logical(input),
-                function_name.clone(),
-                arguments.clone(),
-                output_variable.clone(),
-            ),
-            other => other.clone(),
+            other => other
+                .clone()
+                .map_children(|child| self.reorder_logical(&child)),
         }
+    }
+
+    /// The operands of a tree of joins
+    fn flatten_join<'p>(plan: &'p LogicalOperator, out: &mut Vec<&'p LogicalOperator>) {
+        match plan {
+            LogicalOperator::Join { left, right } => {
+                Self::flatten_join(left, out);
+                Self::flatten_join(right, out);
+            }
+            other => out.push(other),
+        }
+    }
+
+    /// Orders a group holding property paths. Its other operands, such as sub-selects and
+    /// `VALUES`, come first; then, greedily, the scan or path that is cheapest given what is
+    /// bound so far, preferring those that share a variable with it, so a path is walked from
+    /// the ends the scans before it bind rather than from every node
+    fn order_path_group(&self, operands: Vec<&LogicalOperator>) -> LogicalOperator {
+        use super::rewrite::{certain_variables, possible_variables};
+        let estimator = self.cost_estimator();
+        let mut plan = LogicalOperator::unit();
+        let mut bound: HashSet<String> = HashSet::new();
+        let mut walkable: Vec<LogicalOperator> = Vec::new();
+        for operand in operands {
+            match operand {
+                LogicalOperator::Scan { .. } | LogicalOperator::Path { .. } => {
+                    walkable.push(operand.clone())
+                }
+                other => {
+                    let other = self.reorder_logical(other);
+                    bound.extend(certain_variables(&other));
+                    plan = super::utils::append_join(plan, other);
+                }
+            }
+        }
+        let variables: Vec<HashSet<String>> = walkable.iter().map(possible_variables).collect();
+        let mut remaining: Vec<usize> = (0..walkable.len()).collect();
+        let mut ordered: Vec<Option<LogicalOperator>> = walkable.into_iter().map(Some).collect();
+        while !remaining.is_empty() {
+            let connected: Vec<usize> = remaining
+                .iter()
+                .copied()
+                .filter(|&index| !variables[index].is_disjoint(&bound))
+                .collect();
+            let candidates = if connected.is_empty() {
+                &remaining
+            } else {
+                &connected
+            };
+            let next = *candidates
+                .iter()
+                .min_by_key(|&&index| {
+                    let estimate = match ordered[index].as_ref() {
+                        Some(LogicalOperator::Scan { pattern }) => {
+                            estimator.estimate_bound_scan_cardinality(pattern, &bound)
+                        }
+                        Some(LogicalOperator::Path { pattern }) => {
+                            estimator.estimate_path_cardinality(pattern, &bound)
+                        }
+                        _ => u64::MAX,
+                    };
+                    (estimate, index)
+                })
+                .expect("candidate list is never empty");
+            remaining.retain(|&index| index != next);
+            bound.extend(variables[next].iter().cloned());
+            let operand = ordered[next].take().expect("each operand is used once");
+            plan = super::utils::append_join(plan, operand);
+        }
+        plan
     }
 
     fn flatten_scan_group(plan: &LogicalOperator, out: &mut Vec<QuadPattern>) {
@@ -376,13 +464,6 @@ impl Streamertail {
 
     /// Recursively finds the best plan using dynamic programming with memoization
     fn find_best_plan_recursive(&mut self, logical_plan: &LogicalOperator) -> PhysicalOperator {
-        let key = self.create_memo_key(logical_plan);
-
-        if let Some(key) = &key {
-            if let Some(plan) = self.memo.get(key) {
-                return plan.clone();
-            }
-        }
 
         if let LogicalOperator::Projection {
             predicate: proj_pred,
@@ -397,9 +478,7 @@ impl Streamertail {
                 if let Some(stars) = self.is_star_query(sel_pred) {
                     let star_plan = self.build_star_join_from_patterns(stars, sel_pred);
                     let filtered_plan = PhysicalOperator::filter(star_plan, condition.clone());
-                    let projected_plan =
-                        PhysicalOperator::projection(filtered_plan, variables.clone());
-                    return self.memoize(key, projected_plan);
+                    return PhysicalOperator::projection(filtered_plan, variables.clone());
                 }
             }
         }
@@ -411,8 +490,7 @@ impl Streamertail {
         {
             if let Some(stars) = self.is_star_query(predicate) {
                 let star_plan = self.build_star_join_from_patterns(stars, predicate);
-                let filtered_plan = PhysicalOperator::filter(star_plan, condition.clone());
-                return self.memoize(key, filtered_plan);
+                return PhysicalOperator::filter(star_plan, condition.clone());
             }
         }
 
@@ -421,8 +499,7 @@ impl Streamertail {
             LogicalOperator::Selection { .. } | LogicalOperator::Projection { .. }
         ) {
             if let Some(stars) = self.is_star_query(logical_plan) {
-                let star_plan = self.build_star_join_from_patterns(stars, logical_plan);
-                return self.memoize(key, star_plan);
+                return self.build_star_join_from_patterns(stars, logical_plan);
             }
         }
 
@@ -433,6 +510,9 @@ impl Streamertail {
             LogicalOperator::Scan { pattern } => {
                 let best_scan = self.choose_best_scan(pattern);
                 candidates.push(best_scan);
+            }
+            LogicalOperator::Path { pattern } => {
+                candidates.push(PhysicalOperator::path_scan(pattern.clone()));
             }
             LogicalOperator::Union { branches } => {
                 let branches = branches
@@ -466,10 +546,12 @@ impl Streamertail {
                 let best_left_plan = self.find_best_plan_recursive(left);
                 let best_right_plan = self.find_best_plan_recursive(right);
 
-                candidates.push(PhysicalOperator::bind_join(
-                    best_left_plan.clone(),
-                    best_right_plan.clone(),
-                ));
+                if Self::accepts_bindings(&best_right_plan) {
+                    candidates.push(PhysicalOperator::bind_join(
+                        best_left_plan.clone(),
+                        best_right_plan.clone(),
+                    ));
+                }
 
                 candidates.push(PhysicalOperator::hash_join(
                     best_left_plan.clone(),
@@ -481,6 +563,46 @@ impl Streamertail {
                     best_right_plan,
                 ));
             }
+            LogicalOperator::LeftJoin {
+                left,
+                right,
+                condition,
+            } => {
+                let left = self.find_best_plan_recursive(left);
+                let right = self.find_best_plan_recursive(right);
+                candidates.push(PhysicalOperator::hash_left_join(
+                    left,
+                    right,
+                    condition.clone(),
+                ));
+            }
+            LogicalOperator::Minus { left, right } => {
+                let left = self.find_best_plan_recursive(left);
+                let right = self.find_best_plan_recursive(right);
+                candidates.push(PhysicalOperator::hash_minus(left, right));
+            }
+            LogicalOperator::ExistsMark {
+                input,
+                pattern,
+                variable,
+            } => {
+                let input = self.find_best_plan_recursive(input);
+                let pattern = self.find_best_plan_recursive(pattern);
+                if Self::accepts_bindings(&pattern) {
+                    candidates.push(PhysicalOperator::exists_mark(
+                        input.clone(),
+                        pattern.clone(),
+                        variable.clone(),
+                        true,
+                    ));
+                }
+                candidates.push(PhysicalOperator::exists_mark(
+                    input,
+                    pattern,
+                    variable.clone(),
+                    false,
+                ));
+            }
             LogicalOperator::Buffer { content, origin } => {
                 let best_buffer = PhysicalOperator::InMemoryBuffer {
                     content: content.clone(),
@@ -488,12 +610,36 @@ impl Streamertail {
                 };
                 candidates.push(best_buffer);
             }
-            LogicalOperator::Subquery { inner, spec } => {
-                let optimized_inner = self.find_best_plan_recursive(inner);
-
-                let subquery_plan = PhysicalOperator::subquery(optimized_inner, spec.clone());
-
-                candidates.push(subquery_plan);
+            LogicalOperator::Group {
+                input,
+                keys,
+                aggregates,
+            } => {
+                let input = self.find_best_plan_recursive(input);
+                candidates.push(PhysicalOperator::hash_group(
+                    input,
+                    keys.clone(),
+                    aggregates.clone(),
+                ));
+            }
+            LogicalOperator::OrderBy { input, keys } => {
+                let input = self.find_best_plan_recursive(input);
+                candidates.push(PhysicalOperator::sort(input, keys.clone()));
+            }
+            LogicalOperator::Distinct { input } => {
+                let input = self.find_best_plan_recursive(input);
+                candidates.push(PhysicalOperator::hash_distinct(input));
+            }
+            LogicalOperator::Slice {
+                input,
+                offset,
+                limit,
+            } => {
+                let mut input = self.find_best_plan_recursive(input);
+                if let Some(limit) = limit {
+                    Self::limit_sort(&mut input, offset.saturating_add(*limit));
+                }
+                candidates.push(PhysicalOperator::slice(input, *offset, *limit));
             }
             LogicalOperator::Bind {
                 input,
@@ -511,6 +657,18 @@ impl Streamertail {
                 );
 
                 candidates.push(bind_plan);
+            }
+            LogicalOperator::Extend {
+                input,
+                variable,
+                expression,
+            } => {
+                let best_input_plan = self.find_best_plan_recursive(input);
+                candidates.push(PhysicalOperator::extend(
+                    best_input_plan,
+                    variable.clone(),
+                    expression.clone(),
+                ));
             }
             LogicalOperator::Values { variables, values } => {
                 candidates.push(PhysicalOperator::values(variables.clone(), values.clone()));
@@ -538,15 +696,108 @@ impl Streamertail {
         }
 
         let cost_estimator = self.cost_estimator();
-        let best_plan = candidates
+        candidates
             .into_iter()
-            .min_by_key(|plan| {
-                let cost = cost_estimator.estimate_cost(plan);
-                cost
-            })
-            .unwrap();
+            .min_by_key(|plan| cost_estimator.estimate_cost(plan))
+            .expect("every operator has a candidate")
+    }
 
-        self.memoize(key, best_plan)
+    /// Tells a sort under a `LIMIT`, through projections, that only its first `wanted` solutions
+    /// are read, so it selects them rather than sorting everything
+    fn limit_sort(plan: &mut PhysicalOperator, wanted: usize) {
+        match plan {
+            PhysicalOperator::Sort { limit, .. } => {
+                *limit = Some(limit.map_or(wanted, |current| current.min(wanted)));
+            }
+            PhysicalOperator::Projection { input, .. } => Self::limit_sort(input, wanted),
+            _ => {}
+        }
+    }
+
+    /// Whether running `plan` with a left solution's bindings pushed in gives that solution's
+    /// join with the plan's own solutions, which a bind join assumes. Matching and joining do;
+    /// a filter does when its input always binds what it reads. Grouping, slicing, `DISTINCT`,
+    /// projection, `OPTIONAL`, `MINUS` and computed values do not: pushed bindings would change
+    /// what they compute rather than only restrict it
+    fn accepts_bindings(plan: &PhysicalOperator) -> bool {
+        match plan {
+            PhysicalOperator::Unit
+            | PhysicalOperator::TableScan { .. }
+            | PhysicalOperator::IndexScan { .. }
+            | PhysicalOperator::PathScan { .. }
+            | PhysicalOperator::StarJoin { .. }
+            | PhysicalOperator::Values { .. }
+            | PhysicalOperator::InMemoryBuffer { .. } => true,
+            PhysicalOperator::BindJoin { left, right }
+            | PhysicalOperator::HashJoin { left, right }
+            | PhysicalOperator::NestedLoopJoin { left, right } => {
+                Self::accepts_bindings(left) && Self::accepts_bindings(right)
+            }
+            PhysicalOperator::Union { branches } => branches.iter().all(Self::accepts_bindings),
+            PhysicalOperator::Graph { input, .. } => Self::accepts_bindings(input),
+            PhysicalOperator::Filter { input, condition } => {
+                Self::accepts_bindings(input) && {
+                    let certain = Self::certain_variables(input);
+                    condition
+                        .variables()
+                        .iter()
+                        .all(|variable| certain.contains(variable))
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// The variables every solution of `plan` binds, without `?`
+    fn certain_variables(plan: &PhysicalOperator) -> HashSet<String> {
+        let mut variables = HashSet::new();
+        match plan {
+            PhysicalOperator::TableScan { pattern } | PhysicalOperator::IndexScan { pattern } => {
+                for term in [&pattern.subject, &pattern.predicate, &pattern.object] {
+                    collect_term_names(term, &mut variables);
+                }
+                if let GraphTerm::Variable(name) = &pattern.graph {
+                    variables.insert(name.trim_start_matches(['?', '$']).to_string());
+                }
+            }
+            PhysicalOperator::PathScan { pattern } => {
+                collect_term_names(&pattern.subject, &mut variables);
+                collect_term_names(&pattern.object, &mut variables);
+                if let GraphTerm::Variable(name) = &pattern.graph {
+                    variables.insert(name.trim_start_matches(['?', '$']).to_string());
+                }
+            }
+            PhysicalOperator::StarJoin { patterns, .. } => {
+                for pattern in patterns {
+                    for term in [&pattern.0, &pattern.1, &pattern.2] {
+                        collect_term_names(term, &mut variables);
+                    }
+                }
+            }
+            PhysicalOperator::BindJoin { left, right }
+            | PhysicalOperator::HashJoin { left, right }
+            | PhysicalOperator::NestedLoopJoin { left, right } => {
+                variables = Self::certain_variables(left);
+                variables.extend(Self::certain_variables(right));
+            }
+            PhysicalOperator::Union { branches } => {
+                let mut branches = branches.iter().map(Self::certain_variables);
+                if let Some(first) = branches.next() {
+                    variables = branches.fold(first, |common, next| {
+                        common.intersection(&next).cloned().collect()
+                    });
+                }
+            }
+            PhysicalOperator::Graph { input, graph } => {
+                variables = Self::certain_variables(input);
+                if let GraphTerm::Variable(name) = graph {
+                    variables.insert(name.trim_start_matches(['?', '$']).to_string());
+                }
+            }
+            PhysicalOperator::Filter { input, .. } => variables = Self::certain_variables(input),
+            _ => {}
+        }
+        variables
     }
 
     fn homogeneous_scan_scope(&self, plan: &LogicalOperator) -> Option<GraphTerm> {
@@ -703,24 +954,10 @@ impl Streamertail {
 
     /// Whether a plan embeds inline data that a memo key would have to copy
     fn carries_inline_data(plan: &LogicalOperator) -> bool {
-        match plan {
-            LogicalOperator::Buffer { .. } | LogicalOperator::Values { .. } => true,
-            LogicalOperator::Unit | LogicalOperator::Scan { .. } => false,
-            LogicalOperator::Union { branches } => branches.iter().any(Self::carries_inline_data),
-            LogicalOperator::Graph { input, .. }
-            | LogicalOperator::Selection {
-                predicate: input, ..
-            }
-            | LogicalOperator::Projection {
-                predicate: input, ..
-            }
-            | LogicalOperator::Subquery { inner: input, .. }
-            | LogicalOperator::Bind { input, .. }
-            | LogicalOperator::MLPredict { input, .. } => Self::carries_inline_data(input),
-            LogicalOperator::Join { left, right } => {
-                Self::carries_inline_data(left) || Self::carries_inline_data(right)
-            }
-        }
+        matches!(
+            plan,
+            LogicalOperator::Buffer { .. } | LogicalOperator::Values { .. }
+        ) || plan.children().into_iter().any(Self::carries_inline_data)
     }
 
     /// Records a plan under its key, when the plan was memoizable at all
@@ -741,6 +978,7 @@ impl Streamertail {
                     pattern.subject, pattern.predicate, pattern.object, pattern.graph
                 )
             }
+            LogicalOperator::Path { pattern } => format!("Path({pattern:?})"),
             LogicalOperator::Union { branches } => {
                 let branches = branches
                     .iter()
@@ -779,16 +1017,69 @@ impl Streamertail {
                     self.serialize_logical_plan(right)
                 )
             }
+            LogicalOperator::LeftJoin {
+                left,
+                right,
+                condition,
+            } => {
+                let condition = condition
+                    .as_ref()
+                    .map_or_else(String::new, ToString::to_string);
+                format!(
+                    "LeftJoin([{}],[{}],{condition})",
+                    self.serialize_logical_plan(left),
+                    self.serialize_logical_plan(right)
+                )
+            }
+            LogicalOperator::ExistsMark {
+                input,
+                pattern,
+                variable,
+            } => format!(
+                "ExistsMark({variable},[{}],[{}])",
+                self.serialize_logical_plan(input),
+                self.serialize_logical_plan(pattern)
+            ),
+            LogicalOperator::Minus { left, right } => format!(
+                "Minus([{}],[{}])",
+                self.serialize_logical_plan(left),
+                self.serialize_logical_plan(right)
+            ),
             LogicalOperator::Buffer { content, origin } => {
                 format!("Buffer({:?},{:?})", origin, content)
             }
-            LogicalOperator::Subquery { inner, spec } => {
-                format!(
-                    "Subquery({:?},[{}])",
-                    spec,
-                    self.serialize_logical_plan(inner)
-                )
+            LogicalOperator::Group {
+                input,
+                keys,
+                aggregates,
+            } => format!(
+                "Group({keys:?},{aggregates:?},[{}])",
+                self.serialize_logical_plan(input)
+            ),
+            LogicalOperator::OrderBy { input, keys } => {
+                let keys: Vec<String> = keys
+                    .iter()
+                    .map(|key| {
+                        format!(
+                            "{}{}",
+                            key.expression,
+                            if key.descending { " DESC" } else { "" }
+                        )
+                    })
+                    .collect();
+                format!("OrderBy({keys:?},[{}])", self.serialize_logical_plan(input))
             }
+            LogicalOperator::Distinct { input } => {
+                format!("Distinct([{}])", self.serialize_logical_plan(input))
+            }
+            LogicalOperator::Slice {
+                input,
+                offset,
+                limit,
+            } => format!(
+                "Slice({offset},{limit:?},[{}])",
+                self.serialize_logical_plan(input)
+            ),
             LogicalOperator::Bind {
                 input,
                 function_name,
@@ -803,6 +1094,14 @@ impl Streamertail {
                     output_variable
                 )
             }
+            LogicalOperator::Extend {
+                input,
+                variable,
+                expression,
+            } => format!(
+                "Extend({}, {expression}, {variable})",
+                self.serialize_logical_plan(input)
+            ),
             LogicalOperator::Values { variables, values } => {
                 format!("Values({variables:?}, {values:?})")
             }
@@ -860,6 +1159,7 @@ impl Streamertail {
             ConditionExpression::FunctionCall(name, args) => {
                 format!("{}({})", name, args.join(", "))
             }
+            ConditionExpression::Sparql(expression) => format!("SPARQL({expression})"),
         }
     }
 
@@ -877,6 +1177,21 @@ impl Streamertail {
     /// Gets the current statistics
     pub fn get_stats(&self) -> &DatabaseStats {
         &self.stats
+    }
+}
+
+/// The variables a pattern term holds, quoted triples included, without `?`
+fn collect_term_names(term: &Term, out: &mut HashSet<String>) {
+    match term {
+        Term::Variable(name) => {
+            out.insert(name.trim_start_matches(['?', '$']).to_string());
+        }
+        Term::QuotedTriple(triple) => {
+            collect_term_names(&triple.0, out);
+            collect_term_names(&triple.1, out);
+            collect_term_names(&triple.2, out);
+        }
+        Term::Constant(_) => {}
     }
 }
 

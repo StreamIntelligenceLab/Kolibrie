@@ -99,6 +99,69 @@ fn materialising_a_multi_chunk_result_agrees_with_borrowing_it() {
     }
 }
 
+/// Every subject shares one of two objects, so each value turns up in every decode chunk
+fn database_with_shared_objects() -> KolibrieDB {
+    let mut database = KolibrieDB::new();
+    let mut data = String::with_capacity(ROWS * 60);
+    for i in 0..ROWS {
+        data.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{}> .\n", i % 2));
+    }
+    kolibrie::execute_query::execute_sparql_update(
+        &format!("INSERT DATA {{\n{data}\n}}"),
+        &mut database,
+    )
+    .expect("fixture must load");
+    database
+}
+
+#[test]
+fn distinct_merges_values_seen_in_different_chunks() {
+    let mut database = database_with_shared_objects();
+    let solutions = execute(
+        "SELECT DISTINCT ?o WHERE { ?s <urn:p> ?o }",
+        &mut database,
+    )
+    .expect("query should run");
+    assert_eq!(
+        solutions.len(),
+        2,
+        "a value in two chunks is still one value: {solutions:?}"
+    );
+}
+
+#[test]
+fn grouping_merges_values_seen_in_different_chunks() {
+    let mut database = database_with_shared_objects();
+    let solutions = execute(
+        "SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <urn:p> ?o } GROUP BY ?o",
+        &mut database,
+    )
+    .expect("query should run");
+    let mut counts: Vec<(String, String)> = solutions
+        .iter()
+        .map(|solution| {
+            (
+                solution.get("o").unwrap().to_string(),
+                solution.get("n").unwrap().to_string(),
+            )
+        })
+        .collect();
+    counts.sort();
+    // COUNT is an xsd:integer
+    let half = format!(
+        "\"{}\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        ROWS / 2
+    );
+    assert_eq!(
+        counts,
+        vec![
+            ("urn:o0".to_string(), half.clone()),
+            ("urn:o1".to_string(), half)
+        ],
+        "each group must hold every row with its value"
+    );
+}
+
 #[test]
 fn equal_results_compare_equal_with_different_term_tables() {
     let mut database = KolibrieDB::new();

@@ -11,6 +11,8 @@
 //! The parsed shape of a request, before anything is resolved
 
 use std::collections::HashMap;
+
+pub use crate::expr::BinaryOp;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +86,172 @@ impl<'a> ArithmeticExpression<'a> {
                 }
             }
         }
+    }
+}
+
+/// A SPARQL expression as written (§17): the full tree, with its terms still lexical
+///
+/// Prefixed names and relative IRIs are resolved when the expression is compiled for
+/// evaluation, where the prologue is known (`kolibrie::streamertail_optimizer::algebra::expression`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expression<'a> {
+    /// A variable, with its `?` or `$`
+    Var(&'a str),
+    /// An IRI, prefixed name, literal, number, boolean or quoted triple, as written
+    Term(&'a str),
+    /// `a || b`
+    Or(Box<Expression<'a>>, Box<Expression<'a>>),
+    /// `a && b`
+    And(Box<Expression<'a>>, Box<Expression<'a>>),
+    /// `!a`
+    Not(Box<Expression<'a>>),
+    /// `-a`
+    Negate(Box<Expression<'a>>),
+    /// `+a`
+    Plus(Box<Expression<'a>>),
+    /// A comparison or arithmetic operation
+    Binary(BinaryOp, Box<Expression<'a>>, Box<Expression<'a>>),
+    /// `a IN (…)`, or `a NOT IN (…)` when negated
+    In {
+        /// The value tested
+        value: Box<Expression<'a>>,
+        /// The candidates
+        list: Vec<Expression<'a>>,
+        /// Whether it is `NOT IN`
+        negated: bool,
+    },
+    /// A built-in call, by its canonical name as the grammar spells it (`STR`, `sameTerm`,
+    /// `isIRI`, `BOUND`, `isTRIPLE`)
+    Builtin(&'a str, Vec<Expression<'a>>),
+    /// A call of a function named by an IRI, a prefixed name, or (outside strict mode) a bare
+    /// name: an XSD cast or a user-defined function
+    Function {
+        /// The name, as written
+        name: &'a str,
+        /// The arguments
+        arguments: Vec<Expression<'a>>,
+        /// Whether `DISTINCT` was written before the arguments
+        distinct: bool,
+    },
+    /// `EXISTS { … }`, or `NOT EXISTS { … }` when negated
+    Exists {
+        /// The graph pattern
+        pattern: Box<GroupGraphPattern<'a>>,
+        /// Whether it is `NOT EXISTS`
+        negated: bool,
+    },
+    /// An aggregate, allowed only in projections, `HAVING` and `ORDER BY`
+    Aggregate(Box<Aggregate<'a>>),
+}
+
+/// A set function of SPARQL 1.1 (§18.5)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AggregateFunction {
+    /// `COUNT`
+    Count,
+    /// `SUM`
+    Sum,
+    /// `MIN`
+    Min,
+    /// `MAX`
+    Max,
+    /// `AVG`
+    Avg,
+    /// `SAMPLE`
+    Sample,
+    /// `GROUP_CONCAT`
+    GroupConcat,
+}
+
+impl AggregateFunction {
+    /// The function a keyword names, case-insensitively
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        Some(match keyword.to_ascii_uppercase().as_str() {
+            "COUNT" => Self::Count,
+            "SUM" => Self::Sum,
+            "MIN" => Self::Min,
+            "MAX" => Self::Max,
+            "AVG" => Self::Avg,
+            "SAMPLE" => Self::Sample,
+            "GROUP_CONCAT" => Self::GroupConcat,
+            _ => return None,
+        })
+    }
+
+    /// The keyword, upper case
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Count => "COUNT",
+            Self::Sum => "SUM",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+            Self::Avg => "AVG",
+            Self::Sample => "SAMPLE",
+            Self::GroupConcat => "GROUP_CONCAT",
+        }
+    }
+}
+
+/// One aggregate call, `GROUP_CONCAT(DISTINCT ?x; SEPARATOR = ", ")`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aggregate<'a> {
+    /// The set function
+    pub function: AggregateFunction,
+    /// Whether duplicates are removed before aggregating
+    pub distinct: bool,
+    /// The argument; `None` for `COUNT(*)`
+    pub argument: Option<Expression<'a>>,
+    /// `GROUP_CONCAT`'s separator literal, as written with its quotes; `None` for the default
+    /// single space
+    pub separator: Option<&'a str>,
+}
+
+impl<'a> Expression<'a> {
+    /// Whether an aggregate occurs anywhere in the expression, `EXISTS` patterns excepted
+    pub fn has_aggregate(&self) -> bool {
+        let mut found = false;
+        self.visit(&mut |expression| {
+            found |= matches!(expression, Expression::Aggregate(_));
+        });
+        found
+    }
+
+    /// Calls `visit` on this expression and every expression inside it, parents first; it does
+    /// not enter `EXISTS` patterns or aggregate arguments
+    pub fn visit(&self, visit: &mut impl FnMut(&Expression<'a>)) {
+        visit(self);
+        match self {
+            Expression::Var(_)
+            | Expression::Term(_)
+            | Expression::Exists { .. }
+            | Expression::Aggregate(_) => {}
+            Expression::Or(a, b) | Expression::And(a, b) | Expression::Binary(_, a, b) => {
+                a.visit(visit);
+                b.visit(visit);
+            }
+            Expression::Not(a) | Expression::Negate(a) | Expression::Plus(a) => a.visit(visit),
+            Expression::In { value, list, .. } => {
+                value.visit(visit);
+                list.iter().for_each(|item| item.visit(visit));
+            }
+            Expression::Builtin(_, arguments) | Expression::Function { arguments, .. } => {
+                arguments.iter().for_each(|argument| argument.visit(visit));
+            }
+        }
+    }
+
+    /// The variables the expression reads, with their `?` or `$`, in first-seen order; variables
+    /// inside `EXISTS` patterns are left out, and so are aggregate arguments
+    pub fn variables(&self) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::new();
+        self.visit(&mut |expression| {
+            if let Expression::Var(name) = expression {
+                if !out.iter().any(|seen| seen[1..] == name[1..]) {
+                    out.push(name);
+                }
+            }
+        });
+        out
     }
 }
 
@@ -208,6 +376,29 @@ pub enum GroupGraphPattern<'a> {
         /// The variable it binds
         variable: &'a str,
     },
+}
+
+/// A property path (SPARQL 1.1 §9), as the parser reads the source text of a
+/// [`GroupGraphPattern::Path`] predicate
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PropertyPath<'a> {
+    /// One predicate: an IRI, a prefixed name, or `a`
+    Predicate(&'a str),
+    /// `^path`: the path walked from its end to its start
+    Inverse(Box<PropertyPath<'a>>),
+    /// `p1 / p2 / …`: each path walked from where the one before ended
+    Sequence(Vec<PropertyPath<'a>>),
+    /// `p1 | p2 | …`: any one of the paths
+    Alternative(Vec<PropertyPath<'a>>),
+    /// `path*`: the path walked zero or more times
+    ZeroOrMore(Box<PropertyPath<'a>>),
+    /// `path+`: the path walked one or more times
+    OneOrMore(Box<PropertyPath<'a>>),
+    /// `path?`: the path walked at most once
+    ZeroOrOne(Box<PropertyPath<'a>>),
+    /// `!(p1 | ^p2 | …)`: one triple whose predicate is none of those listed. Each entry is a
+    /// predicate and whether it was written inverse (`^p2`)
+    Negated(Vec<(&'a str, bool)>),
 }
 
 /// A nested SELECT appearing inside a graph pattern
@@ -596,6 +787,9 @@ pub struct SelectQuery<'a> {
     pub pattern: GroupGraphPattern<'a>,
     /// `GROUP BY` keys: a variable, or the source text of a grouping expression
     pub group_vars: Vec<&'a str>,
+    /// For each `GROUP BY` key, the variable it binds: the variable itself, an expression's `AS`
+    /// variable, or `None` for an expression without one
+    pub group_aliases: Vec<Option<&'a str>>,
     /// `HAVING` conditions
     pub having: Vec<FilterExpression<'a>>,
     /// `ORDER BY` keys, in precedence order

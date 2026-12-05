@@ -41,15 +41,7 @@ pub struct TermStore {
 
 /// The dictionary spelling of a literal, quoted wherever the bare form would read as another term
 pub fn literal_spelling(lexical: &str, datatype: Option<&str>, language: Option<&str>) -> String {
-    let spelling = rdf_term::spell_literal(lexical, datatype, language);
-    let ambiguous = !spelling.starts_with('"')
-        && (rdf_term::kind_of(&spelling) != TermKind::Literal
-            || spelling.starts_with(['(', '{', '?', '<', '"']));
-    if ambiguous {
-        format!("\"{}\"", rdf_term::escape_lexical(lexical))
-    } else {
-        spelling
-    }
+    rdf_term::spell_literal(lexical, datatype, language)
 }
 
 impl TermStore {

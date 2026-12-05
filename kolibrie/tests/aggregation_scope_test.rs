@@ -13,6 +13,16 @@ mod common;
 use common::{query, rows1, rows2};
 use kolibrie::database::KolibrieDB;
 
+/// An aggregate's integer value, typed as SPARQL returns it
+fn int(value: &str) -> String {
+    format!("\"{value}\"^^<http://www.w3.org/2001/XMLSchema#integer>")
+}
+
+/// An aggregate's decimal value, typed as SPARQL returns it
+fn decimal(value: &str) -> String {
+    format!("\"{value}\"^^<http://www.w3.org/2001/XMLSchema#decimal>")
+}
+
 /// Two departments, four employees, with a repeated salary so that grouping
 fn staff() -> KolibrieDB {
     common::database_with(
@@ -44,7 +54,7 @@ fn a_non_grouped_variable_is_not_carried_out_of_the_group() {
                 STAFF_PATTERN
             ),
         ),
-        rows2(&[("", "400"), ("", "500")])
+        rows2(&[("", &int("400")), ("", &int("500"))])
     );
 }
 
@@ -59,7 +69,7 @@ fn the_grouping_key_is_carried_out_of_the_group() {
                 STAFF_PATTERN
             ),
         ),
-        rows2(&[("urn:eng", "500"), ("urn:sales", "400")])
+        rows2(&[("urn:eng", &int("500")), ("urn:sales", &int("400"))])
     );
 }
 
@@ -74,7 +84,7 @@ fn duplicate_values_still_contribute_to_the_aggregate() {
                 STAFF_PATTERN
             ),
         ),
-        rows1(&["400", "500"])
+        rows1(&[&int("400"), &int("500")])
     );
 }
 
@@ -89,7 +99,7 @@ fn count_reports_the_group_size() {
                 STAFF_PATTERN
             ),
         ),
-        rows2(&[("urn:eng", "1"), ("urn:sales", "3")])
+        rows2(&[("urn:eng", &int("1")), ("urn:sales", &int("3"))])
     );
 }
 
@@ -128,9 +138,10 @@ fn averaging_uses_every_row_in_the_group() {
                 STAFF_PATTERN
             ),
         ),
+        // The mean of integers is a decimal
         rows2(&[
-            ("urn:eng", "500"),
-            ("urn:sales", &(400.0f64 / 3.0).to_string()),
+            ("urn:eng", &decimal("500.0")),
+            ("urn:sales", &decimal("133.33333333333333333333333333333333")),
         ])
     );
 }
@@ -191,7 +202,7 @@ fn summing_an_empty_pattern_yields_one_row_holding_zero() {
             &mut database,
             "SELECT (SUM(?x) AS ?s) WHERE { ?e <urn:nothing> ?x }",
         ),
-        rows1(&["0"])
+        rows1(&[&int("0")])
     );
 }
 
@@ -232,7 +243,7 @@ fn a_subquery_group_carries_only_its_key_and_aggregates() {
                 STAFF_PATTERN
             ),
         ),
-        rows2(&[("urn:eng", "500"), ("urn:sales", "400")])
+        rows2(&[("urn:eng", &int("500")), ("urn:sales", &int("400"))])
     );
 }
 
@@ -249,7 +260,7 @@ fn a_subquery_does_not_carry_a_non_grouped_variable() {
                 STAFF_PATTERN
             ),
         ),
-        rows2(&[("", "400"), ("", "500")])
+        rows2(&[("", &int("400")), ("", &int("500"))])
     );
 }
 

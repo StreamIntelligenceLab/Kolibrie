@@ -1,0 +1,189 @@
+# W3C evaluation tests that do not pass yet, one `suite/directory/test` per line,
+# with the first line of the failure after `#`. Rewritten by running the test with
+# W3C_WRITE_KNOWN_FAILURES=1; the list must only shrink.
+sparql10/ask/ask-1  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/ask/ask-4  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/ask/ask-7  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/ask/ask-8  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/basic/quotes-3  # solutions differ
+sparql10/basic/quotes-4  # solutions differ
+sparql10/construct/construct-1  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql10/construct/construct-2  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql10/construct/construct-3  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql10/construct/construct-4  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql10/construct/construct-5  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql10/dataset/dawg-dataset-11  # solutions differ
+sparql10/dataset/dawg-dataset-12b  # solutions differ
+sparql10/expr-builtin/dawg-lang-3  # solutions differ
+sparql10/expr-ops/add-numbers-cast  # solutions differ
+sparql10/expr-ops/subtract-numbers-cast  # solutions differ
+sparql10/expr-ops/multiply-numbers-cast  # solutions differ
+sparql10/expr-ops/divide-numbers-cast  # solutions differ
+sparql10/expr-ops/unplus-2  # solutions differ
+sparql10/expr-ops/unminus-2  # solutions differ
+sparql10/expr-ops/add-literals  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/graph/graph-variable-scope  # solutions differ
+sparql10/graph/graph-optional  # solutions differ
+sparql10/i18n/normalization-1  # D:/Projects/RustProj/Stream_Reasoning/kolibrie/tests/w3c/sparql10/i18n/normalization-01.ttl: syntax error at byte 641: unexpected character '́'
+sparql10/open-world/open-eq-08  # solutions differ
+sparql10/open-world/open-eq-10  # solutions differ
+sparql10/open-world/open-eq-11  # solutions differ
+sparql10/open-world/open-eq-12  # solutions differ
+sparql10/optional-filter/dawg-optional-filter-005-not-simplified  # solutions differ
+sparql10/sort/dawg-sort-1  # no rs:ResultSet
+sparql10/sort/dawg-sort-2  # no rs:ResultSet
+sparql10/sort/dawg-sort-3  # no rs:ResultSet
+sparql10/sort/dawg-sort-4  # no rs:ResultSet
+sparql10/sort/dawg-sort-5  # no rs:ResultSet
+sparql10/sort/dawg-sort-6  # no rs:ResultSet
+sparql10/sort/dawg-sort-7  # no rs:ResultSet
+sparql10/sort/dawg-sort-8  # no rs:ResultSet
+sparql10/sort/dawg-sort-9  # no rs:ResultSet
+sparql10/sort/dawg-sort-10  # no rs:ResultSet
+sparql10/type-promotion/type-promotion-01  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-02  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-03  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-04  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-05  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-06  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-07  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-08  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-09  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-10  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-11  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-12  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-13  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-14  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-15  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-16  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-17  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-18  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-19  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-20  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-21  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-22  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-23  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-24  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-25  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-26  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-27  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-28  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-29  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql10/type-promotion/type-promotion-30  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/add/add01  # ADD is parsed but not yet executed
+sparql11/add/add02  # ADD is parsed but not yet executed
+sparql11/add/add03  # ADD is parsed but not yet executed
+sparql11/add/add04  # ADD is parsed but not yet executed
+sparql11/add/add05  # ADD is parsed but not yet executed
+sparql11/add/add06  # ADD is parsed but not yet executed
+sparql11/add/add07  # ADD is parsed but not yet executed
+sparql11/add/add08  # ADD is parsed but not yet executed
+sparql11/aggregates/agg-groupconcat-01  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/aggregates/agg-groupconcat-03  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/aggregates/agg-groupconcat-04  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/aggregates/agg-groupconcat-05  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/aggregates/agg-groupconcat-06  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/aggregates/agg-sample-01  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/aggregates/agg-empty-group-count-graph  # solutions differ
+sparql11/aggregates/agg-avg-distinct  # solutions differ
+sparql11/aggregates/agg-groupconcat-distinct  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/aggregates/agg-sample-distinct  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/aggregates/agg-sum-distinct  # solutions differ
+sparql11/basic-update/insert-where-03  # WITH or USING is parsed but not yet executed
+sparql11/basic-update/insert-where-04  # WITH or USING is parsed but not yet executed
+sparql11/basic-update/insert-using-01  # WITH or USING is parsed but not yet executed
+sparql11/basic-update/insert-05a  # DROP is parsed but not yet executed
+sparql11/basic-update/insert-data-same-bnode  # DROP is parsed but not yet executed
+sparql11/basic-update/insert-where-same-bnode  # DROP is parsed but not yet executed
+sparql11/basic-update/insert-where-same-bnode2  # DROP is parsed but not yet executed
+sparql11/bindings/graph-from-named-1  # cannot read graph files of type Some("trig")
+sparql11/bindings/graph-from-named-2  # cannot read graph files of type Some("trig")
+sparql11/bindings/graph-from-named-3  # cannot read graph files of type Some("trig")
+sparql11/bindings/values-ask  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/bindings/values-construct  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql11/bindings/values-construct-group-by  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql11/bindings/values-construct-limit  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql11/cast/cast-float  # solutions differ
+sparql11/cast/cast-double  # solutions differ
+sparql11/cast/cast-decimal  # solutions differ
+sparql11/cast/cast-string  # solutions differ
+sparql11/clear/dawg-clear-default-01  # CLEAR is parsed but not yet executed
+sparql11/clear/dawg-clear-graph-01  # CLEAR is parsed but not yet executed
+sparql11/clear/dawg-clear-named-01  # CLEAR is parsed but not yet executed
+sparql11/clear/dawg-clear-all-01  # CLEAR is parsed but not yet executed
+sparql11/construct/constructwhere01  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql11/construct/constructwhere02  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql11/construct/constructwhere03  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql11/construct/constructwhere04  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql11/construct/constructlist  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql11/copy/copy01  # COPY is parsed but not yet executed
+sparql11/copy/copy02  # COPY is parsed but not yet executed
+sparql11/copy/copy03  # COPY is parsed but not yet executed
+sparql11/copy/copy04  # COPY is parsed but not yet executed
+sparql11/copy/copy06  # COPY is parsed but not yet executed
+sparql11/copy/copy07  # COPY is parsed but not yet executed
+sparql11/csv-tsv-res/csv01  # no SPARQL CSV results writer yet
+sparql11/csv-tsv-res/csv02  # no SPARQL CSV results writer yet
+sparql11/csv-tsv-res/csv03  # no SPARQL CSV results writer yet
+sparql11/csv-tsv-res/tsv03  # solutions differ
+sparql11/csv-tsv-res/csv04  # no SPARQL CSV results writer yet
+sparql11/delete/dawg-delete-with-01  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-with-02  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-with-03  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-with-04  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-with-05  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-with-06  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-using-01  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-using-02a  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-using-03  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-using-04  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-using-05  # WITH or USING is parsed but not yet executed
+sparql11/delete/dawg-delete-using-06a  # WITH or USING is parsed but not yet executed
+sparql11/drop/dawg-drop-default-01  # DROP is parsed but not yet executed
+sparql11/drop/dawg-drop-graph-01  # DROP is parsed but not yet executed
+sparql11/drop/dawg-drop-named-01  # DROP is parsed but not yet executed
+sparql11/drop/dawg-drop-all-01  # DROP is parsed but not yet executed
+sparql11/functions/ceil01  # solutions differ
+sparql11/functions/floor01  # solutions differ
+sparql11/functions/round01  # solutions differ
+sparql11/functions/seconds  # solutions differ
+sparql11/functions/bnode01  # solutions differ
+sparql11/functions/in01  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/functions/in02  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/functions/notin01  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/functions/notin02  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/functions/now01  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/functions/rand01  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/functions/strbefore02  # solutions differ
+sparql11/functions/uuid02  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/json-res/jsonres03  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/json-res/jsonres04  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/move/move01  # MOVE is parsed but not yet executed
+sparql11/move/move02  # MOVE is parsed but not yet executed
+sparql11/move/move03  # MOVE is parsed but not yet executed
+sparql11/move/move04  # MOVE is parsed but not yet executed
+sparql11/move/move06  # MOVE is parsed but not yet executed
+sparql11/move/move07  # MOVE is parsed but not yet executed
+sparql11/property-path/pp08  # QUERY_UNSUPPORTED: ASK is parsed but not yet executed
+sparql11/subquery/subquery01  # solutions differ
+sparql11/subquery/subquery02  # solutions differ
+sparql11/subquery/subquery03  # solutions differ
+sparql11/subquery/subquery04  # solutions differ
+sparql11/subquery/subquery05  # solutions differ
+sparql11/subquery/subquery06  # solutions differ
+sparql11/subquery/subquery07  # solutions differ
+sparql11/subquery/subquery12  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql11/subquery/subquery14  # QUERY_UNSUPPORTED: CONSTRUCT is parsed but not yet executed
+sparql11/update-silent/load-silent  # LOAD is parsed but not yet executed
+sparql11/update-silent/load-into-silent  # LOAD is parsed but not yet executed
+sparql11/update-silent/clear-silent  # CLEAR is parsed but not yet executed
+sparql11/update-silent/clear-default-silent  # CLEAR is parsed but not yet executed
+sparql11/update-silent/create-silent  # CREATE is parsed but not yet executed
+sparql11/update-silent/drop-silent  # DROP is parsed but not yet executed
+sparql11/update-silent/drop-default-silent  # DROP is parsed but not yet executed
+sparql11/update-silent/copy-silent  # COPY is parsed but not yet executed
+sparql11/update-silent/copy-to-default-silent  # COPY is parsed but not yet executed
+sparql11/update-silent/move-silent  # MOVE is parsed but not yet executed
+sparql11/update-silent/move-to-default-silent  # MOVE is parsed but not yet executed
+sparql11/update-silent/add-silent  # ADD is parsed but not yet executed
+sparql11/update-silent/add-to-default-silent  # ADD is parsed but not yet executed

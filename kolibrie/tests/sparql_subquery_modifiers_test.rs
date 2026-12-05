@@ -130,5 +130,11 @@ fn subquery_groups_and_materializes_aggregate_aliases() {
         "#,
     );
 
-    assert_eq!(rows, vec![vec!["b".to_string(), "4".to_string()]]);
+    assert_eq!(
+        rows,
+        vec![vec![
+            "b".to_string(),
+            "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string()
+        ]]
+    );
 }

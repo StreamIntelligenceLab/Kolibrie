@@ -29,9 +29,11 @@ fn graph_composes_with_filter_bind_and_values() {
             VALUES ?wanted { "keep" }
             GRAPH ?g {
                 ?s <urn:p> ?value .
-                FILTER (?value = ?wanted)
                 BIND(CONCAT(?value, "-ok") AS ?label)
             }
+            # Outside the GRAPH group: a group's FILTER sees only that group's variables, and
+            # ?wanted is bound out here
+            FILTER (?value = ?wanted)
         }
         "#,
     );
@@ -478,7 +480,9 @@ fn graph_union_composes_with_aggregation_order_and_limit() {
             }
             "#,
         ),
-        vec![vec!["3".to_string()]]
+        vec![vec![
+            "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string()
+        ]]
     );
 
     assert_eq!(

@@ -10,8 +10,10 @@
 
 //! Building a logical plan from a parsed query
 
+use super::algebra::expression::{compile as compile_expression, filter_tree, Prologue};
+use super::algebra::translate::Translator;
 use super::operators::{LogicalOperator, PhysicalOperator};
-use super::types::{Condition, SubqueryProjection, SubquerySpec};
+use super::types::Condition;
 use crate::database::KolibrieDB;
 use shared::dataset_index::{GraphTerm, QuadPattern};
 use shared::query::{FilterExpression, GroupGraphPattern, SubQuery, ValuesClause};
@@ -60,6 +62,7 @@ pub fn estimate_operator_selectivity(op: &LogicalOperator, _database: &KolibrieD
                 _ => 5,
             }
         }
+        LogicalOperator::Path { .. } => 5,
         LogicalOperator::Union { branches } => branches
             .iter()
             .map(|branch| estimate_operator_selectivity(branch, _database))
@@ -68,7 +71,14 @@ pub fn estimate_operator_selectivity(op: &LogicalOperator, _database: &KolibrieD
         LogicalOperator::Selection { predicate, .. } => {
             estimate_operator_selectivity(predicate, _database) + 10
         }
-        LogicalOperator::Join { left, right } => {
+        LogicalOperator::Join { left, right }
+        | LogicalOperator::LeftJoin { left, right, .. }
+        | LogicalOperator::Minus { left, right }
+        | LogicalOperator::ExistsMark {
+            input: left,
+            pattern: right,
+            ..
+        } => {
             let left_sel = estimate_operator_selectivity(left, _database);
             let right_sel = estimate_operator_selectivity(right, _database);
             left_sel + right_sel + 5
@@ -77,10 +87,15 @@ pub fn estimate_operator_selectivity(op: &LogicalOperator, _database: &KolibrieD
             estimate_operator_selectivity(predicate, _database) + 1
         }
         LogicalOperator::Buffer { .. } => 10000,
-        LogicalOperator::Subquery { inner, .. } => {
+        LogicalOperator::Group { input: inner, .. }
+        | LogicalOperator::OrderBy { input: inner, .. }
+        | LogicalOperator::Distinct { input: inner }
+        | LogicalOperator::Slice { input: inner, .. } => {
             estimate_operator_selectivity(inner, _database) + 15
         }
-        LogicalOperator::Bind { input, .. } => estimate_operator_selectivity(input, _database) + 2,
+        LogicalOperator::Bind { input, .. } | LogicalOperator::Extend { input, .. } => {
+            estimate_operator_selectivity(input, _database) + 2
+        }
         LogicalOperator::Values { values, .. } => values.len() as u64,
         LogicalOperator::MLPredict {
             input,
@@ -111,71 +126,36 @@ fn count_bound_terms(pattern: &TriplePattern) -> usize {
     count
 }
 
-/// Builds an optimized logical plan from query components
-pub fn build_logical_plan(
+/// Builds a logical plan from a pattern's parts, as one group: the `VALUES` table, the triples,
+/// the `BIND`s, then the `FILTER`s over all of them, as SPARQL scopes a group's filters; then the
+/// projection, when `variables` names one
+pub fn build_logical_plan<'a>(
     variables: Vec<(&str, &str)>,
-    patterns: Vec<(&str, &str, &str)>,
-    filters: Vec<FilterExpression>,
+    patterns: Vec<(&'a str, &'a str, &'a str)>,
+    filters: Vec<FilterExpression<'a>>,
     prefixes: &HashMap<String, String>,
     database: &mut KolibrieDB,
-    binds: &[(&str, Vec<&str>, &str)],
-    values_clause: Option<&ValuesClause>,
+    binds: &[(&'a str, Vec<&'a str>, &'a str)],
+    values_clause: Option<&ValuesClause<'a>>,
 ) -> LogicalOperator {
-    let mut result = if let Some(values_clause) = values_clause {
-        let variables: Vec<String> = values_clause
-            .variables
-            .iter()
-            .map(|v| v.to_string())
-            .collect();
-
-        let values = compile_values_rows(values_clause, prefixes, database).unwrap_or_default();
-
-        LogicalOperator::values(variables, values)
-    } else {
-        let first_pattern = if patterns.is_empty() {
-            LogicalOperator::unit()
-        } else {
-            let (subject_str, predicate_str, object_str) = patterns[0];
-            let pattern = convert_pattern_to_triple(
-                subject_str,
-                predicate_str,
-                object_str,
-                prefixes,
-                database,
-            );
-            LogicalOperator::scan(pattern)
-        };
-        first_pattern
-    };
-
-    let start_idx = if values_clause.is_some() { 0 } else { 1 };
-
-    for (subject_str, predicate_str, object_str) in patterns.iter().skip(start_idx) {
-        let pattern =
-            convert_pattern_to_triple(subject_str, predicate_str, object_str, prefixes, database);
-        let scan_op = LogicalOperator::scan(pattern);
-        result = LogicalOperator::join(result, scan_op);
+    let mut parts = Vec::new();
+    if let Some(values) = values_clause {
+        parts.push(GroupGraphPattern::Values(values.clone()));
     }
-
-    for filter in filters {
-        let condition = convert_filter_to_condition(&filter, prefixes, database);
-        result = LogicalOperator::selection(result, condition);
+    if !patterns.is_empty() {
+        parts.push(GroupGraphPattern::Bgp(patterns));
     }
-
-    for (func_name, args, output_var) in binds {
-        let function_name = func_name.to_string();
-        let arguments: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let output_variable = output_var.to_string();
-
-        result = LogicalOperator::bind(result, function_name, arguments, output_variable);
+    parts.extend(binds.iter().cloned().map(GroupGraphPattern::Bind));
+    parts.extend(filters.into_iter().map(GroupGraphPattern::Filter));
+    let plan = Translator::new(prefixes, None, database)
+        .pattern(&GroupGraphPattern::Join(parts), &GraphTerm::Default)
+        // Only a VALUES term that is not a constant fails here; it matches nothing, as before
+        .unwrap_or_else(|_| LogicalOperator::values(Vec::new(), Vec::new()));
+    if variables.is_empty() {
+        return plan;
     }
-
-    if !variables.is_empty() {
-        let var_names: Vec<String> = variables.into_iter().map(|(_, v)| v.to_string()).collect();
-        result = LogicalOperator::projection(result, var_names);
-    }
-
-    result
+    let names = variables.into_iter().map(|(_, v)| v.to_string()).collect();
+    LogicalOperator::projection(plan, names)
 }
 
 /// Compiles one lexical SPARQL term into Kolibrie's existing execution term
@@ -405,117 +385,18 @@ pub fn compile_graph_term(
     }
 }
 
-/// Lowers the unified recursive graph-pattern AST into the existing logical
+/// Translates a graph pattern into a logical plan, with no base IRI
 pub fn build_logical_plan_from_group(
     pattern: &GroupGraphPattern<'_>,
     prefixes: &HashMap<String, String>,
     database: &mut KolibrieDB,
 ) -> Result<LogicalOperator, String> {
-    build_logical_plan_from_group_in_scope(pattern, prefixes, database, &GraphTerm::Default)
+    Translator::new(prefixes, None, database).pattern(pattern, &GraphTerm::Default)
 }
 
-/// Lowers a graph pattern while retaining the graph scope on every scan
-fn build_logical_plan_from_group_in_scope(
-    pattern: &GroupGraphPattern<'_>,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-    graph_scope: &GraphTerm,
-) -> Result<LogicalOperator, String> {
-    match pattern {
-        GroupGraphPattern::Unit => Ok(LogicalOperator::unit()),
-        GroupGraphPattern::Bgp(patterns) => {
-            let mut plan = LogicalOperator::unit();
-            for pattern in patterns {
-                let triple = compile_triple(*pattern, prefixes, database);
-                let scan = LogicalOperator::quad_scan(QuadPattern {
-                    subject: triple.0,
-                    predicate: triple.1,
-                    object: triple.2,
-                    graph: graph_scope.clone(),
-                });
-                plan = append_join(plan, scan);
-            }
-            Ok(plan)
-        }
-        GroupGraphPattern::Join(patterns) => {
-            let mut plan = LogicalOperator::unit();
-            let mut filters = Vec::new();
-            for pattern in patterns {
-                match pattern {
-                    GroupGraphPattern::Filter(filter) => {
-                        filters.push(filter);
-                    }
-                    GroupGraphPattern::Bind((function, arguments, output)) => {
-                        plan = LogicalOperator::bind(
-                            plan,
-                            (*function).to_string(),
-                            arguments
-                                .iter()
-                                .map(|argument| (*argument).to_string())
-                                .collect(),
-                            (*output).to_string(),
-                        );
-                    }
-                    _ => {
-                        let next = build_logical_plan_from_group_in_scope(
-                            pattern,
-                            prefixes,
-                            database,
-                            graph_scope,
-                        )?;
-                        plan = append_join(plan, next);
-                    }
-                }
-            }
-            for filter in filters {
-                plan = LogicalOperator::selection(
-                    plan,
-                    convert_filter_to_condition(filter, prefixes, database),
-                );
-            }
-            Ok(plan)
-        }
-        GroupGraphPattern::Union(branches) => {
-            let branches = branches
-                .iter()
-                .map(|branch| {
-                    build_logical_plan_from_group_in_scope(branch, prefixes, database, graph_scope)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(LogicalOperator::union(branches))
-        }
-        GroupGraphPattern::Graph { name, pattern } => {
-            let graph = compile_graph_term(name, prefixes, database)?;
-            let input =
-                build_logical_plan_from_group_in_scope(pattern, prefixes, database, &graph)?;
-            Ok(LogicalOperator::graph(input, graph))
-        }
-        GroupGraphPattern::Filter(filter) => Ok(LogicalOperator::selection(
-            LogicalOperator::unit(),
-            convert_filter_to_condition(filter, prefixes, database),
-        )),
-        GroupGraphPattern::Bind((function, arguments, output)) => Ok(LogicalOperator::bind(
-            LogicalOperator::unit(),
-            (*function).to_string(),
-            arguments
-                .iter()
-                .map(|argument| (*argument).to_string())
-                .collect(),
-            (*output).to_string(),
-        )),
-        GroupGraphPattern::Values(values) => values_operator(values, prefixes, database),
-        GroupGraphPattern::SubQuery(subquery) => {
-            build_logical_plan_from_subquery_in_scope(subquery, prefixes, database, graph_scope)
-        }
-        GroupGraphPattern::Optional(_)
-        | GroupGraphPattern::Minus(_)
-        | GroupGraphPattern::Service { .. }
-        | GroupGraphPattern::Path(_)
-        | GroupGraphPattern::BindExpression { .. } => Err(format!(
-            "{} is parsed but not yet executed",
-            pattern_feature_name(pattern)
-        )),
-    }
+/// The instant `NOW()` returns throughout one query, as `xsd:dateTime` text
+pub(crate) fn query_instant() -> String {
+    shared::expr::numeric::utc_now()
 }
 
 /// The SPARQL keyword naming a graph-pattern form, for error messages
@@ -538,7 +419,7 @@ pub(crate) fn pattern_feature_name(pattern: &GroupGraphPattern<'_>) -> &'static 
     }
 }
 
-fn append_join(left: LogicalOperator, right: LogicalOperator) -> LogicalOperator {
+pub(crate) fn append_join(left: LogicalOperator, right: LogicalOperator) -> LogicalOperator {
     if matches!(left, LogicalOperator::Unit) {
         right
     } else if matches!(right, LogicalOperator::Unit) {
@@ -548,110 +429,13 @@ fn append_join(left: LogicalOperator, right: LogicalOperator) -> LogicalOperator
     }
 }
 
-fn values_operator(
-    values_clause: &ValuesClause<'_>,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-) -> Result<LogicalOperator, String> {
-    let variables = values_clause
-        .variables
-        .iter()
-        .map(|variable| (*variable).to_string())
-        .collect();
-    let values = compile_values_rows(values_clause, prefixes, database)?;
-    Ok(LogicalOperator::values(variables, values))
-}
-
-fn compile_values_rows(
-    values_clause: &ValuesClause<'_>,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-) -> Result<Vec<Vec<Option<u32>>>, String> {
-    let mut rows = Vec::with_capacity(values_clause.values.len());
-    for row in &values_clause.values {
-        let mut compiled = Vec::with_capacity(row.len());
-        for value in row {
-            match value {
-                shared::query::Value::Undef => compiled.push(None),
-                shared::query::Value::Term(term) => match compile_term(term, prefixes, database) {
-                    Term::Constant(id) => compiled.push(Some(id)),
-                    Term::Variable(_) | Term::QuotedTriple(_) => {
-                        return Err(format!("VALUES term must be a constant RDF term: {term}"));
-                    }
-                },
-            }
-        }
-        rows.push(compiled);
-    }
-    Ok(rows)
-}
-
-fn convert_pattern_to_triple(
-    subject_str: &str,
-    predicate_str: &str,
-    object_str: &str,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-) -> TriplePattern {
-    compile_triple((subject_str, predicate_str, object_str), prefixes, database)
-}
-
-/// Builds a logical operator from a SubQuery structure
+/// Translates a sub-select into a logical plan, with no base IRI
 pub fn build_logical_plan_from_subquery(
     subquery: &SubQuery,
     prefixes: &HashMap<String, String>,
     database: &mut KolibrieDB,
 ) -> Result<LogicalOperator, String> {
-    build_logical_plan_from_subquery_in_scope(subquery, prefixes, database, &GraphTerm::Default)
-}
-
-fn build_logical_plan_from_subquery_in_scope(
-    subquery: &SubQuery,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-    graph_scope: &GraphTerm,
-) -> Result<LogicalOperator, String> {
-    let inner_plan = build_logical_plan_from_group_in_scope(
-        &subquery.query.pattern,
-        prefixes,
-        database,
-        graph_scope,
-    )?;
-    let projection = if subquery.query.variables == vec![("*", "*", None)] {
-        None
-    } else {
-        Some(
-            subquery
-                .query
-                .variables
-                .iter()
-                .map(|(kind, variable, alias)| SubqueryProjection {
-                    kind: (*kind).to_string(),
-                    variable: (*variable).to_string(),
-                    alias: alias.map(str::to_string),
-                })
-                .collect(),
-        )
-    };
-    let spec = SubquerySpec {
-        projection,
-        distinct: subquery.query.distinct,
-        group_vars: subquery
-            .query
-            .group_vars
-            .iter()
-            .map(|variable| (*variable).to_string())
-            .collect(),
-        order_conditions: subquery
-            .query
-            .order_conditions
-            .iter()
-            .map(|condition| (condition.variable.to_string(), condition.direction.clone()))
-            .collect(),
-        limit: subquery.query.limit,
-    };
-
-    Ok(LogicalOperator::subquery(inner_plan, spec))
+    Translator::new(prefixes, None, database).select(&subquery.query, &GraphTerm::Default)
 }
 
 /// Resolves a URI with prefixes
@@ -669,8 +453,59 @@ fn resolve_with_prefixes(uri: &str, prefixes: &HashMap<String, String>) -> Strin
     }
 }
 
+/// A SPARQL group's `FILTER`, evaluated by the shared evaluator; a filter it cannot compile yet
+/// (`EXISTS`) keeps the older condition, which `check_supported` refuses before execution
+pub(crate) fn group_filter_condition(
+    filter: &FilterExpression<'_>,
+    prefixes: &HashMap<String, String>,
+    now: &str,
+    database: &KolibrieDB,
+) -> Condition {
+    match row_expression_of_filter(filter, prefixes, now) {
+        Ok(expression) => Condition {
+            expression: shared::condition::ConditionExpression::Sparql(Box::new(expression)),
+        },
+        Err(_) => convert_filter_to_condition(filter, prefixes, database),
+    }
+}
+
+/// A filter compiled for row evaluation, or why it cannot be
+pub(crate) fn row_expression_of_filter(
+    filter: &FilterExpression<'_>,
+    prefixes: &HashMap<String, String>,
+    now: &str,
+) -> Result<shared::expr::RowExpression, String> {
+    let tree = filter_tree(filter).map_err(|e| e.to_string())?;
+    row_expression(&tree, prefixes, now)
+}
+
+/// An expression compiled for row evaluation: no `EXISTS` and no aggregate, which the engine
+/// does not yet evaluate inside expressions
+pub(crate) fn row_expression(
+    tree: &shared::query::Expression<'_>,
+    prefixes: &HashMap<String, String>,
+    now: &str,
+) -> Result<shared::expr::RowExpression, String> {
+    let prologue = Prologue {
+        prefixes,
+        base: None,
+    };
+    let compiled = compile_expression(tree, prologue, 0).map_err(|e| e.to_string())?;
+    if !compiled.patterns.is_empty() {
+        return Err("EXISTS is parsed but not yet executed".to_string());
+    }
+    if !compiled.aggregates.is_empty() {
+        return Err("an aggregate is allowed only in a projection, HAVING or ORDER BY".to_string());
+    }
+    Ok(shared::expr::RowExpression::new(
+        compiled.expr,
+        None,
+        now.to_string(),
+    ))
+}
+
 /// Converts a FilterExpression to a Condition
-fn convert_filter_to_condition(
+pub(crate) fn convert_filter_to_condition(
     filter: &FilterExpression,
     prefixes: &HashMap<String, String>,
     database: &KolibrieDB,

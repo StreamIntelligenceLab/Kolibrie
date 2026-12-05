@@ -21,6 +21,8 @@ const DEPARTMENTS: usize = 50;
 const REGIONS: usize = 10;
 
 const EX: &str = "http://example.org/";
+/// Salaries are integers, which SPARQL compares by value
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
 /// Builds the fixture: salary and department in the default graph, region
 fn setup_database() -> KolibrieDB {
@@ -30,7 +32,7 @@ fn setup_database() -> KolibrieDB {
     for i in 0..SUBJECTS {
         let salary = 40_000 + (i % 60_000);
         default_graph.push_str(&format!(
-            "<{EX}e{i}> <{EX}salary> \"{salary}\" .\n<{EX}e{i}> <{EX}dept> <{EX}d{}> .\n",
+            "<{EX}e{i}> <{EX}salary> \"{salary}\"^^<{XSD_INTEGER}> .\n<{EX}e{i}> <{EX}dept> <{EX}d{}> .\n",
             i % DEPARTMENTS
         ));
     }

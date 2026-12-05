@@ -9,6 +9,8 @@
  */
 
 use crate::dictionary::Dictionary;
+use crate::expr::eval::NoHost;
+use crate::expr::rows::{RowExpression, SpelledSolution, TermCache};
 use crate::query::{ArithmeticExpression, FilterExpression};
 use crate::terms::UNBOUND;
 use std::collections::HashMap;
@@ -73,6 +75,9 @@ pub enum ConditionExpression {
     /// `(function name, arguments)`, resolved against the store's registered user-defined functions
     /// at execution time
     FunctionCall(String, Vec<String>),
+    /// A SPARQL expression evaluated by the shared evaluator, with SPARQL's typed comparisons,
+    /// arithmetic, built-ins and error semantics
+    Sparql(Box<RowExpression>),
 }
 
 /// Represents a condition for filtering operations
@@ -356,6 +361,9 @@ impl Condition {
                         }
                     }
                 }
+                ConditionExpression::Sparql(expression) => {
+                    out.extend(expression.variables().iter().cloned());
+                }
             }
         }
         let mut out = Vec::new();
@@ -437,6 +445,15 @@ impl Condition {
                     argument
                 };
                 Truth::from_bool(value.starts_with("<<") && value.ends_with(">>"))
+            }
+            ConditionExpression::Sparql(expression) => {
+                let solution = SpelledSolution(result);
+                let value = expression.evaluate_solution(&solution, || 0, &NoHost);
+                match value.and_then(|value| crate::expr::ebv(&value)) {
+                    Ok(true) => Truth::True,
+                    Ok(false) => Truth::False,
+                    Err(_) => Truth::Error,
+                }
             }
         }
     }
@@ -593,6 +610,27 @@ impl Condition {
                 match lookup(argument) {
                     Some(id) => Truth::from_bool(is_quoted_triple_id(id)),
                     None => Truth::Error,
+                }
+            }
+            ConditionExpression::Sparql(expression) => {
+                struct Lookup<'l> {
+                    lookup: &'l dyn Fn(&str) -> Option<u32>,
+                    terms: TermCache<'l>,
+                }
+                impl crate::expr::Solution for Lookup<'_> {
+                    fn term(&self, name: &str) -> Option<crate::expr::Node> {
+                        self.terms.node((self.lookup)(name)?)
+                    }
+                }
+                let solution = Lookup {
+                    lookup,
+                    terms: TermCache::new(dictionary),
+                };
+                let value = expression.evaluate_solution(&solution, || 0, &NoHost);
+                match value.and_then(|value| crate::expr::ebv(&value)) {
+                    Ok(true) => Truth::True,
+                    Ok(false) => Truth::False,
+                    Err(_) => Truth::Error,
                 }
             }
         }

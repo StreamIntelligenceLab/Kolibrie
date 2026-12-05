@@ -50,6 +50,8 @@ pub(super) struct SparqlExpr<'a> {
     pub(super) arithmetic: Option<ArithmeticExpression<'a>>,
     pub(super) aggregate: bool,
     pub(super) shape: SparqlShape<'a>,
+    /// The expression's full tree
+    pub(super) tree: Expression<'a>,
 }
 
 impl<'a> SparqlExpr<'a> {
@@ -62,6 +64,11 @@ impl<'a> SparqlExpr<'a> {
             arithmetic: Some(ArithmeticExpression::Operand(source)),
             aggregate: false,
             shape: SparqlShape::Other,
+            tree: if source.starts_with(['?', '$']) {
+                Expression::Var(source)
+            } else {
+                Expression::Term(source)
+            },
         }
     }
 
@@ -75,6 +82,7 @@ impl<'a> SparqlExpr<'a> {
         source: &'a str,
         arithmetic: ArithmeticExpression<'a>,
         aggregate: bool,
+        tree: Expression<'a>,
     ) -> Self {
         Self {
             source,
@@ -82,6 +90,7 @@ impl<'a> SparqlExpr<'a> {
             arithmetic: Some(arithmetic),
             aggregate,
             shape: SparqlShape::Other,
+            tree,
         }
     }
 }
@@ -98,6 +107,7 @@ pub(super) fn sparql_expression(input: &str) -> IResult<&str, SparqlExpr<'_>> {
             arithmetic: None,
             aggregate: expression.aggregate || right.aggregate,
             shape: SparqlShape::Other,
+            tree: Expression::Or(Box::new(expression.tree), Box::new(right.tree)),
         };
         remaining = next;
     }
@@ -115,6 +125,7 @@ pub(super) fn sparql_and_expression(input: &str) -> IResult<&str, SparqlExpr<'_>
             arithmetic: None,
             aggregate: expression.aggregate || right.aggregate,
             shape: SparqlShape::Other,
+            tree: Expression::And(Box::new(expression.tree), Box::new(right.tree)),
         };
         remaining = next;
     }
@@ -133,6 +144,18 @@ pub(super) fn sparql_relational_operator(input: &str) -> IResult<&str, &str> {
         }
     }
     sparql_error(input, nom::error::ErrorKind::Tag)
+}
+
+/// The operator a relational token names
+fn relational_op(operator: &str) -> BinaryOp {
+    match operator {
+        "=" => BinaryOp::Eq,
+        "!=" => BinaryOp::NotEq,
+        "<" => BinaryOp::Lt,
+        ">" => BinaryOp::Gt,
+        "<=" => BinaryOp::Le,
+        _ => BinaryOp::Ge,
+    }
 }
 
 /// `ExpressionList`: `( )` or a parenthesised, comma-separated list
@@ -168,6 +191,11 @@ pub(super) fn sparql_relational_expression(input: &str) -> IResult<&str, SparqlE
                 arithmetic: None,
                 aggregate: left.aggregate || right.aggregate,
                 shape: SparqlShape::Other,
+                tree: Expression::Binary(
+                    relational_op(operator),
+                    Box::new(left.tree),
+                    Box::new(right.tree),
+                ),
             },
         ));
     }
@@ -186,18 +214,25 @@ pub(super) fn sparql_relational_expression(input: &str) -> IResult<&str, SparqlE
         return Ok((remaining, left));
     };
     let (remaining, list) = sparql_expression_list(after_in)?;
+    let aggregate = left.aggregate || list.iter().any(|member| member.aggregate);
+    let filter = FilterExpression::In {
+        expression: left.source,
+        list: list.iter().map(|member| member.source).collect(),
+        negated,
+    };
     Ok((
         remaining,
         SparqlExpr {
             source: sparql_consumed(start, remaining),
-            filter: FilterExpression::In {
-                expression: left.source,
-                list: list.iter().map(|member| member.source).collect(),
+            filter,
+            arithmetic: None,
+            aggregate,
+            shape: SparqlShape::Other,
+            tree: Expression::In {
+                value: Box::new(left.tree),
+                list: list.into_iter().map(|member| member.tree).collect(),
                 negated,
             },
-            arithmetic: None,
-            aggregate: left.aggregate || list.iter().any(|member| member.aggregate),
-            shape: SparqlShape::Other,
         },
     ))
 }
@@ -217,15 +252,22 @@ pub(super) fn sparql_numeric_expression(input: &str) -> IResult<&str, SparqlExpr
         let (next, right) = sparql_multiplicative_expression(&operator_input[1..])?;
         let left_arithmetic = Box::new(expression.arithmetic_or_operand());
         let right_arithmetic = Box::new(right.arithmetic_or_operand());
-        let arithmetic = if operator == '+' {
-            ArithmeticExpression::Add(left_arithmetic, right_arithmetic)
+        let (arithmetic, op) = if operator == '+' {
+            (
+                ArithmeticExpression::Add(left_arithmetic, right_arithmetic),
+                BinaryOp::Add,
+            )
         } else {
-            ArithmeticExpression::Subtract(left_arithmetic, right_arithmetic)
+            (
+                ArithmeticExpression::Subtract(left_arithmetic, right_arithmetic),
+                BinaryOp::Subtract,
+            )
         };
         expression = SparqlExpr::from_arithmetic(
             sparql_consumed(start, next),
             arithmetic,
             expression.aggregate || right.aggregate,
+            Expression::Binary(op, Box::new(expression.tree), Box::new(right.tree)),
         );
         remaining = next;
     }
@@ -247,15 +289,22 @@ pub(super) fn sparql_multiplicative_expression(input: &str) -> IResult<&str, Spa
         let (next, right) = sparql_unary_expression(&operator_input[1..])?;
         let left_arithmetic = Box::new(expression.arithmetic_or_operand());
         let right_arithmetic = Box::new(right.arithmetic_or_operand());
-        let arithmetic = if operator == '*' {
-            ArithmeticExpression::Multiply(left_arithmetic, right_arithmetic)
+        let (arithmetic, op) = if operator == '*' {
+            (
+                ArithmeticExpression::Multiply(left_arithmetic, right_arithmetic),
+                BinaryOp::Multiply,
+            )
         } else {
-            ArithmeticExpression::Divide(left_arithmetic, right_arithmetic)
+            (
+                ArithmeticExpression::Divide(left_arithmetic, right_arithmetic),
+                BinaryOp::Divide,
+            )
         };
         expression = SparqlExpr::from_arithmetic(
             sparql_consumed(start, next),
             arithmetic,
             expression.aggregate || right.aggregate,
+            Expression::Binary(op, Box::new(expression.tree), Box::new(right.tree)),
         );
         remaining = next;
     }
@@ -276,6 +325,7 @@ pub(super) fn sparql_unary_expression(input: &str) -> IResult<&str, SparqlExpr<'
                     arithmetic: Some(ArithmeticExpression::Operand(source)),
                     aggregate: inner.aggregate,
                     shape: SparqlShape::Other,
+                    tree: Expression::Not(Box::new(inner.tree)),
                 },
             ));
         }
@@ -292,17 +342,23 @@ pub(super) fn sparql_unary_expression(input: &str) -> IResult<&str, SparqlExpr<'
         if !signed_number {
             let (remaining, inner) = sparql_primary_expression(after_sign)?;
             let source = sparql_consumed(start, remaining);
-            let arithmetic = if sign == '-' {
-                ArithmeticExpression::Subtract(
-                    Box::new(ArithmeticExpression::Operand("0")),
-                    Box::new(inner.arithmetic_or_operand()),
+            let (arithmetic, tree) = if sign == '-' {
+                (
+                    ArithmeticExpression::Subtract(
+                        Box::new(ArithmeticExpression::Operand("0")),
+                        Box::new(inner.arithmetic_or_operand()),
+                    ),
+                    Expression::Negate(Box::new(inner.tree.clone())),
                 )
             } else {
-                inner.arithmetic_or_operand()
+                (
+                    inner.arithmetic_or_operand(),
+                    Expression::Plus(Box::new(inner.tree.clone())),
+                )
             };
             return Ok((
                 remaining,
-                SparqlExpr::from_arithmetic(source, arithmetic, inner.aggregate),
+                SparqlExpr::from_arithmetic(source, arithmetic, inner.aggregate, tree),
             ));
         }
     }
@@ -334,6 +390,7 @@ pub(super) fn sparql_primary_expression(input: &str) -> IResult<&str, SparqlExpr
                 ),
                 aggregate: inner.aggregate,
                 shape: SparqlShape::Other,
+                tree: inner.tree,
             },
         ));
     }
@@ -470,24 +527,50 @@ pub(super) fn sparql_argument_list(
     }
 }
 
+/// How a call names its function
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallKind {
+    /// A built-in of the grammar
+    Builtin,
+    /// A function named by an IRI, a prefixed name, or a bare name
+    Function {
+        /// Whether `DISTINCT` was written before the arguments
+        distinct: bool,
+    },
+}
+
 pub(super) fn sparql_call<'a>(
     start: &'a str,
     remaining: &'a str,
     written: &'a str,
     canonical: &'a str,
     arguments: Vec<SparqlExpr<'a>>,
-    aggregate: bool,
+    kind: CallKind,
 ) -> SparqlExpr<'a> {
     let source = sparql_consumed(start, remaining);
     let sources: Vec<&str> = arguments.iter().map(|argument| argument.source).collect();
+    let distinct = matches!(kind, CallKind::Function { distinct: true });
+    let aggregate = distinct || arguments.iter().any(|argument| argument.aggregate);
+    let trees: Vec<Expression<'a>> = arguments
+        .into_iter()
+        .map(|argument| argument.tree)
+        .collect();
     SparqlExpr {
         source,
         filter: FilterExpression::FunctionCall(canonical, sources.clone()),
         arithmetic: Some(ArithmeticExpression::Operand(source)),
-        aggregate: aggregate || arguments.iter().any(|argument| argument.aggregate),
+        aggregate,
         shape: SparqlShape::Call {
             written,
             arguments: sources,
+        },
+        tree: match kind {
+            CallKind::Builtin => Expression::Builtin(canonical, trees),
+            CallKind::Function { distinct } => Expression::Function {
+                name: canonical,
+                arguments: trees,
+                distinct,
+            },
         },
     }
 }
@@ -508,6 +591,10 @@ pub(super) fn sparql_call_expression(input: &str) -> IResult<&str, SparqlExpr<'_
     if let Some((after, negated)) = exists {
         let (remaining, pattern) = parse_group_graph_pattern(after)?;
         let source = sparql_consumed(start, remaining);
+        let tree = Expression::Exists {
+            pattern: Box::new(pattern.clone()),
+            negated,
+        };
         let pattern = Box::new(pattern);
         return Ok((
             remaining,
@@ -521,6 +608,7 @@ pub(super) fn sparql_call_expression(input: &str) -> IResult<&str, SparqlExpr<'_
                 arithmetic: Some(ArithmeticExpression::Operand(source)),
                 aggregate: false,
                 shape: SparqlShape::Other,
+                tree,
             },
         ));
     }
@@ -545,6 +633,7 @@ pub(super) fn sparql_call_expression(input: &str) -> IResult<&str, SparqlExpr<'_
                     written,
                     arguments: vec![variable],
                 },
+                tree: Expression::Builtin("BOUND", vec![Expression::Var(variable)]),
             },
         ));
     }
@@ -563,7 +652,14 @@ pub(super) fn sparql_call_expression(input: &str) -> IResult<&str, SparqlExpr<'_
         }
         return Ok((
             remaining,
-            sparql_call(start, remaining, written, canonical, arguments, false),
+            sparql_call(
+                start,
+                remaining,
+                written,
+                canonical,
+                arguments,
+                CallKind::Builtin,
+            ),
         ));
     }
 
@@ -572,7 +668,14 @@ pub(super) fn sparql_call_expression(input: &str) -> IResult<&str, SparqlExpr<'_
             let (remaining, (arguments, distinct)) = sparql_argument_list(after_name, true)?;
             return Ok((
                 remaining,
-                sparql_call(start, remaining, name, name, arguments, distinct),
+                sparql_call(
+                    start,
+                    remaining,
+                    name,
+                    name,
+                    arguments,
+                    CallKind::Function { distinct },
+                ),
             ));
         }
         return sparql_error(start, nom::error::ErrorKind::Char);
@@ -588,7 +691,14 @@ pub(super) fn sparql_call_expression(input: &str) -> IResult<&str, SparqlExpr<'_
                 let (remaining, (arguments, _)) = sparql_argument_list(after_name, false)?;
                 return Ok((
                     remaining,
-                    sparql_call(start, remaining, name, canonical, arguments, false),
+                    sparql_call(
+                        start,
+                        remaining,
+                        name,
+                        canonical,
+                        arguments,
+                        CallKind::Function { distinct: false },
+                    ),
                 ));
             }
         }
@@ -607,17 +717,18 @@ pub(super) fn sparql_aggregate_call<'a>(
         Ok((remaining, _)) => (remaining, true),
         Err(_) => (input, false),
     };
-    let (input, argument) = match sparql_skip_ws(input).strip_prefix('*') {
-        Some(after_star) if name == "COUNT" => (after_star, None),
+    let (input, argument, argument_tree) = match sparql_skip_ws(input).strip_prefix('*') {
+        Some(after_star) if name == "COUNT" => (after_star, None, None),
         _ => {
             let (remaining, argument) = sparql_expression(input)?;
             if argument.aggregate {
                 return sparql_failure(argument.source);
             }
-            (remaining, Some(argument.source))
+            (remaining, Some(argument.source), Some(argument.tree))
         }
     };
     let mut input = input;
+    let mut separator_literal = None;
     if name == "GROUP_CONCAT" {
         if let Some(after_semicolon) = sparql_skip_ws(input).strip_prefix(';') {
             let (remaining, _) = sparql_keyword(after_semicolon, "SEPARATOR")?;
@@ -626,6 +737,7 @@ pub(super) fn sparql_aggregate_call<'a>(
             if separator.ends_with(|last: char| !matches!(last, '"' | '\'')) {
                 return sparql_failure(separator);
             }
+            separator_literal = Some(separator);
             input = remaining;
         }
     }
@@ -643,6 +755,13 @@ pub(super) fn sparql_aggregate_call<'a>(
                 distinct,
                 argument,
             },
+            tree: Expression::Aggregate(Box::new(Aggregate {
+                function: AggregateFunction::from_keyword(name)
+                    .expect("SPARQL_AGGREGATES names set functions"),
+                distinct,
+                argument: argument_tree,
+                separator: separator_literal,
+            })),
         },
     ))
 }
@@ -714,8 +833,8 @@ pub(super) fn sparql_bind_tuple<'a>(
     Some((name, simple, variable))
 }
 
-/// `BIND ( Expression AS Var )`
-pub(super) fn sparql_bind_pattern(input: &str) -> IResult<&str, GroupGraphPattern<'_>> {
+/// `BIND ( Expression AS Var )`: the expression and the variable
+fn sparql_bind_parts(input: &str) -> IResult<&str, (SparqlExpr<'_>, &str)> {
     let (input, _) = sparql_keyword(input, "BIND")?;
     let (input, _) = sparql_char(input, '(')?;
     let (input, expression) = sparql_expression(input)?;
@@ -725,20 +844,53 @@ pub(super) fn sparql_bind_pattern(input: &str) -> IResult<&str, GroupGraphPatter
     let (input, _) = sparql_keyword(input, "AS")?;
     let (input, variable) = sparql_variable(input)?;
     let (input, _) = sparql_char(input, ')')?;
-    let pattern = match sparql_bind_tuple(&expression, variable) {
-        Some(bind) => GroupGraphPattern::Bind(bind),
-        None => GroupGraphPattern::BindExpression {
+    Ok((input, (expression, variable)))
+}
+
+/// `BIND ( Expression AS Var )` in a SPARQL group: the expression, which the engine compiles
+pub(super) fn sparql_bind_pattern(input: &str) -> IResult<&str, GroupGraphPattern<'_>> {
+    let (input, (expression, variable)) = sparql_bind_parts(input)?;
+    Ok((
+        input,
+        GroupGraphPattern::BindExpression {
             expression: expression.source,
             variable,
         },
-    };
-    Ok((input, pattern))
+    ))
 }
 
-/// The historical BIND tuple form the rule parser accepts
+/// The historical BIND tuple form the rule parser accepts: a function call over variables and
+/// plain literals
 pub(super) fn sparql_bind_clause(input: &str) -> IResult<&str, BindClause<'_>> {
-    match sparql_bind_pattern(input)? {
-        (remaining, GroupGraphPattern::Bind(bind)) => Ok((remaining, bind)),
-        _ => sparql_error(input, nom::error::ErrorKind::Verify),
+    let (remaining, (expression, variable)) = sparql_bind_parts(input)?;
+    match sparql_bind_tuple(&expression, variable) {
+        Some(bind) => Ok((remaining, bind)),
+        None => sparql_error(input, nom::error::ErrorKind::Verify),
     }
+}
+
+/// The tree of one whole expression, such as the source text a projection, a `GROUP BY` or
+/// `ORDER BY` key, or a `BIND` keeps
+///
+/// # Errors
+/// The text that does not read as one expression
+pub fn parse_expression(text: &str) -> Result<Expression<'_>, String> {
+    match sparql_expression(text) {
+        Ok((remaining, expression)) if remaining.trim().is_empty() => Ok(expression.tree),
+        Ok((remaining, _)) => Err(format!("unexpected text after the expression: {remaining}")),
+        Err(error) => Err(format!("not an expression: {error}")),
+    }
+}
+
+/// Whether `name` is a SPARQL built-in or one of Kolibrie's RDF-star functions, by the grammar's
+/// tables, case-insensitively
+pub(crate) fn sparql_builtin_name(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("BOUND") {
+        return Some("BOUND");
+    }
+    SPARQL_BUILTINS
+        .iter()
+        .chain(SPARQL_STAR_FUNCTIONS)
+        .find(|(builtin, _, _)| builtin.eq_ignore_ascii_case(name))
+        .map(|(builtin, _, _)| *builtin)
 }

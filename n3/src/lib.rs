@@ -18,7 +18,6 @@ mod lexer;
 pub mod lists;
 pub mod literals;
 mod matcher;
-mod numeric;
 pub mod parser;
 mod proof;
 pub mod reasoner;
@@ -30,6 +29,8 @@ pub mod strings;
 pub mod syntax;
 pub mod terms;
 pub mod time;
+
+use shared::expr::numeric;
 
 pub use dred::N3DredReasoner;
 pub use error::N3Error;

@@ -428,7 +428,7 @@ impl SrlReasoner {
         });
         let run = Run {
             base: set.base.clone(),
-            now: crate::time::format_utc(seconds, millis),
+            now: shared::expr::numeric::format_utc(seconds, millis),
             nonce: format!("{}", shared::rdf_term::next_document_scope()),
         };
         Ok((rules, run))

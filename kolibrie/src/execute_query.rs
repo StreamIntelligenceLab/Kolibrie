@@ -12,21 +12,21 @@ use crate::database::KolibrieDB;
 use crate::error_handler::format_parse_error;
 use crate::parser::{parse_combined_query, parse_combined_query_with_options};
 pub use crate::query_error::QueryError;
+use crate::streamertail_optimizer::algebra::translate::{projected_variables, Translator};
 use crate::streamertail_optimizer::{
     build_logical_plan_from_group, compile_graph_term, compile_term, DatasetView, ExecutionEngine,
     Streamertail,
 };
-use crate::term_order;
 use rayon::prelude::*;
 use shared::dataset_index::{GraphId, GraphTerm, Quad};
+use shared::id_hash::TermMap;
 use shared::query::{
     CombinedQuery, DeleteClause, FilterExpression, GroupGraphPattern, InsertClause,
-    LexicalQuadPattern, OrderCondition, SelectQuery, SortDirection, SparqlOperation,
-    UpdateOperation,
+    LexicalQuadPattern, SelectQuery, SparqlOperation, UpdateOperation,
 };
 use shared::quoted_triple_store::is_quoted_triple_id;
 use shared::terms::{BindingRef, Bindings, Term, UNBOUND};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// Rows the decoder hands to projection: a schema once, and values per row
@@ -40,11 +40,6 @@ impl StringTable {
     /// The column index of an already-normalised variable name
     fn column(&self, name: &str) -> Option<usize> {
         self.variables.iter().position(|v| v == name)
-    }
-
-    /// The value an interned cell refers to
-    fn term(&self, cell: Option<u32>) -> Option<&str> {
-        self.terms.get(cell? as usize).map(String::as_str)
     }
 }
 
@@ -412,7 +407,7 @@ fn execute_request(
             database
                 .maintain_entailment()
                 .map_err(|error| QueryError::Execution(error.to_string()))?;
-            execute_select(query, &prefixes, database).map_err(QueryError::Execution)
+            execute_select(query, &prefixes, combined.base, database).map_err(QueryError::Execution)
         }
         Some(SparqlOperation::Update(update)) => {
             execute_update_operation(update, &prefixes, database).map_err(QueryError::Execution)?;
@@ -586,6 +581,7 @@ fn prepare_extensions(
 fn execute_select(
     query: &SelectQuery<'_>,
     prefixes: &HashMap<String, String>,
+    base: Option<&str>,
     database: &mut KolibrieDB,
 ) -> Result<Solutions, String> {
     let mut lexical_patterns = Vec::new();
@@ -596,11 +592,12 @@ fn execute_select(
         prefixes,
     )?;
 
-    let dataset = build_dataset_view(query, prefixes, database)?;
-    let logical_plan = build_logical_plan_from_group(&query.pattern, prefixes, database)?;
+    let dataset = build_dataset_view(query, prefixes, base, database)?;
+    let logical_plan =
+        Translator::new(prefixes, base, database).select(query, &GraphTerm::Default)?;
     let bindings = optimize_and_execute(logical_plan, &dataset, database);
-    let rows = decode_bindings(bindings, database);
-    Ok(finalize_select(rows, query))
+    let table = decode_bindings(bindings, database);
+    Ok(shape(table, projected_variables(query)))
 }
 
 fn optimize_and_execute(
@@ -621,6 +618,7 @@ fn optimize_and_execute(
 fn build_dataset_view(
     query: &SelectQuery<'_>,
     prefixes: &HashMap<String, String>,
+    base: Option<&str>,
     database: &mut KolibrieDB,
 ) -> Result<DatasetView, String> {
     if query.from.is_empty() && query.from_named.is_empty() {
@@ -629,12 +627,12 @@ fn build_dataset_view(
 
     let mut default_graphs = Vec::new();
     for graph in &query.from {
-        default_graphs.push(compile_dataset_graph(graph, prefixes, database)?);
+        default_graphs.push(compile_dataset_graph(graph, prefixes, base, database)?);
     }
 
     let mut named_graphs = Vec::new();
     for graph in &query.from_named {
-        named_graphs.push(compile_dataset_graph(graph, prefixes, database)?);
+        named_graphs.push(compile_dataset_graph(graph, prefixes, base, database)?);
     }
 
     Ok(DatasetView::new(default_graphs, named_graphs))
@@ -643,9 +641,10 @@ fn build_dataset_view(
 fn compile_dataset_graph(
     graph: &str,
     prefixes: &HashMap<String, String>,
+    base: Option<&str>,
     database: &mut KolibrieDB,
 ) -> Result<GraphId, String> {
-    match compile_graph_term(graph, prefixes, database)? {
+    match Translator::new(prefixes, base, database).graph_term(graph)? {
         GraphTerm::Named(graph) => Ok(GraphId::Named(graph)),
         GraphTerm::Variable(_) => Err("dataset graph names cannot be variables".to_string()),
         GraphTerm::Default => Err("dataset graph names must be IRIs".to_string()),
@@ -663,17 +662,20 @@ fn decode_bindings(bindings: Bindings, database: &KolibrieDB) -> StringTable {
         })
         .collect();
 
-    let chunk_terms: Vec<Vec<String>> = rows
+    // Each chunk interns its cells locally and decodes its distinct ids under one lock
+    let chunk_terms: Vec<(Vec<u32>, Vec<String>)> = rows
         .par_chunks_mut(DECODE_LOCK_CHUNK)
         .map(|chunk| {
             let dictionary = database.dictionary.read();
             let quoted = database.quoted_triple_store.read().unwrap();
-            let mut local: HashMap<u32, u32> = HashMap::new();
+            let mut local: TermMap<u32> = TermMap::default();
+            let mut ids: Vec<u32> = Vec::new();
             let mut terms: Vec<String> = Vec::new();
             for row in chunk.iter_mut() {
                 for cell in row.iter_mut() {
                     if let Some(id) = *cell {
                         let index = *local.entry(id).or_insert_with(|| {
+                            ids.push(id);
                             terms.push(dictionary.decode_term(id, &quoted).unwrap_or_default());
                             (terms.len() - 1) as u32
                         });
@@ -681,33 +683,41 @@ fn decode_bindings(bindings: Bindings, database: &KolibrieDB) -> StringTable {
                     }
                 }
             }
-            terms
+            (ids, terms)
         })
         .collect();
 
-    let mut offsets: Vec<u32> = Vec::with_capacity(chunk_terms.len());
-    let mut total = 0u32;
-    for terms in &chunk_terms {
-        offsets.push(total);
-        total += terms.len() as u32;
-    }
+    // One table for the whole result: a value that several chunks hold gets one index, so
+    // DISTINCT, GROUP BY and equality, which compare indices, see one value
+    let distinct: usize = chunk_terms.iter().map(|(ids, _)| ids.len()).sum();
+    let mut global: TermMap<u32> = TermMap::with_capacity_and_hasher(distinct, Default::default());
+    let mut terms: Vec<String> = Vec::with_capacity(distinct);
+    let remaps: Vec<Vec<u32>> = chunk_terms
+        .into_iter()
+        .map(|(ids, chunk_terms)| {
+            ids.into_iter()
+                .zip(chunk_terms)
+                .map(|(id, term)| {
+                    *global.entry(id).or_insert_with(|| {
+                        terms.push(term);
+                        (terms.len() - 1) as u32
+                    })
+                })
+                .collect()
+        })
+        .collect();
 
     rows.par_chunks_mut(DECODE_LOCK_CHUNK)
-        .zip(offsets.par_iter())
-        .for_each(|(chunk, &offset)| {
-            if offset == 0 {
-                return;
-            }
+        .zip(remaps.par_iter())
+        .for_each(|(chunk, remap)| {
             for row in chunk.iter_mut() {
                 for cell in row.iter_mut() {
                     if let Some(index) = cell.as_mut() {
-                        *index += offset;
+                        *index = remap[*index as usize];
                     }
                 }
             }
         });
-
-    let terms: Vec<String> = chunk_terms.into_iter().flatten().collect();
 
     StringTable {
         variables,
@@ -716,40 +726,12 @@ fn decode_bindings(bindings: Bindings, database: &KolibrieDB) -> StringTable {
     }
 }
 
-fn finalize_select(mut table: StringTable, query: &SelectQuery<'_>) -> Solutions {
-    let columns = projection_columns(query);
-    if query
-        .variables
-        .iter()
-        .any(|(kind, _, _)| *kind != "VAR" && *kind != "*")
-    {
-        table = aggregate_rows(table, query);
-    }
-
-    apply_order_by(&mut table, &query.order_conditions);
-
-    let projected: Vec<Option<usize>> = columns
-        .iter()
-        .map(|column| table.column(normalize_variable(column)))
-        .collect();
-
-    if query.distinct {
-        let mut seen = HashSet::new();
-        table.rows.retain(|row| {
-            let key: Vec<Option<u32>> = projected
-                .iter()
-                .map(|column| column.and_then(|index| row[index]))
-                .collect();
-            seen.insert(key)
-        });
-    }
-
-    if let Some(limit) = query.limit {
-        table.rows.truncate(limit);
-    }
-
-    let identity = projected.len() == table.variables.len()
-        && projected
+/// The solutions as the query projects them: its columns in order, unbound where the plan never
+/// bound one
+fn shape(table: StringTable, columns: Vec<String>) -> Solutions {
+    let positions: Vec<Option<usize>> = columns.iter().map(|c| table.column(c)).collect();
+    let identity = positions.len() == table.variables.len()
+        && positions
             .iter()
             .enumerate()
             .all(|(position, column)| *column == Some(position));
@@ -760,19 +742,15 @@ fn finalize_select(mut table: StringTable, query: &SelectQuery<'_>) -> Solutions
             .rows
             .iter()
             .map(|row| {
-                projected
+                positions
                     .iter()
                     .map(|column| column.and_then(|index| row[index]))
                     .collect()
             })
             .collect()
     };
-
     Solutions {
-        variables: columns
-            .iter()
-            .map(|column| normalize_variable(column).to_string())
-            .collect(),
+        variables: columns,
         terms: table.terms,
         rows,
     }
@@ -806,226 +784,6 @@ fn predict_input_columns(predict: &shared::query::MLPredictClause<'_>) -> Vec<St
             }
         })
         .collect()
-}
-
-fn projection_columns(query: &SelectQuery<'_>) -> Vec<String> {
-    if query.variables == vec![("*", "*", None)] {
-        let mut columns = Vec::new();
-        collect_pattern_variables(&query.pattern, &mut columns);
-        return columns;
-    }
-
-    query
-        .variables
-        .iter()
-        .map(|(kind, variable, alias)| {
-            if *kind == "VAR" {
-                (*variable).to_string()
-            } else {
-                alias.unwrap_or(variable).to_string()
-            }
-        })
-        .collect()
-}
-
-fn collect_pattern_variables(pattern: &GroupGraphPattern<'_>, variables: &mut Vec<String>) {
-    match pattern {
-        GroupGraphPattern::Unit | GroupGraphPattern::Filter(_) => {}
-        GroupGraphPattern::Bgp(patterns) => {
-            for (subject, predicate, object) in patterns {
-                collect_term_variables(subject, variables);
-                collect_term_variables(predicate, variables);
-                collect_term_variables(object, variables);
-            }
-        }
-        GroupGraphPattern::Join(patterns) | GroupGraphPattern::Union(patterns) => {
-            for pattern in patterns {
-                collect_pattern_variables(pattern, variables);
-            }
-        }
-        GroupGraphPattern::Graph { name, pattern } => {
-            collect_term_variables(name, variables);
-            collect_pattern_variables(pattern, variables);
-        }
-        GroupGraphPattern::Optional(pattern) => collect_pattern_variables(pattern, variables),
-        GroupGraphPattern::Service { name, pattern, .. } => {
-            collect_term_variables(name, variables);
-            collect_pattern_variables(pattern, variables);
-        }
-        GroupGraphPattern::Minus(_) => {}
-        GroupGraphPattern::Path((subject, _, object)) => {
-            collect_term_variables(subject, variables);
-            collect_term_variables(object, variables);
-        }
-        GroupGraphPattern::BindExpression { variable, .. } => push_variable(variables, variable),
-        GroupGraphPattern::Bind((_, _, output)) => push_variable(variables, output),
-        GroupGraphPattern::Values(values) => {
-            for variable in &values.variables {
-                push_variable(variables, variable);
-            }
-        }
-        GroupGraphPattern::SubQuery(subquery) => {
-            if subquery.query.variables == vec![("*", "*", None)] {
-                collect_pattern_variables(&subquery.query.pattern, variables);
-            } else {
-                for (kind, variable, alias) in &subquery.query.variables {
-                    if *kind == "VAR" {
-                        push_variable(variables, variable);
-                    } else if let Some(alias) = alias {
-                        push_variable(variables, alias);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn collect_term_variables(term: &str, variables: &mut Vec<String>) {
-    let term = term.trim();
-    if is_variable(term) {
-        push_variable(variables, term);
-    } else if term.starts_with("<<") && term.ends_with(">>") {
-        let (subject, predicate, object) =
-            KolibrieDB::split_quoted_triple_content(term[2..term.len() - 2].trim());
-        collect_term_variables(&subject, variables);
-        collect_term_variables(&predicate, variables);
-        collect_term_variables(&object, variables);
-    }
-}
-
-fn push_variable(variables: &mut Vec<String>, variable: &str) {
-    let key = normalize_variable(variable);
-    if !variables
-        .iter()
-        .any(|existing| normalize_variable(existing) == key)
-    {
-        variables.push(variable.to_string());
-    }
-}
-
-fn aggregate_rows(table: StringTable, query: &SelectQuery<'_>) -> StringTable {
-    let group_columns: Vec<Option<usize>> = query
-        .group_vars
-        .iter()
-        .map(|variable| table.column(normalize_variable(variable)))
-        .collect();
-
-    let mut groups: BTreeMap<Vec<Option<u32>>, Vec<usize>> = BTreeMap::new();
-    for (index, row) in table.rows.iter().enumerate() {
-        let key: Vec<Option<u32>> = group_columns
-            .iter()
-            .map(|column| column.and_then(|column| row[column]))
-            .collect();
-        groups.entry(key).or_default().push(index);
-    }
-    if groups.is_empty() && query.group_vars.is_empty() {
-        groups.insert(Vec::new(), Vec::new());
-    }
-
-    let mut variables: Vec<String> = query
-        .group_vars
-        .iter()
-        .map(|variable| normalize_variable(variable).to_string())
-        .collect();
-    let mut aggregates: Vec<(usize, &str, &str)> = Vec::new();
-    for (kind, variable, alias) in &query.variables {
-        if *kind == "VAR" || *kind == "*" {
-            continue;
-        }
-        let output = normalize_variable(alias.unwrap_or(variable)).to_string();
-        let column = match variables.iter().position(|v| *v == output) {
-            Some(column) => column,
-            None => {
-                variables.push(output);
-                variables.len() - 1
-            }
-        };
-        aggregates.push((column, kind, normalize_variable(variable)));
-    }
-
-    let mut interner = TermInterner::new();
-    let width = variables.len();
-    let rows: Vec<Vec<Option<u32>>> = groups
-        .into_iter()
-        .map(|(key, members)| {
-            let mut row = vec![None; width];
-            for (column, value) in key.into_iter().enumerate() {
-                row[column] = table
-                    .term(value)
-                    .map(|value| interner.intern(value.to_string()));
-            }
-
-            for &(column, kind, input) in &aggregates {
-                let normalized_kind = kind.to_ascii_uppercase();
-                let descriptor = crate::aggregate::Aggregate::parse(&normalized_kind);
-                if descriptor.kind == "COUNT" && input == "*" {
-                    let count = if descriptor.distinct {
-                        let unique: BTreeSet<&Vec<Option<u32>>> =
-                            members.iter().map(|&member| &table.rows[member]).collect();
-                        unique.len().to_string()
-                    } else {
-                        members.len().to_string()
-                    };
-                    row[column] = Some(interner.intern(count));
-                    continue;
-                }
-                let value = match table.column(input) {
-                    Some(input) => {
-                        let values: Vec<&str> = members
-                            .iter()
-                            .filter_map(|&member| table.term(table.rows[member][input]))
-                            .collect();
-                        crate::aggregate::value(kind, &values)
-                    }
-                    None => crate::aggregate::value(kind, &[]),
-                };
-                row[column] = value.map(|value| interner.intern(value));
-            }
-            row
-        })
-        .collect();
-
-    StringTable {
-        variables,
-        terms: interner.terms,
-        rows,
-    }
-}
-
-fn apply_order_by(table: &mut StringTable, conditions: &[OrderCondition<'_>]) {
-    if conditions.is_empty() {
-        return;
-    }
-
-    let keys: Vec<(Option<usize>, SortDirection)> = conditions
-        .iter()
-        .map(|condition| {
-            (
-                table.column(normalize_variable(condition.variable)),
-                condition.direction.clone(),
-            )
-        })
-        .collect();
-
-    let mut rows = std::mem::take(&mut table.rows);
-    let terms = &table.terms;
-    let term =
-        |cell: Option<u32>| cell.and_then(|cell| terms.get(cell as usize).map(String::as_str));
-    rows.sort_by(|left, right| {
-        for (column, direction) in &keys {
-            let Some(column) = *column else { continue };
-            let comparison = term_order::compare(term(left[column]), term(right[column]));
-            let comparison = match direction {
-                SortDirection::Asc => comparison,
-                SortDirection::Desc => comparison.reverse(),
-            };
-            if comparison != std::cmp::Ordering::Equal {
-                return comparison;
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
-    table.rows = rows;
 }
 
 fn collect_triple_patterns<'a>(
@@ -1076,31 +834,34 @@ fn check_supported(operation: &SparqlOperation<'_>, database: &KolibrieDB) -> Re
 }
 
 fn check_select_supported(query: &SelectQuery<'_>, database: &KolibrieDB) -> Result<(), String> {
-    if !query.having.is_empty() {
-        return Err(not_yet_executed("HAVING"));
+    for &(kind, text, _) in &query.variables {
+        if kind == "EXPR" {
+            check_expression_text(text, "The SELECT expression")?;
+        }
     }
-    if query.offset.is_some() {
-        return Err(not_yet_executed("OFFSET"));
+    for (index, key) in query.group_vars.iter().enumerate() {
+        if !is_variable(key) {
+            let alias = query.group_aliases.get(index).copied().flatten();
+            check_expression_text(
+                crate::streamertail_optimizer::algebra::translate::group_key_expression(key, alias),
+                "The GROUP BY expression",
+            )?;
+        }
     }
-    if query.values.is_some() {
-        return Err(not_yet_executed("A VALUES clause after the WHERE clause"));
+    for condition in &query.order_conditions {
+        check_expression_text(condition.variable, "The ORDER BY expression")?;
     }
-    if query.variables.iter().any(|(kind, _, _)| *kind == "EXPR") {
-        return Err(not_yet_executed(
-            "A SELECT expression other than COUNT, SUM, MIN, MAX or AVG over a variable",
-        ));
-    }
-    if !query.group_vars.iter().all(|key| is_variable(key)) {
-        return Err(not_yet_executed("A GROUP BY expression"));
-    }
-    if !query
-        .order_conditions
-        .iter()
-        .all(|condition| crate::parser::sparql_is_variable(condition.variable))
-    {
-        return Err(not_yet_executed("An ORDER BY expression"));
+    for filter in &query.having {
+        check_filter_supported(filter)?;
     }
     check_pattern_supported(&query.pattern, database)
+}
+
+/// Refuses an expression, given by its source text, that does not execute yet
+fn check_expression_text(text: &str, what: &str) -> Result<(), String> {
+    let tree = crate::parser::parse_expression(text)
+        .map_err(|error| not_yet_executed(&format!("{what} ({error})")))?;
+    check_expression_supported(&tree)
 }
 
 fn check_pattern_supported(
@@ -1109,20 +870,33 @@ fn check_pattern_supported(
 ) -> Result<(), String> {
     match pattern {
         GroupGraphPattern::Unit | GroupGraphPattern::Values(_) => Ok(()),
-        GroupGraphPattern::Bgp(triples) => {
-            triples
-                .iter()
-                .try_for_each(|&(subject, predicate, object)| {
-                    check_term_supported(subject)?;
-                    check_term_supported(predicate)?;
-                    check_term_supported(object)
-                })
-        }
+        // A blank node or collection in a pattern is translated into variables and triples
+        GroupGraphPattern::Bgp(_) => Ok(()),
+        GroupGraphPattern::Path((_, path, _)) => crate::parser::parse_property_path(path)
+            .map(drop)
+            .map_err(|error| not_yet_executed(&error)),
         GroupGraphPattern::Join(patterns) | GroupGraphPattern::Union(patterns) => patterns
             .iter()
             .try_for_each(|pattern| check_pattern_supported(pattern, database)),
-        GroupGraphPattern::Graph { pattern, .. } => check_pattern_supported(pattern, database),
-        GroupGraphPattern::Filter(filter) => check_filter_supported(filter),
+        GroupGraphPattern::Graph { pattern, .. } | GroupGraphPattern::Minus(pattern) => {
+            check_pattern_supported(pattern, database)
+        }
+        GroupGraphPattern::Optional(pattern) => {
+            // The OPTIONAL's own filters are its left join's condition, where EXISTS is not run
+            if let GroupGraphPattern::Join(parts) = pattern.as_ref() {
+                for part in parts {
+                    if let GroupGraphPattern::Filter(filter) = part {
+                        check_filter_supported(filter)?;
+                    }
+                }
+            }
+            check_pattern_supported(pattern, database)
+        }
+        GroupGraphPattern::Filter(filter) => {
+            let tree = crate::streamertail_optimizer::algebra::expression::filter_tree(filter)
+                .map_err(|error| not_yet_executed(&format!("The FILTER expression ({error})")))?;
+            check_marked_expression(&tree, database)
+        }
         GroupGraphPattern::Bind((function, _, _)) => {
             let built_in = matches!(
                 *function,
@@ -1136,6 +910,11 @@ fn check_pattern_supported(
                 )))
             }
         }
+        GroupGraphPattern::BindExpression { expression, .. } => {
+            let tree = crate::parser::parse_expression(expression)
+                .map_err(|error| not_yet_executed(&format!("The BIND expression ({error})")))?;
+            check_marked_expression(&tree, database)
+        }
         GroupGraphPattern::SubQuery(subquery) => check_select_supported(&subquery.query, database),
         other => Err(not_yet_executed(
             crate::streamertail_optimizer::utils::pattern_feature_name(other),
@@ -1143,7 +922,7 @@ fn check_pattern_supported(
     }
 }
 
-fn check_term_supported(term: &str) -> Result<(), String> {
+fn check_template_term_supported(term: &str) -> Result<(), String> {
     if term.starts_with('[') {
         return Err(not_yet_executed("A blank node written as [ ]"));
     }
@@ -1154,75 +933,48 @@ fn check_term_supported(term: &str) -> Result<(), String> {
 }
 
 fn check_filter_supported(filter: &FilterExpression<'_>) -> Result<(), String> {
-    match filter {
-        FilterExpression::Comparison(left, _, right) => {
-            check_operand_supported(left)?;
-            check_operand_supported(right)
-        }
-        FilterExpression::And(left, right) | FilterExpression::Or(left, right) => {
-            check_filter_supported(left)?;
-            check_filter_supported(right)
-        }
-        FilterExpression::Not(inner) => check_filter_supported(inner),
-        FilterExpression::ArithmeticExpr(expression) => check_arithmetic_supported(expression),
-        FilterExpression::FunctionCall(name, arguments) => {
-            if *name == "isTRIPLE"
-                && arguments
-                    .iter()
-                    .all(|argument| crate::parser::sparql_is_simple_operand(argument))
-            {
-                Ok(())
-            } else {
-                Err(not_yet_executed(&format!("The function {name} in FILTER")))
-            }
-        }
-        FilterExpression::Exists(_) => Err(not_yet_executed("EXISTS")),
-        FilterExpression::NotExists(_) => Err(not_yet_executed("NOT EXISTS")),
-        FilterExpression::In { negated: false, .. } => Err(not_yet_executed("IN")),
-        FilterExpression::In { negated: true, .. } => Err(not_yet_executed("NOT IN")),
-    }
+    let tree = crate::streamertail_optimizer::algebra::expression::filter_tree(filter)
+        .map_err(|error| not_yet_executed(&format!("The FILTER expression ({error})")))?;
+    check_expression_supported(&tree)
 }
 
-fn check_operand_supported(operand: &str) -> Result<(), String> {
-    match crate::parser::parse_arithmetic_expression(operand) {
-        Ok((remaining, expression)) if remaining.trim().is_empty() => {
-            check_arithmetic_supported(&expression)
-        }
-        _ => Err(not_yet_executed(&format!(
-            "The expression {operand} in FILTER"
-        ))),
-    }
-}
-
-fn check_arithmetic_supported(
-    expression: &shared::query::ArithmeticExpression<'_>,
+/// Checks an expression of a group's `FILTER` or `BIND`, where `EXISTS` runs: each pattern it
+/// tests must run too
+fn check_marked_expression(
+    tree: &shared::query::Expression<'_>,
+    database: &KolibrieDB,
 ) -> Result<(), String> {
-    use shared::query::ArithmeticExpression;
-    match expression {
-        ArithmeticExpression::Operand(operand) => {
-            if crate::parser::sparql_is_simple_operand(operand) {
-                Ok(())
-            } else {
-                Err(not_yet_executed(&format!(
-                    "The expression {operand} in FILTER"
-                )))
-            }
+    let mut patterns = Vec::new();
+    tree.visit(&mut |expression| {
+        if let shared::query::Expression::Exists { pattern, .. } = expression {
+            patterns.push(pattern.as_ref().clone());
         }
-        ArithmeticExpression::Add(left, right)
-        | ArithmeticExpression::Subtract(left, right)
-        | ArithmeticExpression::Multiply(left, right)
-        | ArithmeticExpression::Divide(left, right) => {
-            check_arithmetic_supported(left)?;
-            check_arithmetic_supported(right)
+    });
+    patterns
+        .iter()
+        .try_for_each(|pattern| check_pattern_supported(pattern, database))
+}
+
+/// Refuses `EXISTS` and `NOT EXISTS` where they do not run yet: an `OPTIONAL`'s own filter,
+/// `HAVING`, and expressions in `SELECT`, `GROUP BY` and `ORDER BY`
+fn check_expression_supported(tree: &shared::query::Expression<'_>) -> Result<(), String> {
+    let mut refused = None;
+    tree.visit(&mut |expression| {
+        if let shared::query::Expression::Exists { negated, .. } = expression {
+            refused.get_or_insert(if *negated { "NOT EXISTS" } else { "EXISTS" });
         }
+    });
+    match refused {
+        Some(feature) => Err(not_yet_executed(feature)),
+        None => Ok(()),
     }
 }
 
 fn check_quads_supported(quads: &[LexicalQuadPattern<'_>]) -> Result<(), String> {
     quads.iter().try_for_each(|quad| {
-        check_term_supported(quad.triple.0)?;
-        check_term_supported(quad.triple.1)?;
-        check_term_supported(quad.triple.2)
+        check_template_term_supported(quad.triple.0)?;
+        check_template_term_supported(quad.triple.1)?;
+        check_template_term_supported(quad.triple.2)
     })
 }
 

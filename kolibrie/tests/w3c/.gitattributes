@@ -1,0 +1,3 @@
+# Copied byte for byte from w3c/rdf-tests: result files and literals spanning lines must keep
+# their exact line endings (csvtsv04.csv is CRLF, everything else LF), so git never converts them
+* -text

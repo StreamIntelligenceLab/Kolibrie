@@ -72,14 +72,6 @@ pub fn parse_turtle(text: &str, base: Option<&str>) -> Result<Document, N3Error>
     Ok(parser.document)
 }
 
-/// Whether a literal of a numeric or boolean datatype is written back exactly by its bare
-/// lexical form, as SPARQL reads `1`, `1.5`, `1e0` and `true`
-pub(crate) fn is_bare_literal(lexical: &str, datatype: &str) -> bool {
-    matches!(lexical, "true" | "false") && datatype == XSD_BOOLEAN
-        || number_literal(lexical) == Node::typed(lexical, datatype)
-            && lexical.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '-' || c == '+')
-}
-
 /// Whether `tag` is a language tag with an optional base direction, `en`, `en-GB`, `en--ltr`
 pub(crate) fn is_lang_dir(tag: &str) -> bool {
     let (language, direction) = match tag.split_once("--") {

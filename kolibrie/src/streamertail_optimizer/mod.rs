@@ -10,10 +10,12 @@
 
 //! Cost-based query optimisation, Volcano-style
 
+pub mod algebra;
 pub mod cost;
 pub mod execution;
 pub mod operators;
 pub mod optimizer;
+pub mod rewrite;
 pub mod types;
 pub mod utils;
 
@@ -24,7 +26,7 @@ pub use operators::{LogicalOperator, PhysicalOperator};
 pub use optimizer::Streamertail;
 pub use types::{
     condition_from_filter, condition_from_filter_with_resolver, Condition, ConditionArithmetic,
-    ConditionExpression, IdResult, SubqueryProjection, SubquerySpec,
+    ConditionExpression, GroupAggregate, IdResult, OrderKey, PathExpr, PathPattern,
 };
 #[allow(deprecated)]
 pub use utils::estimate_operator_selectivity;

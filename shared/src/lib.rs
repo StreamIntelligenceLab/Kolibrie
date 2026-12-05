@@ -16,6 +16,8 @@ pub mod condition;
 pub mod dataset_index;
 /// Interning RDF terms to `u32` ids, and back
 pub mod dictionary;
+/// SPARQL expressions and the one evaluator every engine shares
+pub mod expr;
 /// Incremental maintenance of Sentential Decision Diagrams
 pub mod diff_sdd;
 pub mod hybrid;

@@ -7,8 +7,12 @@ rust-version.workspace = true
 description = "Shared utilities and global state for the workspace"
 
 [dependencies]
+num-bigint = "0.4"
+num-traits = "0.2"
 rayon = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
+sha2 = "0.10"
 
 [lints]
 workspace = true

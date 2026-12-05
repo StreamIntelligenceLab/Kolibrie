@@ -84,6 +84,33 @@ pub(super) fn sparql_graph_node<'a>(
     sparql_var_or_term(start)
 }
 
+/// The members of a collection `( … )` as the parser read them, in order
+///
+/// Each member is a slice of `collection`, so a `[ … ]` member is the very slice the triples of
+/// its property list name as their subject, and a translation can tell one blank node from
+/// another by where it was written.
+pub(crate) fn collection_members(collection: &str) -> Vec<&str> {
+    let mut members = Vec::new();
+    let Some(mut remaining) = sparql_skip_ws(collection).strip_prefix('(') else {
+        return members;
+    };
+    // The members' own triples were collected when the query was parsed
+    let mut already_collected = SparqlTriples::default();
+    loop {
+        let after_ws = sparql_skip_ws(remaining);
+        if after_ws.is_empty() || after_ws.starts_with(')') {
+            return members;
+        }
+        match sparql_graph_node(after_ws, true, &mut already_collected) {
+            Ok((next, member)) => {
+                members.push(member);
+                remaining = next;
+            }
+            Err(_) => return members,
+        }
+    }
+}
+
 /// A verb: a variable, or a property path (`paths`) or simple predicate otherwise; the flag says
 /// whether it is a path other than a single IRI
 pub(super) fn sparql_verb(input: &str, paths: bool) -> IResult<&str, (&str, bool)> {
@@ -188,94 +215,139 @@ pub(super) fn sparql_triples_same_subject_inner<'a>(
 /// A property path, returning its source text and whether it is more than a single IRI or `a`
 pub(super) fn sparql_path(input: &str) -> IResult<&str, (&str, bool)> {
     let start = sparql_skip_ws(input);
-    let (mut remaining, mut complex) = sparql_path_sequence(start)?;
-    while let Some(after_bar) = sparql_skip_ws(remaining).strip_prefix('|') {
-        let (next, _) = sparql_path_sequence(after_bar)?;
-        remaining = next;
-        complex = true;
-    }
+    let (remaining, path) = sparql_path_tree(start)?;
+    let complex = !matches!(path, PropertyPath::Predicate(_));
     Ok((remaining, (sparql_consumed(start, remaining), complex)))
 }
 
-pub(super) fn sparql_path_sequence(input: &str) -> IResult<&str, bool> {
-    let (mut remaining, mut complex) = sparql_path_elt_or_inverse(input)?;
-    while let Some(after_slash) = sparql_skip_ws(remaining).strip_prefix('/') {
-        let (next, _) = sparql_path_elt_or_inverse(after_slash)?;
-        remaining = next;
-        complex = true;
+/// The tree of a property path's source text, as kept by [`GroupGraphPattern::Path`]
+pub(crate) fn parse_property_path(text: &str) -> Result<PropertyPath<'_>, String> {
+    match sparql_path_tree(text) {
+        Ok((remaining, path)) if sparql_skip_ws(remaining).is_empty() => Ok(path),
+        _ => Err(format!("not a property path: {text}")),
     }
-    Ok((remaining, complex))
 }
 
-pub(super) fn sparql_path_elt_or_inverse(input: &str) -> IResult<&str, bool> {
+/// `PathAlternative`: sequences separated by `|`
+pub(super) fn sparql_path_tree(input: &str) -> IResult<&str, PropertyPath<'_>> {
+    let (mut remaining, first) = sparql_path_sequence(input)?;
+    let mut alternatives = vec![first];
+    while let Some(after_bar) = sparql_skip_ws(remaining).strip_prefix('|') {
+        let (next, path) = sparql_path_sequence(after_bar)?;
+        alternatives.push(path);
+        remaining = next;
+    }
+    Ok((remaining, single_or(alternatives, PropertyPath::Alternative)))
+}
+
+/// One path, or the paths combined
+fn single_or<'a>(
+    mut paths: Vec<PropertyPath<'a>>,
+    combine: fn(Vec<PropertyPath<'a>>) -> PropertyPath<'a>,
+) -> PropertyPath<'a> {
+    if paths.len() == 1 {
+        paths.pop().expect("one path")
+    } else {
+        combine(paths)
+    }
+}
+
+/// `PathSequence`: elements separated by `/`
+pub(super) fn sparql_path_sequence(input: &str) -> IResult<&str, PropertyPath<'_>> {
+    let (mut remaining, first) = sparql_path_elt_or_inverse(input)?;
+    let mut steps = vec![first];
+    while let Some(after_slash) = sparql_skip_ws(remaining).strip_prefix('/') {
+        let (next, path) = sparql_path_elt_or_inverse(after_slash)?;
+        steps.push(path);
+        remaining = next;
+    }
+    Ok((remaining, single_or(steps, PropertyPath::Sequence)))
+}
+
+/// `PathEltOrInverse`: an element, or `^` and an element
+pub(super) fn sparql_path_elt_or_inverse(input: &str) -> IResult<&str, PropertyPath<'_>> {
     let start = sparql_skip_ws(input);
     if let Some(after_caret) = start.strip_prefix('^') {
-        let (remaining, _) = sparql_path_elt(after_caret)?;
-        return Ok((remaining, true));
+        let (remaining, path) = sparql_path_elt(after_caret)?;
+        return Ok((remaining, PropertyPath::Inverse(Box::new(path))));
     }
     sparql_path_elt(start)
 }
 
-pub(super) fn sparql_path_elt(input: &str) -> IResult<&str, bool> {
-    let (remaining, complex) = sparql_path_primary(input)?;
+/// `PathElt`: a primary with an optional `*`, `+` or `?`
+pub(super) fn sparql_path_elt<'a>(input: &'a str) -> IResult<&'a str, PropertyPath<'a>> {
+    let (remaining, path) = sparql_path_primary(input)?;
     let after_ws = sparql_skip_ws(remaining);
     let mut characters = after_ws.chars();
-    let has_modifier = match characters.next() {
-        Some('*') => true,
+    let modifier: Option<fn(Box<PropertyPath<'a>>) -> PropertyPath<'a>> = match characters.next() {
+        Some('*') => Some(PropertyPath::ZeroOrMore),
         // `?x` is a variable, not the `?` modifier followed by `x`
-        Some('?') => !characters.next().is_some_and(sparql_varname_char),
+        Some('?') if !characters.next().is_some_and(sparql_varname_char) => {
+            Some(PropertyPath::ZeroOrOne)
+        }
         // `+1` is a number, not the `+` modifier followed by `1`
-        Some('+') => !characters
-            .next()
-            .is_some_and(|next| next.is_ascii_digit() || next == '.'),
-        _ => false,
+        Some('+')
+            if !characters
+                .next()
+                .is_some_and(|next| next.is_ascii_digit() || next == '.') =>
+        {
+            Some(PropertyPath::OneOrMore)
+        }
+        _ => None,
     };
-    if has_modifier {
-        Ok((&after_ws[1..], true))
-    } else {
-        Ok((remaining, complex))
+    match modifier {
+        Some(modifier) => Ok((&after_ws[1..], modifier(Box::new(path)))),
+        None => Ok((remaining, path)),
     }
 }
 
-pub(super) fn sparql_path_primary(input: &str) -> IResult<&str, bool> {
+/// `PathPrimary`: a predicate, `!` and a negated set, or a bracketed path
+pub(super) fn sparql_path_primary(input: &str) -> IResult<&str, PropertyPath<'_>> {
     let start = sparql_skip_ws(input);
     if let Some(after_bang) = start.strip_prefix('!') {
-        let (remaining, ()) = sparql_path_negated_set(after_bang)?;
-        return Ok((remaining, true));
+        let (remaining, set) = sparql_path_negated_set(after_bang)?;
+        return Ok((remaining, PropertyPath::Negated(set)));
     }
     if let Some(after_open) = start.strip_prefix('(') {
-        let (remaining, _) = sparql_path(after_open)?;
+        let (remaining, path) = sparql_path_tree(after_open)?;
         let (remaining, _) = sparql_char(remaining, ')')?;
-        return Ok((remaining, true));
+        return Ok((remaining, path));
     }
     alt((sparql_iri, sparql_a, sparql_prefixed_name))
         .parse(start)
-        .map(|(remaining, _)| (remaining, false))
+        .map(|(remaining, predicate)| (remaining, PropertyPath::Predicate(predicate)))
 }
 
-pub(super) fn sparql_path_one_in_set(input: &str) -> IResult<&str, ()> {
+/// `PathOneInPropertySet`: a predicate, possibly written inverse
+pub(super) fn sparql_path_one_in_set(input: &str) -> IResult<&str, (&str, bool)> {
     let start = sparql_skip_ws(input);
-    let start = start.strip_prefix('^').unwrap_or(start);
+    let (start, inverse) = match start.strip_prefix('^') {
+        Some(after_caret) => (sparql_skip_ws(after_caret), true),
+        None => (start, false),
+    };
     alt((sparql_iri, sparql_a, sparql_prefixed_name))
         .parse(start)
-        .map(|(remaining, _)| (remaining, ()))
+        .map(|(remaining, predicate)| (remaining, (predicate, inverse)))
 }
 
-pub(super) fn sparql_path_negated_set(input: &str) -> IResult<&str, ()> {
+/// `PathNegatedPropertySet`: one entry, or entries separated by `|` in brackets
+pub(super) fn sparql_path_negated_set(input: &str) -> IResult<&str, Vec<(&str, bool)>> {
     let start = sparql_skip_ws(input);
     let Some(after_open) = start.strip_prefix('(') else {
-        return sparql_path_one_in_set(start);
+        return sparql_path_one_in_set(start).map(|(remaining, entry)| (remaining, vec![entry]));
     };
     if let Some(remaining) = sparql_skip_ws(after_open).strip_prefix(')') {
-        return Ok((remaining, ()));
+        return Ok((remaining, Vec::new()));
     }
-    let (mut remaining, ()) = sparql_path_one_in_set(after_open)?;
+    let (mut remaining, first) = sparql_path_one_in_set(after_open)?;
+    let mut set = vec![first];
     while let Some(after_bar) = sparql_skip_ws(remaining).strip_prefix('|') {
-        let (next, ()) = sparql_path_one_in_set(after_bar)?;
+        let (next, entry) = sparql_path_one_in_set(after_bar)?;
+        set.push(entry);
         remaining = next;
     }
     let (remaining, _) = sparql_char(remaining, ')')?;
-    Ok((remaining, ()))
+    Ok((remaining, set))
 }
 
 /// The triples of a `TriplesTemplate` (no paths), up to but not including the closing `}`

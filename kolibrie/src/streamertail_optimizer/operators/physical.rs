@@ -10,9 +10,10 @@
 
 //! [`PhysicalOperator`]: how a query is executed
 
-use super::super::types::SubquerySpec;
+use super::super::types::{GroupAggregate, OrderKey, PathPattern};
 use super::super::Condition;
 use shared::dataset_index::{GraphTerm, QuadPattern};
+use shared::expr::RowExpression;
 use shared::terms::{Bindings, Term, TriplePattern};
 
 /// Physical operators represent the actual execution plan after optimization
@@ -30,6 +31,12 @@ pub enum PhysicalOperator {
     IndexScan {
         /// Pattern to match; its bound positions select the index
         pattern: QuadPattern,
+    },
+    /// A property path, walked breadth first from each distinct bound end, in parallel, and
+    /// from every node of the graph when neither end is bound
+    PathScan {
+        /// The ends, the path and the graph
+        pattern: PathPattern,
     },
     /// Multiset union
     Union {
@@ -72,6 +79,41 @@ pub enum PhysicalOperator {
         /// Inner side, re-scanned per outer solution
         right: Box<PhysicalOperator>,
     },
+    /// `OPTIONAL` by build and probe: the right side, evaluated on its own, is hashed on the
+    /// shared variables; each left solution keeps its compatible matches that satisfy the
+    /// condition, or stands alone with the right's variables unbound
+    HashLeftJoin {
+        /// Probe side, whose every solution survives
+        left: Box<PhysicalOperator>,
+        /// Build side: the optional pattern
+        right: Box<PhysicalOperator>,
+        /// The optional group's filters over each merged solution; `None` is true
+        condition: Option<RowExpression>,
+    },
+    /// `MINUS` by build and probe: the right side, evaluated on its own, is hashed on the shared
+    /// variables, and a left solution survives unless a right one is compatible with it on a
+    /// variable both bind
+    HashMinus {
+        /// Probe side: the solutions filtered
+        left: Box<PhysicalOperator>,
+        /// Build side: the pattern subtracted
+        right: Box<PhysicalOperator>,
+    },
+    /// `EXISTS`, set at a time. Correlated, every input solution, tagged with its position, is
+    /// pushed into the pattern at once, which substitutes its values as §18.6 says; the positions
+    /// that come out are the solutions for which the pattern holds. Hashed, for a pattern that
+    /// only matches and joins, the pattern runs once on its own and each solution probes it for a
+    /// compatible one, which is the same answer
+    ExistsMark {
+        /// The solutions marked
+        input: Box<PhysicalOperator>,
+        /// The pattern tested
+        pattern: Box<PhysicalOperator>,
+        /// The variable holding `true` or `false`
+        variable: String,
+        /// Whether the pattern runs once on its own and is probed by hash
+        hashed: bool,
+    },
     /// Join several patterns that all share one variable, in a single pass
     StarJoin {
         /// The variable every pattern shares
@@ -93,12 +135,38 @@ pub enum PhysicalOperator {
         /// Where they came from, for diagnostics
         origin: String,
     },
-    /// A nested plan evaluated independently, then joined on its projection
-    Subquery {
-        /// The nested plan
-        inner: Box<PhysicalOperator>,
-        /// What it projects and how its modifiers apply
-        spec: SubquerySpec,
+    /// `GROUP BY` by hashing the keys; the aggregates of the groups are computed in parallel
+    HashGroup {
+        /// The solutions grouped
+        input: Box<PhysicalOperator>,
+        /// The key variables; none puts every solution in one group
+        keys: Vec<String>,
+        /// The aggregates each group binds
+        aggregates: Vec<GroupAggregate>,
+    },
+    /// `ORDER BY`: keys evaluated in parallel, then a parallel stable sort
+    Sort {
+        /// The solutions ordered
+        input: Box<PhysicalOperator>,
+        /// The keys, in precedence order
+        keys: Vec<OrderKey>,
+        /// Under a `LIMIT`, how many first solutions are wanted: they are selected before
+        /// sorting, and the rest dropped
+        limit: Option<usize>,
+    },
+    /// `DISTINCT` by hashing whole solutions, keeping first-seen order
+    HashDistinct {
+        /// The solutions deduplicated
+        input: Box<PhysicalOperator>,
+    },
+    /// `OFFSET` and `LIMIT`
+    Slice {
+        /// The solutions sliced
+        input: Box<PhysicalOperator>,
+        /// Solutions skipped
+        offset: usize,
+        /// Solutions kept after those; `None` keeps the rest
+        limit: Option<usize>,
     },
     /// Extend each solution with a value computed by a registered function
     Bind {
@@ -110,6 +178,15 @@ pub enum PhysicalOperator {
         arguments: Vec<String>,
         /// Variable the result binds to
         output_variable: String,
+    },
+    /// Extend each solution with an expression's value, evaluated in parallel over the rows
+    Extend {
+        /// Plan being extended
+        input: Box<PhysicalOperator>,
+        /// Variable the value binds, without `?`
+        variable: String,
+        /// The expression
+        expression: RowExpression,
     },
     /// An inline table of candidate solutions
     Values {
@@ -134,6 +211,178 @@ pub enum PhysicalOperator {
 }
 
 impl PhysicalOperator {
+    /// The operator's inputs, in order
+    pub fn children(&self) -> Vec<&PhysicalOperator> {
+        match self {
+            Self::Unit
+            | Self::TableScan { .. }
+            | Self::IndexScan { .. }
+            | Self::PathScan { .. }
+            | Self::StarJoin { .. }
+            | Self::InMemoryBuffer { .. }
+            | Self::Values { .. } => Vec::new(),
+            Self::Union { branches } => branches.iter().collect(),
+            Self::Graph { input, .. }
+            | Self::Filter { input, .. }
+            | Self::Projection { input, .. }
+            | Self::HashGroup { input, .. }
+            | Self::Sort { input, .. }
+            | Self::HashDistinct { input }
+            | Self::Slice { input, .. }
+            | Self::Bind { input, .. }
+            | Self::Extend { input, .. }
+            | Self::MLPredict { input, .. } => vec![input],
+            Self::BindJoin { left, right }
+            | Self::HashJoin { left, right }
+            | Self::NestedLoopJoin { left, right }
+            | Self::HashLeftJoin { left, right, .. }
+            | Self::HashMinus { left, right } => vec![left, right],
+            Self::ExistsMark { input, pattern, .. } => vec![input, pattern],
+        }
+    }
+
+    /// The operator with each input replaced by `f` of it, in order
+    pub fn map_children(self, mut f: impl FnMut(PhysicalOperator) -> PhysicalOperator) -> Self {
+        let mut boxed = |input: Box<PhysicalOperator>| Box::new(f(*input));
+        match self {
+            leaf @ (Self::Unit
+            | Self::TableScan { .. }
+            | Self::IndexScan { .. }
+            | Self::PathScan { .. }
+            | Self::StarJoin { .. }
+            | Self::InMemoryBuffer { .. }
+            | Self::Values { .. }) => leaf,
+            Self::Union { branches } => Self::Union {
+                branches: branches.into_iter().map(f).collect(),
+            },
+            Self::Graph { input, graph } => Self::Graph {
+                input: boxed(input),
+                graph,
+            },
+            Self::Filter { input, condition } => Self::Filter {
+                input: boxed(input),
+                condition,
+            },
+            Self::Projection { input, variables } => Self::Projection {
+                input: boxed(input),
+                variables,
+            },
+            Self::HashGroup {
+                input,
+                keys,
+                aggregates,
+            } => Self::HashGroup {
+                input: boxed(input),
+                keys,
+                aggregates,
+            },
+            Self::Sort { input, keys, limit } => Self::Sort {
+                input: boxed(input),
+                keys,
+                limit,
+            },
+            Self::HashDistinct { input } => Self::HashDistinct {
+                input: boxed(input),
+            },
+            Self::Slice {
+                input,
+                offset,
+                limit,
+            } => Self::Slice {
+                input: boxed(input),
+                offset,
+                limit,
+            },
+            Self::Bind {
+                input,
+                function_name,
+                arguments,
+                output_variable,
+            } => Self::Bind {
+                input: boxed(input),
+                function_name,
+                arguments,
+                output_variable,
+            },
+            Self::Extend {
+                input,
+                variable,
+                expression,
+            } => Self::Extend {
+                input: boxed(input),
+                variable,
+                expression,
+            },
+            Self::MLPredict {
+                input,
+                model_name,
+                model_path,
+                input_variables,
+                output_variable,
+            } => Self::MLPredict {
+                input: boxed(input),
+                model_name,
+                model_path,
+                input_variables,
+                output_variable,
+            },
+            Self::BindJoin { left, right } => {
+                let left = boxed(left);
+                Self::BindJoin {
+                    left,
+                    right: boxed(right),
+                }
+            }
+            Self::HashJoin { left, right } => {
+                let left = boxed(left);
+                Self::HashJoin {
+                    left,
+                    right: boxed(right),
+                }
+            }
+            Self::NestedLoopJoin { left, right } => {
+                let left = boxed(left);
+                Self::NestedLoopJoin {
+                    left,
+                    right: boxed(right),
+                }
+            }
+            Self::HashLeftJoin {
+                left,
+                right,
+                condition,
+            } => {
+                let left = boxed(left);
+                Self::HashLeftJoin {
+                    left,
+                    right: boxed(right),
+                    condition,
+                }
+            }
+            Self::HashMinus { left, right } => {
+                let left = boxed(left);
+                Self::HashMinus {
+                    left,
+                    right: boxed(right),
+                }
+            }
+            Self::ExistsMark {
+                input,
+                pattern,
+                variable,
+                hashed,
+            } => {
+                let input = boxed(input);
+                Self::ExistsMark {
+                    input,
+                    pattern: boxed(pattern),
+                    variable,
+                    hashed,
+                }
+            }
+        }
+    }
+
     /// Creates the SPARQL unit table
     pub fn unit() -> Self {
         Self::Unit
@@ -167,6 +416,11 @@ impl PhysicalOperator {
     /// Creates a graph-aware index scan
     pub fn quad_index_scan(pattern: QuadPattern) -> Self {
         Self::IndexScan { pattern }
+    }
+
+    /// Creates a property path match
+    pub fn path_scan(pattern: PathPattern) -> Self {
+        Self::PathScan { pattern }
     }
 
     /// Creates a multiset UNION physical operator
@@ -214,6 +468,42 @@ impl PhysicalOperator {
         }
     }
 
+    /// Creates an `OPTIONAL` hash left join
+    pub fn hash_left_join(
+        left: PhysicalOperator,
+        right: PhysicalOperator,
+        condition: Option<RowExpression>,
+    ) -> Self {
+        Self::HashLeftJoin {
+            left: Box::new(left),
+            right: Box::new(right),
+            condition,
+        }
+    }
+
+    /// Creates a `MINUS` by build and probe
+    pub fn hash_minus(left: PhysicalOperator, right: PhysicalOperator) -> Self {
+        Self::HashMinus {
+            left: Box::new(left),
+            right: Box::new(right),
+        }
+    }
+
+    /// Creates an `EXISTS` mark
+    pub fn exists_mark(
+        input: PhysicalOperator,
+        pattern: PhysicalOperator,
+        variable: String,
+        hashed: bool,
+    ) -> Self {
+        Self::ExistsMark {
+            input: Box::new(input),
+            pattern: Box::new(pattern),
+            variable,
+            hashed,
+        }
+    }
+
     /// Creates a new projection physical operator
     pub fn projection(input: PhysicalOperator, variables: Vec<String>) -> Self {
         Self::Projection {
@@ -227,11 +517,41 @@ impl PhysicalOperator {
         Self::InMemoryBuffer { content, origin }
     }
 
-    /// Creates a new subquery physical operator
-    pub fn subquery(inner: PhysicalOperator, spec: SubquerySpec) -> Self {
-        Self::Subquery {
-            inner: Box::new(inner),
-            spec,
+    /// Creates a hash grouping
+    pub fn hash_group(
+        input: PhysicalOperator,
+        keys: Vec<String>,
+        aggregates: Vec<GroupAggregate>,
+    ) -> Self {
+        Self::HashGroup {
+            input: Box::new(input),
+            keys,
+            aggregates,
+        }
+    }
+
+    /// Creates a sort
+    pub fn sort(input: PhysicalOperator, keys: Vec<OrderKey>) -> Self {
+        Self::Sort {
+            input: Box::new(input),
+            keys,
+            limit: None,
+        }
+    }
+
+    /// Creates a hash `DISTINCT`
+    pub fn hash_distinct(input: PhysicalOperator) -> Self {
+        Self::HashDistinct {
+            input: Box::new(input),
+        }
+    }
+
+    /// Creates an `OFFSET` and `LIMIT`
+    pub fn slice(input: PhysicalOperator, offset: usize, limit: Option<usize>) -> Self {
+        Self::Slice {
+            input: Box::new(input),
+            offset,
+            limit,
         }
     }
 
@@ -247,6 +567,15 @@ impl PhysicalOperator {
             function_name,
             arguments,
             output_variable,
+        }
+    }
+
+    /// Creates a new extend physical operator
+    pub fn extend(input: PhysicalOperator, variable: String, expression: RowExpression) -> Self {
+        Self::Extend {
+            input: Box::new(input),
+            variable,
+            expression,
         }
     }
 
@@ -301,6 +630,13 @@ impl PhysicalOperator {
             Self::TableScan { pattern } | Self::IndexScan { pattern } => {
                 push_quad_variables(pattern, variables);
             }
+            Self::PathScan { pattern } => {
+                push_term_variables(&pattern.subject, variables);
+                push_term_variables(&pattern.object, variables);
+                if let GraphTerm::Variable(name) = &pattern.graph {
+                    push_variable(name, variables);
+                }
+            }
             Self::Union { branches } => {
                 for branch in branches {
                     branch.extend_output_variables(variables);
@@ -312,7 +648,11 @@ impl PhysicalOperator {
                     push_variable(name, variables);
                 }
             }
-            Self::Filter { input, .. } => input.extend_output_variables(variables),
+            Self::Filter { input, .. }
+            | Self::HashMinus { left: input, .. }
+            | Self::Sort { input, .. }
+            | Self::HashDistinct { input }
+            | Self::Slice { input, .. } => input.extend_output_variables(variables),
             Self::Projection {
                 input,
                 variables: projected,
@@ -328,7 +668,9 @@ impl PhysicalOperator {
                 left.extend_output_variables(variables);
                 right.extend_output_variables(variables);
             }
-            Self::HashJoin { left, right } | Self::NestedLoopJoin { left, right } => {
+            Self::HashJoin { left, right }
+            | Self::NestedLoopJoin { left, right }
+            | Self::HashLeftJoin { left, right, .. } => {
                 left.extend_output_variables(variables);
                 let mut from_right = Vec::new();
                 right.extend_output_variables(&mut from_right);
@@ -351,21 +693,18 @@ impl PhysicalOperator {
                     }
                 }
             }
-            Self::Subquery { inner, spec } => match &spec.projection {
-                Some(projections) => {
-                    for projection in projections {
-                        let name = projection.alias.as_deref().unwrap_or(&projection.variable);
-                        push_variable(name, variables);
-                    }
+            Self::HashGroup {
+                keys, aggregates, ..
+            } => {
+                // A grouping binds its keys and aggregates, and nothing of its input
+                variables.clear();
+                for key in keys {
+                    push_variable(key, variables);
                 }
-                None => {
-                    let mut from_inner = Vec::new();
-                    inner.extend_output_variables(&mut from_inner);
-                    for name in from_inner {
-                        push_variable(&name, variables);
-                    }
+                for aggregate in aggregates {
+                    push_variable(&aggregate.output, variables);
                 }
-            },
+            }
             Self::Bind {
                 input,
                 output_variable,
@@ -374,6 +713,16 @@ impl PhysicalOperator {
             | Self::MLPredict {
                 input,
                 output_variable,
+                ..
+            }
+            | Self::ExistsMark {
+                input,
+                variable: output_variable,
+                ..
+            }
+            | Self::Extend {
+                input,
+                variable: output_variable,
                 ..
             } => {
                 input.extend_output_variables(variables);

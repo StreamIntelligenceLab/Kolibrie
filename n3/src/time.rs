@@ -11,7 +11,7 @@
 //! The `time:` built-ins over `xsd:dateTime` text
 
 use crate::matcher::Matcher;
-use crate::numeric::number_literal;
+use crate::numeric::{format_utc, number_literal};
 use crate::rules::PTerm;
 use crate::syntax::Node;
 use shared::terms::Binding;
@@ -124,41 +124,5 @@ impl DateTime {
             second: field(17..19)?,
             zone: text.get(19..).unwrap_or("").to_string(),
         })
-    }
-}
-
-/// The civil date of a day count since 1970-01-01
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
-}
-
-/// An instant as `xsd:dateTime` text in UTC, with milliseconds
-pub(crate) fn format_utc(seconds: i64, millis: u32) -> String {
-    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
-    let of_day = seconds.rem_euclid(86_400);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}+00:00",
-        of_day / 3600,
-        of_day % 3600 / 60,
-        of_day % 60
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::format_utc;
-
-    #[test]
-    fn instants_format_as_utc_date_times() {
-        assert_eq!(format_utc(0, 0), "1970-01-01T00:00:00.000+00:00");
-        assert_eq!(format_utc(951_782_400, 5), "2000-02-29T00:00:00.005+00:00");
     }
 }

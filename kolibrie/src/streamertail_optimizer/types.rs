@@ -8,9 +8,12 @@
  * you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Filter conditions and subquery descriptions, shared by both plan representations
+//! Filter conditions, aggregates and sort keys, shared by both plan representations
 
-use shared::query::{FilterExpression, SortDirection};
+use shared::dataset_index::GraphTerm;
+use shared::expr::RowExpression;
+use shared::query::{AggregateFunction, FilterExpression};
+use shared::terms::Term;
 use std::collections::HashMap;
 
 pub use shared::condition::{Condition, ConditionArithmetic, ConditionExpression};
@@ -42,31 +45,76 @@ pub struct IdResult {
     pub bindings: HashMap<String, u32>,
 }
 
-/// One owned projection item for a subquery
+/// One aggregate a grouping computes for each group
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubqueryProjection {
-    /// `"VAR"` for an ordinary variable, or an aggregate's uppercase name
-    pub kind: String,
-    /// The variable projected
-    pub variable: String,
-    /// Name it is exposed under, if renamed
-    pub alias: Option<String>,
+pub struct GroupAggregate {
+    /// The set function
+    pub function: AggregateFunction,
+    /// Whether duplicate values are removed first
+    pub distinct: bool,
+    /// The column holding the argument's value for each solution; `None` for `COUNT(*)`
+    pub argument: Option<String>,
+    /// `GROUP_CONCAT`'s separator; `None` for a single space
+    pub separator: Option<String>,
+    /// The column the aggregate's value binds
+    pub output: String,
 }
 
-/// SELECT modifiers applied inside a subquery before its rows join the outer query
+/// One `ORDER BY` key
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubquerySpec {
-    /// `None` represents `SELECT *`; `Some` is an explicit projection list
-    pub projection: Option<Vec<SubqueryProjection>>,
-    /// Whether duplicates are removed before the rows join the outer query
-    pub distinct: bool,
-    /// `GROUP BY` keys
-    pub group_vars: Vec<String>,
-    /// `ORDER BY` keys, in precedence order
-    pub order_conditions: Vec<(String, SortDirection)>,
-    /// `LIMIT` applied inside the subquery, before the join — which is what makes it different from
-    /// limiting the outer query
-    pub limit: Option<usize>,
+pub struct OrderKey {
+    /// The expression solutions are ordered by
+    pub expression: RowExpression,
+    /// Whether the order is descending
+    pub descending: bool,
+}
+
+/// A property path over store ids, as the path operator walks it
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PathExpr {
+    /// One triple with this predicate
+    Link(u32),
+    /// The path walked from its end to its start
+    Inverse(Box<PathExpr>),
+    /// Each path walked from where the one before ended
+    Sequence(Vec<PathExpr>),
+    /// Any one of the paths
+    Alternative(Vec<PathExpr>),
+    /// The path walked zero or more times
+    ZeroOrMore(Box<PathExpr>),
+    /// The path walked one or more times
+    OneOrMore(Box<PathExpr>),
+    /// The path walked at most once
+    ZeroOrOne(Box<PathExpr>),
+    /// One triple whose predicate is none of these
+    Negated(Vec<u32>),
+}
+
+impl PathExpr {
+    /// Whether the path can be walked zero times, so it links every node to itself
+    pub fn matches_zero_length(&self) -> bool {
+        match self {
+            Self::ZeroOrMore(_) | Self::ZeroOrOne(_) => true,
+            Self::Link(_) | Self::Negated(_) => false,
+            Self::OneOrMore(inner) | Self::Inverse(inner) => inner.matches_zero_length(),
+            Self::Sequence(steps) => steps.iter().all(Self::matches_zero_length),
+            Self::Alternative(paths) => paths.iter().any(Self::matches_zero_length),
+        }
+    }
+}
+
+/// A path pattern: two ends, the path between them, and the graph it is walked in. The ends are
+/// constants or variables; each distinct pair of ends the path links is one solution
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathPattern {
+    /// Where the path starts
+    pub subject: Term,
+    /// The path
+    pub path: PathExpr,
+    /// Where the path ends
+    pub object: Term,
+    /// The graph walked, as for a scan
+    pub graph: GraphTerm,
 }
 
 impl IdResult {

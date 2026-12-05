@@ -40,63 +40,17 @@ fn unsupported_message(sparql: &str) -> String {
 fn each_new_form_is_refused_by_name() {
     let cases = [
         (
-            "SELECT * WHERE { ?s <urn:name> ?n OPTIONAL { ?s <urn:knows> ?k } }",
-            "OPTIONAL",
-        ),
-        (
-            "SELECT * WHERE { ?s <urn:name> ?n MINUS { ?s <urn:knows> ?k } }",
-            "MINUS",
-        ),
-        (
-            "SELECT * WHERE { ?s <urn:knows>/<urn:name> ?n }",
-            "property path",
-        ),
-        (
             "SELECT * WHERE { SERVICE <http://example.org/sparql> { ?s ?p ?o } }",
             "SERVICE",
         ),
         (
-            "SELECT * WHERE { ?s <urn:name> ?n FILTER(regex(?n, \"^A\")) }",
-            "REGEX",
-        ),
-        (
-            "SELECT * WHERE { ?s <urn:name> ?n FILTER NOT EXISTS { ?s <urn:knows> ?k } }",
+            "SELECT * WHERE { ?s <urn:name> ?n              OPTIONAL { ?s <urn:knows> ?k FILTER NOT EXISTS { ?k <urn:name> ?m } } }",
             "NOT EXISTS",
         ),
         (
-            "SELECT * WHERE { ?s <urn:name> ?n FILTER(?n IN (\"Ann\")) }",
-            "IN",
+            "INSERT { [] <urn:named> ?n } WHERE { ?s <urn:name> ?n }",
+            "[ ]",
         ),
-        (
-            "SELECT * WHERE { ?s <urn:name> ?n FILTER(STRLEN(?n) > 2) }",
-            "STRLEN",
-        ),
-        (
-            "SELECT * WHERE { ?s <urn:name> ?n BIND(UCASE(?n) AS ?u) }",
-            "UCASE",
-        ),
-        (
-            "SELECT * WHERE { ?s <urn:name> ?n BIND(?n AS ?copy) }",
-            "BIND",
-        ),
-        (
-            "SELECT (STR(?n) AS ?text) WHERE { ?s <urn:name> ?n }",
-            "SELECT expression",
-        ),
-        (
-            "SELECT ?s WHERE { ?s <urn:name> ?n } GROUP BY ?s HAVING (COUNT(?n) > 1)",
-            "HAVING",
-        ),
-        ("SELECT ?s WHERE { ?s <urn:name> ?n } OFFSET 1", "OFFSET"),
-        (
-            "SELECT ?s WHERE { ?s <urn:name> ?n } ORDER BY STR(?n)",
-            "ORDER BY expression",
-        ),
-        (
-            "SELECT ?s WHERE { ?s <urn:name> ?n } VALUES ?s { <urn:ann> }",
-            "VALUES clause after",
-        ),
-        ("SELECT * WHERE { [] <urn:name> ?n }", "[ ]"),
         ("ASK { ?s <urn:name> \"Ann\" }", "ASK"),
         (
             "CONSTRUCT { ?s <urn:label> ?n } WHERE { ?s <urn:name> ?n }",
@@ -176,6 +130,8 @@ fn queries_the_engine_already_ran_still_run() {
             &mut database,
             "SELECT (COUNT(*) AS ?people) WHERE { ?s <urn:name> ?n }"
         ),
-        vec![vec!["2".to_string()]]
+        vec![vec![
+            "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string()
+        ]]
     );
 }

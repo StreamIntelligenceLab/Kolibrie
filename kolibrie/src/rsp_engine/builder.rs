@@ -23,8 +23,8 @@ use crate::rsp_engine::{
     RSPQueryPlan, RSPWindow, ResultConsumer, SrlProofLog, WindowReasoningMode,
 };
 use crate::streamertail_optimizer::{
-    build_logical_plan, build_logical_plan_from_group, condition_from_filter_with_resolver,
-    LogicalOperator, PhysicalOperator, Streamertail,
+    build_logical_plan, build_logical_plan_from_group, LogicalOperator, PhysicalOperator,
+    Streamertail,
 };
 use n3::srl::analyze::{chain_strata, stratify};
 use n3::srl::windows::has_windows;
@@ -101,15 +101,14 @@ impl<'q, 'a> OuterModifiers<'q, 'a> {
             );
         }
         let prefixes = database.prefixes.clone();
+        let now = crate::streamertail_optimizer::utils::query_instant();
         let filters = self
             .filters
             .iter()
             .map(|filter| {
-                condition_from_filter_with_resolver(filter, |value| {
-                    crate::streamertail_optimizer::utils::resolve_sparql_lexical_value(
-                        value, &prefixes, database,
-                    )
-                })
+                crate::streamertail_optimizer::utils::group_filter_condition(
+                    filter, &prefixes, &now, database,
+                )
             })
             .collect();
         let projection = (!self.projection.is_empty()).then(|| {

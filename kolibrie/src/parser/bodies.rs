@@ -59,7 +59,20 @@ fn kolibrie_term(term: &str, predicate: bool) -> &str {
     if term.starts_with('<') && !term.starts_with("<<") && term.ends_with('>') {
         return &term[1..term.len() - 1];
     }
-    kolibrie_literal_content(term).unwrap_or(term)
+    match kolibrie_literal_content(term) {
+        // A plain literal whose bare text would read as an IRI or blank node keeps its quotes,
+        // as the dictionary spells it (`shared::rdf_term::spell_literal`)
+        Some(content)
+            if term.starts_with('"')
+                && term.ends_with('"')
+                && !content.contains('\\')
+                && shared::rdf_term::plain_needs_quotes(content) =>
+        {
+            term
+        }
+        Some(content) => content,
+        None => term,
+    }
 }
 
 /// One triples-same-subject statement, with `;` and `,` expanded and every term respelled

@@ -55,14 +55,29 @@ pub fn escape_lexical(lexical: &str) -> String {
 }
 
 /// Spells a literal canonically: bare when it can be, quoted when it must be
+///
+/// A plain literal is spelled bare unless the bare text would read as another term: an IRI
+/// (`"urn:x"`), a blank node (`"_:b"`), a quoted triple, a variable, a collection or formula, an
+/// already quoted literal, or nothing at all. Those keep their quotes, so the IRI `<urn:x>` and the
+/// string `"urn:x"` are two spellings and two dictionary ids, as RDF says they are two terms.
 pub fn spell_literal(lexical: &str, datatype: Option<&str>, language: Option<&str>) -> String {
     match (datatype, language) {
         (_, Some(tag)) => format!("\"{}\"@{}", escape_lexical(lexical), tag),
         (Some(iri), None) if iri != XSD_STRING => {
             format!("\"{}\"^^<{}>", escape_lexical(lexical), iri)
         }
+        _ if plain_needs_quotes(lexical) => format!("\"{}\"", escape_lexical(lexical)),
         _ => lexical.to_string(),
     }
+}
+
+/// Whether a plain literal's bare text would be read as some other term, so its spelling keeps
+/// its quotes
+pub fn plain_needs_quotes(lexical: &str) -> bool {
+    lexical.is_empty()
+        || lexical.starts_with(['"', '<', '(', '{', '[', '?', '$'])
+        || lexical.starts_with("_:")
+        || looks_like_iri(lexical)
 }
 
 /// The typed literal a bare number or boolean token is read as, as SPARQL and Turtle read `12`,
@@ -411,6 +426,29 @@ mod tests {
     fn a_plain_literal_keeps_the_spelling_it_always_had() {
         assert_eq!(spell_literal("25", None, None), "25");
         assert_eq!(spell_literal("hello", None, None), "hello");
+    }
+
+    #[test]
+    fn a_plain_literal_that_reads_as_another_term_keeps_its_quotes() {
+        for (lexical, kind) in [
+            ("urn:x", TermKind::Iri),
+            ("http://example/x", TermKind::Iri),
+            ("_:b", TermKind::BlankNode),
+        ] {
+            let spelled = spell_literal(lexical, None, None);
+            assert_eq!(spelled, format!("\"{lexical}\""));
+            assert_eq!(kind_of(&spelled), TermKind::Literal);
+            assert_eq!(kind_of(lexical), kind, "the bare text is the other term");
+            assert_ne!(spelled, lexical, "the literal and the {kind:?} must differ");
+            let read = read_literal(&spelled).expect("a literal");
+            assert_eq!(read.lexical, lexical);
+            assert_eq!(read.datatype, None);
+        }
+        for lexical in ["", "\"quoted\"", "<<a b c>>", "?x", "(1 2)", "{a}", "[]"] {
+            assert!(spell_literal(lexical, None, None).starts_with('"'), "{lexical:?}");
+            let read = read_literal(&spell_literal(lexical, None, None)).expect("a literal");
+            assert_eq!(read.lexical, lexical, "{lexical:?} reads back");
+        }
     }
 
     #[test]

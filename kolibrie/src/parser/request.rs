@@ -11,15 +11,11 @@
 //! Whole requests: standard SPARQL in strict or lenient mode, and the combined parser that also
 //! reads Kolibrie's RULE, RSP-QL and ML extensions
 
-use super::lexer::{
-    sparql_error, sparql_iri, sparql_numeric_literal, sparql_prefixed_name, sparql_quoted_literal,
-    sparql_skip_ws, sparql_variable, sparql_whole, SparqlModeGuard,
-};
+use super::lexer::{sparql_error, sparql_skip_ws, sparql_variable, sparql_whole, SparqlModeGuard};
 use super::ml::{parse_ml_predict, parse_top_level_neural_decls};
 use super::query_forms::{sparql_prologue, sparql_query_form, sparql_starts_query};
 use super::rsp::{parse_register_clause, parse_retrieve_clause};
 use super::rule::parse_rule;
-use super::terms::{sparql_boolean, sparql_quoted_triple};
 use super::update::{sparql_starts_update, sparql_update_operation, sparql_update_request};
 use nom::character::complete::multispace0;
 use nom::combinator::opt;
@@ -30,19 +26,6 @@ use std::collections::HashMap;
 /// Whether `text` is exactly one variable
 pub(crate) fn sparql_is_variable(text: &str) -> bool {
     sparql_whole(text, sparql_variable)
-}
-
-/// Whether `text` is exactly one variable, literal, IRI, prefixed name or quoted triple, the
-/// operands the FILTER evaluator understands
-pub(crate) fn sparql_is_simple_operand(text: &str) -> bool {
-    let text = text.trim();
-    sparql_whole(text, sparql_variable)
-        || sparql_whole(text, sparql_numeric_literal)
-        || sparql_whole(text, sparql_quoted_literal)
-        || sparql_whole(text, sparql_boolean)
-        || sparql_whole(text, sparql_iri)
-        || sparql_whole(text, sparql_prefixed_name)
-        || sparql_whole(text, sparql_quoted_triple)
 }
 
 /// A request holding only standard SPARQL, with every extension field empty

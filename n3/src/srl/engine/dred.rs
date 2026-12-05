@@ -563,6 +563,7 @@ fn makes_fresh(expr: &Expr) -> bool {
         }
         Expr::Function(_, arguments) => arguments.iter().any(makes_fresh),
         Expr::Triple(s, p, o) => makes_fresh(s) || makes_fresh(p) || makes_fresh(o),
+        Expr::Exists { .. } => false,
     }
 }
 

@@ -11,7 +11,6 @@
 //! The Kolibrie engine: an RDF store, a SPARQL evaluator, and the streaming, probabilistic and
 //! neural extensions built on them
 
-mod aggregate;
 pub mod database;
 pub(crate) mod error_handler;
 #[cfg(test)]
@@ -36,7 +35,6 @@ pub mod rule_execution;
 pub mod sparql_protocol;
 pub mod stats;
 pub mod streamertail_optimizer;
-pub(crate) mod term_order;
 /// Small helpers: user-defined function wrappers, timestamps, a demo server
 pub mod utils;
 

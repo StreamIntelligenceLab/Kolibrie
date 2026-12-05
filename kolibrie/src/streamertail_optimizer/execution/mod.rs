@@ -12,5 +12,8 @@
 
 pub mod engine;
 pub mod exec_stats;
+mod expressions;
+mod modifiers;
+mod paths;
 
 pub use engine::{DatasetView, ExecutionContext, ExecutionEngine};

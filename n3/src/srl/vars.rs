@@ -57,5 +57,7 @@ pub(crate) fn expr_vars(expr: &Expr, out: &mut BTreeSet<String>) {
             expr_vars(p, out);
             expr_vars(o, out);
         }
+        // SPARQL 1.2 RL has no EXISTS; the pattern's variables are the host engine's
+        Expr::Exists { .. } => {}
     }
 }

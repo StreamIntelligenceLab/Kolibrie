@@ -913,7 +913,10 @@ ML.PREDICT(MODEL "digit_model",
         };
         assert!(matches!(graph_parts[0], GroupGraphPattern::Bgp(_)));
         assert!(matches!(graph_parts[1], GroupGraphPattern::Filter(_)));
-        assert!(matches!(graph_parts[2], GroupGraphPattern::Bind(_)));
+        assert!(matches!(
+            graph_parts[2],
+            GroupGraphPattern::BindExpression { .. }
+        ));
         assert!(matches!(parts[2], GroupGraphPattern::SubQuery(_)));
     }
 
@@ -1234,6 +1237,32 @@ mod sparql11 {
             elements[1],
             GroupGraphPattern::Path(("?s", "(<urn:a>|^<urn:b>)/<urn:c>+", "?x"))
         );
+    }
+
+    #[test]
+    fn a_property_path_reads_as_a_tree() {
+        use crate::parser::parse_property_path;
+        use shared::query::PropertyPath as P;
+        let p = |iri| P::Predicate(iri);
+        assert_eq!(
+            parse_property_path("(<urn:a>|^<urn:b>)/<urn:c>+").unwrap(),
+            P::Sequence(vec![
+                P::Alternative(vec![p("<urn:a>"), P::Inverse(Box::new(p("<urn:b>")))]),
+                P::OneOrMore(Box::new(p("<urn:c>"))),
+            ])
+        );
+        assert_eq!(
+            parse_property_path("!(a|^<urn:b>)").unwrap(),
+            P::Negated(vec![("a", false), ("<urn:b>", true)])
+        );
+        assert_eq!(parse_property_path("!()").unwrap(), P::Negated(Vec::new()));
+        assert_eq!(
+            parse_property_path("^(<urn:a>?)*").unwrap(),
+            P::Inverse(Box::new(P::ZeroOrMore(Box::new(P::ZeroOrOne(Box::new(p(
+                "<urn:a>"
+            )))))))
+        );
+        assert!(parse_property_path("<urn:a> ?x").is_err(), "a trailing variable");
     }
 
     #[test]
