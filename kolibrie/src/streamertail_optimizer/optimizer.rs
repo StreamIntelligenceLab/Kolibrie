@@ -10,8 +10,8 @@
 
 //! [`Streamertail`]: enumerating candidate plans and selecting the cheapest
 
-use super::cost::estimator::Estimate;
-use super::cost::{collect_pattern_variables, CostEstimator};
+use super::cost::estimator::{for_each_pattern_variable, Estimate};
+use super::cost::CostEstimator;
 use super::execution::{DatasetView, ExecutionEngine};
 use super::operators::{LogicalOperator, PhysicalOperator};
 use super::types::{ConditionArithmetic, ConditionExpression};
@@ -148,8 +148,10 @@ impl Streamertail {
     ) -> PhysicalOperator {
         let best = {
             let estimator = self.cost_estimator();
-            let estimates: Vec<Estimate<'_>> =
-                children.iter().map(|child| estimator.estimate(child)).collect();
+            let estimates: Vec<Estimate<'_>> = children
+                .iter()
+                .map(|child| estimator.estimate(child))
+                .collect();
             shapes
                 .iter()
                 .enumerate()
@@ -371,12 +373,25 @@ impl Streamertail {
     ) -> Vec<QuadPattern> {
         let cost_estimator = self.cost_estimator();
 
-        let variables: Vec<HashSet<String>> = patterns
+        // Variables by number, so each step compares numbers rather than hashing names
+        let mut names: Vec<&str> = Vec::new();
+        let variables: Vec<Vec<usize>> = patterns
             .iter()
             .map(|pattern| {
-                let mut set = HashSet::new();
-                collect_pattern_variables(pattern, &mut set);
-                set
+                let mut ids = Vec::new();
+                for_each_pattern_variable(pattern, &mut |name| {
+                    let id = names
+                        .iter()
+                        .position(|known| *known == name)
+                        .unwrap_or_else(|| {
+                            names.push(name);
+                            names.len() - 1
+                        });
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                });
+                ids
             })
             .collect();
         let constants: Vec<usize> = patterns
@@ -389,28 +404,27 @@ impl Streamertail {
             })
             .collect();
 
+        let mut is_bound: Vec<bool> = names.iter().map(|name| bound.contains(*name)).collect();
         let mut remaining: Vec<usize> = (0..patterns.len()).collect();
-        let mut bound: HashSet<String> = bound.clone();
         let mut order: Vec<usize> = Vec::with_capacity(patterns.len());
 
         // With nothing bound no scan is connected, so the first step takes the cheapest of all
         while !remaining.is_empty() {
-            let connected: Vec<usize> = remaining
+            let connected = |index: &usize| variables[*index].iter().any(|&id| is_bound[id]);
+            let any_connected = remaining.iter().any(connected);
+            let next = remaining
                 .iter()
                 .copied()
-                .filter(|&index| !variables[index].is_disjoint(&bound))
-                .collect();
-            let candidates = if connected.is_empty() {
-                &remaining
-            } else {
-                &connected
-            };
-
-            let next = *candidates
-                .iter()
-                .min_by_key(|&&index| {
+                .filter(|index| !any_connected || connected(index))
+                .min_by_key(|&index| {
+                    let given = |name: &str| {
+                        variables[index]
+                            .iter()
+                            .find(|&&id| names[id] == name)
+                            .map_or_else(|| bound.contains(name), |&id| is_bound[id])
+                    };
                     (
-                        cost_estimator.estimate_bound_scan_cardinality(&patterns[index], &bound),
+                        cost_estimator.estimate_scan_given(&patterns[index], given),
                         std::cmp::Reverse(constants[index]),
                         index,
                     )
@@ -418,7 +432,9 @@ impl Streamertail {
                 .expect("candidate list is never empty");
 
             remaining.retain(|&index| index != next);
-            bound.extend(variables[next].iter().cloned());
+            for &id in &variables[next] {
+                is_bound[id] = true;
+            }
             order.push(next);
         }
 
@@ -533,7 +549,9 @@ impl Streamertail {
                     });
                     true
                 }
-                LogicalOperator::Join { left, right } => subjects(left, out) && subjects(right, out),
+                LogicalOperator::Join { left, right } => {
+                    subjects(left, out) && subjects(right, out)
+                }
                 _ => false,
             }
         }
@@ -1311,6 +1329,7 @@ fn collect_term_names(term: &Term, out: &mut HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::streamertail_optimizer::cost::collect_pattern_variables;
     use shared::dataset_index::GraphId;
     use shared::terms::Term;
 
@@ -1625,7 +1644,10 @@ mod tests {
         );
 
         // On its own the pattern starts from the rare type, as a whole query would
-        assert_eq!(scan_order(&optimizer.reorder_logical(pattern.clone()))[0], anchor);
+        assert_eq!(
+            scan_order(&optimizer.reorder_logical(pattern.clone()))[0],
+            anchor
+        );
 
         // Fed the input's solutions, it starts from the scan that looks up their ?x0; starting
         // from the type would read every anchor again for each solution

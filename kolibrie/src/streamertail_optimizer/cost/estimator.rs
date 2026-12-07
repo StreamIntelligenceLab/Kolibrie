@@ -28,25 +28,31 @@ pub fn normalize_variable(variable: &str) -> &str {
 
 /// Adds every variable a pattern can bind, including inside quoted triples
 pub fn collect_pattern_variables(pattern: &QuadPattern, out: &mut HashSet<String>) {
-    fn collect_term(term: &Term, out: &mut HashSet<String>) {
+    for_each_pattern_variable(pattern, &mut |name| {
+        out.insert(name.to_string());
+    });
+}
+
+/// Calls `visit` with every variable a pattern can bind, including inside quoted triples, named
+/// without its `?`; a variable written twice is visited twice
+pub fn for_each_pattern_variable<'p>(pattern: &'p QuadPattern, visit: &mut impl FnMut(&'p str)) {
+    fn visit_term<'p>(term: &'p Term, visit: &mut impl FnMut(&'p str)) {
         match term {
-            Term::Variable(name) => {
-                out.insert(normalize_variable(name).to_string());
-            }
+            Term::Variable(name) => visit(normalize_variable(name)),
             Term::QuotedTriple(inner) => {
-                collect_term(&inner.0, out);
-                collect_term(&inner.1, out);
-                collect_term(&inner.2, out);
+                visit_term(&inner.0, visit);
+                visit_term(&inner.1, visit);
+                visit_term(&inner.2, visit);
             }
             Term::Constant(_) => {}
         }
     }
 
-    collect_term(&pattern.subject, out);
-    collect_term(&pattern.predicate, out);
-    collect_term(&pattern.object, out);
+    visit_term(&pattern.subject, visit);
+    visit_term(&pattern.predicate, visit);
+    visit_term(&pattern.object, visit);
     if let GraphTerm::Variable(graph) = &pattern.graph {
-        out.insert(normalize_variable(graph).to_string());
+        visit(normalize_variable(graph));
     }
 }
 
@@ -110,7 +116,11 @@ impl<'p> Estimate<'p> {
 }
 
 /// Records `domain` for `variable`, keeping the smallest a variable is known to have
-fn add_domain<'p>(domains: &mut Vec<(&'p str, Option<u64>)>, variable: &'p str, domain: Option<u64>) {
+fn add_domain<'p>(
+    domains: &mut Vec<(&'p str, Option<u64>)>,
+    variable: &'p str,
+    domain: Option<u64>,
+) {
     match domains.iter_mut().find(|(name, _)| *name == variable) {
         Some((_, known)) => {
             *known = match (*known, domain) {
@@ -330,10 +340,9 @@ impl<'a> CostEstimator<'a> {
                     probe_width: 4,
                 }
             }
-            PhysicalOperator::Union { .. } => opaque(
-                total(|child| child.cost),
-                total(|child| child.rows),
-            ),
+            PhysicalOperator::Union { .. } => {
+                opaque(total(|child| child.cost), total(|child| child.rows))
+            }
             // Estimated by `graph_estimate`, which scopes its input; given its input's estimate
             // here, it passes it on
             PhysicalOperator::Graph { .. } => children[0].clone(),
@@ -437,14 +446,13 @@ impl<'a> CostEstimator<'a> {
                             .saturating_add(left.rows.saturating_mul(per_left_row))
                             .saturating_add(rows.saturating_mul(C::COST_PER_ROW_JOIN))
                     }
-                    PhysicalOperator::NestedLoopJoin { .. } => left
-                        .cost
-                        .saturating_add(right.cost)
-                        .saturating_add(
+                    PhysicalOperator::NestedLoopJoin { .. } => {
+                        left.cost.saturating_add(right.cost).saturating_add(
                             left.rows
                                 .saturating_mul(right.rows)
                                 .saturating_mul(C::COST_PER_ROW_NESTED_LOOP),
-                        ),
+                        )
+                    }
                     _ => left
                         .cost
                         .saturating_add(right.cost)
@@ -636,7 +644,10 @@ impl<'a> CostEstimator<'a> {
                 continue;
             };
             shared = true;
-            let domain = match (capped(left_domain, left.rows), capped(right_domain, right.rows)) {
+            let domain = match (
+                capped(left_domain, left.rows),
+                capped(right_domain, right.rows),
+            ) {
                 (Some(left), Some(right)) => Some(left.max(right)),
                 (Some(only), None) | (None, Some(only)) => Some(only),
                 (None, None) => None,
@@ -687,8 +698,13 @@ impl<'a> CostEstimator<'a> {
     }
 
     /// Estimates the cardinality of a triple pattern
-    pub fn estimate_cardinality(&self, pattern: &TriplePattern) -> u64 {
-        match pattern {
+    pub fn estimate_cardinality(&self, (subject, predicate, object): &TriplePattern) -> u64 {
+        self.estimate_terms_cardinality(subject, predicate, object)
+    }
+
+    /// [`Self::estimate_cardinality`] of the pattern with these terms, which it only reads
+    fn estimate_terms_cardinality(&self, subject: &Term, predicate: &Term, object: &Term) -> u64 {
+        match (subject, predicate, object) {
             (Term::Constant(_), Term::Constant(_), Term::Constant(_)) => 1,
 
             (Term::Constant(s), Term::Constant(p), Term::Variable(_)) => self
@@ -724,7 +740,7 @@ impl<'a> CostEstimator<'a> {
             (Term::Variable(_), Term::Variable(_), Term::Variable(_)) => self.stats.total_triples,
 
             _ => {
-                let bound = [&pattern.0, &pattern.1, &pattern.2]
+                let bound = [subject, predicate, object]
                     .iter()
                     .filter(|t| matches!(t, Term::Constant(_)))
                     .count();
@@ -746,6 +762,16 @@ impl<'a> CostEstimator<'a> {
         pattern: &QuadPattern,
         bound: &HashSet<String>,
     ) -> u64 {
+        self.estimate_scan_given(pattern, |name| bound.contains(name))
+    }
+
+    /// [`Self::estimate_bound_scan_cardinality`], with `is_bound` saying whether a variable,
+    /// named without its `?`, is bound
+    pub fn estimate_scan_given(
+        &self,
+        pattern: &QuadPattern,
+        is_bound: impl Fn(&str) -> bool,
+    ) -> u64 {
         let base = self.estimate_quad_cardinality(pattern);
         if base == 0 {
             return 0;
@@ -755,7 +781,7 @@ impl<'a> CostEstimator<'a> {
             Term::Constant(predicate) => Some(*predicate),
             _ => None,
         };
-        let is_bound = |term: &Term| matches!(term, Term::Variable(name) if bound.contains(normalize_variable(name)));
+        let is_bound = |term: &Term| matches!(term, Term::Variable(name) if is_bound(normalize_variable(name)));
 
         let mut divisor: u64 = 1;
         if is_bound(&pattern.subject) {
@@ -785,8 +811,8 @@ impl<'a> CostEstimator<'a> {
             return 0;
         }
 
-        let triple = Self::quad_triple(pattern);
-        self.estimate_cardinality(&triple).min(graph_cardinality)
+        self.estimate_terms_cardinality(&pattern.subject, &pattern.predicate, &pattern.object)
+            .min(graph_cardinality)
     }
 
     fn graph_term_cardinality(&self, graph: &GraphTerm) -> u64 {
@@ -854,14 +880,6 @@ impl<'a> CostEstimator<'a> {
     /// Whether a fixed named graph exists and is visible in this query dataset
     pub fn fixed_graph_is_visible(&self, graph: u32) -> bool {
         self.graph_is_visible_and_exists(GraphId::Named(graph))
-    }
-
-    fn quad_triple(pattern: &QuadPattern) -> TriplePattern {
-        (
-            pattern.subject.clone(),
-            pattern.predicate.clone(),
-            pattern.object.clone(),
-        )
     }
 
     /// Estimates the selectivity of a condition
@@ -1157,7 +1175,6 @@ impl<'a> CostEstimator<'a> {
             graph: pattern.graph.clone(),
         }
     }
-
 }
 
 #[cfg(test)]

@@ -122,15 +122,15 @@ impl Template {
                 .transpose()?;
             for (subject, predicate, object) in expand_blank_nodes(&triples) {
                 let predicate = if predicate.trim() == "a" {
-                    RDF_TYPE.to_string()
+                    RDF_TYPE
                 } else {
-                    predicate
+                    &predicate
                 };
                 patterns.push((
                     graph.clone(),
                     [
                         slot(&subject, translator, schema, &mut blanks)?,
-                        slot(&predicate, translator, schema, &mut blanks)?,
+                        slot(predicate, translator, schema, &mut blanks)?,
                         slot(&object, translator, schema, &mut blanks)?,
                     ],
                 ));

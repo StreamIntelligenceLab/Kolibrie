@@ -43,6 +43,9 @@ use std::collections::{HashMap, HashSet};
 const RDF_FIRST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>";
 const RDF_REST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>";
 const RDF_NIL: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>";
+
+/// A triple with its blank nodes made variables, borrowing the query's text where it can
+type ExpandedTriple<'a> = (Cow<'a, str>, Cow<'a, str>, Cow<'a, str>);
 const RDF_TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
 
 /// Why `SERVICE` without `SILENT` is refused
@@ -259,11 +262,7 @@ impl<'q, 'd> Translator<'q, 'd> {
     }
 
     /// Triples whose blank nodes are already variables, joined
-    fn scans(
-        &mut self,
-        triples: Vec<(String, String, String)>,
-        graph: &GraphTerm,
-    ) -> LogicalOperator {
+    fn scans(&mut self, triples: Vec<ExpandedTriple<'_>>, graph: &GraphTerm) -> LogicalOperator {
         let mut plan = LogicalOperator::unit();
         for (subject, predicate, object) in triples {
             let triple = self.triple((&subject, &predicate, &object));
@@ -953,34 +952,36 @@ fn is_collection(node: &str) -> bool {
 
 /// The triples of a basic graph pattern with each blank node a variable and each collection
 /// its cells
-pub(crate) fn expand_blank_nodes(triples: &[LexicalTriplePattern<'_>]) -> Vec<(String, String, String)> {
+pub(crate) fn expand_blank_nodes<'a>(
+    triples: &[LexicalTriplePattern<'a>],
+) -> Vec<ExpandedTriple<'a>> {
     let mut expanded = Vec::with_capacity(triples.len());
     let mut collections_done: HashSet<usize> = HashSet::new();
     for &(subject, predicate, object) in triples {
         let subject = node(subject, &mut expanded, &mut collections_done);
         let object = node(object, &mut expanded, &mut collections_done);
-        expanded.push((subject, predicate.to_string(), object));
+        expanded.push((subject, Cow::Borrowed(predicate), object));
     }
     expanded
 }
 
 /// The term a node stands for, adding the triples of a collection's cells the first time the
 /// collection is met
-fn node(
-    text: &str,
-    out: &mut Vec<(String, String, String)>,
+fn node<'a>(
+    text: &'a str,
+    out: &mut Vec<ExpandedTriple<'a>>,
     collections_done: &mut HashSet<usize>,
-) -> String {
+) -> Cow<'a, str> {
     let text = text.trim();
     if let Some(variable) = blank_variable(text) {
-        return variable;
+        return Cow::Owned(variable);
     }
     if text.starts_with('(') {
         if !is_collection(text) {
-            return RDF_NIL.to_string();
+            return Cow::Borrowed(RDF_NIL);
         }
         let key = text.as_ptr() as usize;
-        let cell = |index: usize| format!("?_:({key:x}.{index})");
+        let cell = |index: usize| Cow::Owned(format!("?_:({key:x}.{index})"));
         if collections_done.insert(key) {
             let members = crate::parser::collection_members(text);
             for (index, member) in members.iter().enumerate() {
@@ -988,15 +989,15 @@ fn node(
                 let rest = if index + 1 < members.len() {
                     cell(index + 1)
                 } else {
-                    RDF_NIL.to_string()
+                    Cow::Borrowed(RDF_NIL)
                 };
-                out.push((cell(index), RDF_FIRST.to_string(), first));
-                out.push((cell(index), RDF_REST.to_string(), rest));
+                out.push((cell(index), Cow::Borrowed(RDF_FIRST), first));
+                out.push((cell(index), Cow::Borrowed(RDF_REST), rest));
             }
         }
         return cell(0);
     }
-    text.to_string()
+    Cow::Borrowed(text)
 }
 
 #[cfg(test)]
@@ -1027,7 +1028,7 @@ mod tests {
         assert_eq!(expanded.len(), 6, "{expanded:?}");
         assert_eq!(
             expanded[0],
-            (head.clone(), RDF_FIRST.to_string(), "1".to_string())
+            (head.clone(), Cow::Borrowed(RDF_FIRST), Cow::Borrowed("1"))
         );
         assert_eq!(expanded[2].2, "?x");
         assert_eq!(expanded[3].2, RDF_NIL);

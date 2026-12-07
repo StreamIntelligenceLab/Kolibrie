@@ -394,10 +394,16 @@ pub(super) fn sparql_primary_expression(input: &str) -> IResult<&str, SparqlExpr
             },
         ));
     }
-    match sparql_call_expression(start) {
-        Ok(parsed) => return Ok(parsed),
-        Err(nom::Err::Error(_)) => {}
-        Err(error) => return Err(error),
+    // A call starts with a name or an IRI, so a variable, string or number skips the ~60
+    // keyword attempts
+    let may_be_call = !start.starts_with(['?', '$', '"', '\'', '.', '+', '-'])
+        && !start.starts_with(|character: char| character.is_ascii_digit());
+    if may_be_call {
+        match sparql_call_expression(start) {
+            Ok(parsed) => return Ok(parsed),
+            Err(nom::Err::Error(_)) => {}
+            Err(error) => return Err(error),
+        }
     }
     alt((
         sparql_variable,
@@ -493,6 +499,10 @@ pub(super) fn sparql_match_keyword(
 ) -> Option<(&str, &str, &'static str)> {
     let start = sparql_skip_ws(input);
     names.into_iter().find_map(|name| {
+        let head = start.as_bytes().get(..name.len())?;
+        if !head.eq_ignore_ascii_case(name.as_bytes()) {
+            return None;
+        }
         sparql_keyword(start, name)
             .ok()
             .map(|(remaining, written)| (remaining, written, name))

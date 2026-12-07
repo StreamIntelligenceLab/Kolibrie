@@ -57,7 +57,7 @@ pub(super) fn sparql_graph_node<'a>(
         if let Ok(parsed) = sparql_anon(start) {
             return Ok(parsed);
         }
-        let (remaining, pairs) = sparql_property_list(after_open, paths, out)?;
+        let (remaining, pairs) = sparql_property_list(after_open, paths, None, out)?;
         let Some(remaining) = sparql_skip_ws(remaining).strip_prefix(']') else {
             return sparql_error(remaining, nom::error::ErrorKind::Char);
         };
@@ -126,9 +126,12 @@ pub(super) fn sparql_verb(input: &str, paths: bool) -> IResult<&str, (&str, bool
 }
 
 /// `PropertyListNotEmpty`: verb–object-list pairs separated by `;`, with `,` object lists
+///
+/// With a `subject`, its triples go straight to `out` and no pairs are returned.
 pub(super) fn sparql_property_list<'a>(
     input: &'a str,
     paths: bool,
+    subject: Option<&'a str>,
     out: &mut SparqlTriples<'a>,
 ) -> IResult<&'a str, Vec<(&'a str, &'a str, bool)>> {
     let (mut input, (mut verb, mut is_path)) = sparql_verb(input, paths)?;
@@ -136,7 +139,10 @@ pub(super) fn sparql_property_list<'a>(
     loop {
         loop {
             let (remaining, object) = sparql_graph_node(input, paths, out)?;
-            pairs.push((verb, object, is_path));
+            match subject {
+                Some(subject) => out.push((subject, verb, object), is_path),
+                None => pairs.push((verb, object, is_path)),
+            }
             input = remaining;
             match sparql_skip_ws(input).strip_prefix(',') {
                 Some(remaining) => input = remaining,
@@ -187,19 +193,21 @@ pub(super) fn sparql_triples_same_subject_inner<'a>(
     node_subject: bool,
     out: &mut SparqlTriples<'a>,
 ) -> IResult<&'a str, ()> {
-    let (remaining, subject) = if node_subject {
-        sparql_graph_node(start, paths, out)?
-    } else {
-        sparql_var_or_term(start)?
-    };
-    match sparql_property_list(remaining, paths, out) {
+    if !node_subject {
+        // The caller drops what was pushed if this fails
+        let (remaining, subject) = sparql_var_or_term(start)?;
+        let (remaining, _) = sparql_property_list(remaining, paths, Some(subject), out)?;
+        return Ok((remaining, ()));
+    }
+    let (remaining, subject) = sparql_graph_node(start, paths, out)?;
+    match sparql_property_list(remaining, paths, None, out) {
         Ok((remaining, pairs)) => {
             for (verb, object, is_path) in pairs {
                 out.push((subject, verb, object), is_path);
             }
             Ok((remaining, ()))
         }
-        Err(nom::Err::Error(error)) if node_subject => {
+        Err(nom::Err::Error(error)) => {
             if sparql_verb(remaining, paths).is_ok() {
                 return Err(nom::Err::Error(error));
             }
@@ -231,6 +239,9 @@ pub(crate) fn parse_property_path(text: &str) -> Result<PropertyPath<'_>, String
 /// `PathAlternative`: sequences separated by `|`
 pub(super) fn sparql_path_tree(input: &str) -> IResult<&str, PropertyPath<'_>> {
     let (mut remaining, first) = sparql_path_sequence(input)?;
+    if !sparql_skip_ws(remaining).starts_with('|') {
+        return Ok((remaining, first));
+    }
     let mut alternatives = vec![first];
     while let Some(after_bar) = sparql_skip_ws(remaining).strip_prefix('|') {
         let (next, path) = sparql_path_sequence(after_bar)?;
@@ -258,6 +269,9 @@ fn single_or<'a>(
 /// `PathSequence`: elements separated by `/`
 pub(super) fn sparql_path_sequence(input: &str) -> IResult<&str, PropertyPath<'_>> {
     let (mut remaining, first) = sparql_path_elt_or_inverse(input)?;
+    if !sparql_skip_ws(remaining).starts_with('/') {
+        return Ok((remaining, first));
+    }
     let mut steps = vec![first];
     while let Some(after_slash) = sparql_skip_ws(remaining).strip_prefix('/') {
         let (next, path) = sparql_path_elt_or_inverse(after_slash)?;
