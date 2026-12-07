@@ -935,7 +935,8 @@ The same engine is available in four other places:
   `POST /srl/reason` takes `rules`, `data`, `strategy` and `proof`, and returns the
   inference graph and its strata.
 - **Playground:** a SPARQL RL rule tab.
-- **Python:** `KolibrieDB.materialize_srl(rule_set, strategy="spec")`.
+- **Python:** `KolibrieDB.materialize_srl(rule_set, strategy="spec", graph=None)`, with
+  `graph` naming a named graph to run on.
 
 ### Keeping inferences up to date
 

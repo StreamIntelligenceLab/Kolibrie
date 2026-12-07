@@ -13,6 +13,7 @@ Added
 - `KolibrieDB::parse_trig` and `try_parse_trig` load TriG into the default and named graphs, and `generate_trig` writes every graph as TriG; `n3::parse_trig_dataset` reads TriG as a dataset rather than as N3 formulas
 - The Python `KolibrieDB` reads named graphs: `parse_trig` loads TriG and raises `ValueError` for malformed text, `load_nquads` loads N-Quads, `load_file` takes `.trig` and `.nq` files, and `to_trig` writes every graph as TriG
 - `KolibrieDB::materialize_srl_rules_in_graph` runs a SPARQL 1.2 RL rule set on one named graph: the rules read only that graph and what they infer is added to it
+- The Python `KolibrieDB.materialize_srl` takes `graph=` to run a rule set on a named graph
 Fixed
 - `KolibrieDB::generate_turtle`, `generate_ntriples` and `generate_nquads` write the terms inside a quoted triple in N-Triples syntax, so their output can be read back, and the skolemised variants also replace blank nodes inside quoted triples
 - A syntax error from `KolibrieDB::try_parse_turtle` or `try_parse_trig` gives its byte offset in the text passed in; it counted the prefixes the store already knew as well

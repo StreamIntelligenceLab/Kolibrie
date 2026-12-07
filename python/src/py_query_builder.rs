@@ -224,9 +224,16 @@ impl PyKolibrieDB {
     }
 
     /// Adds what a SPARQL 1.2 RL rule set infers to the default graph and returns how many
-    /// triples were new; `strategy` is `"spec"` (the default) or `"chains"`
-    #[pyo3(signature = (rule_set, strategy = "spec"))]
-    fn materialize_srl(&self, rule_set: &str, strategy: &str) -> PyResult<usize> {
+    /// triples were new; `strategy` is `"spec"` (the default) or `"chains"`. With `graph`, the
+    /// IRI of a named graph, the rules read only that graph and add what they infer to it;
+    /// raises `ValueError` when the store has no such graph
+    #[pyo3(signature = (rule_set, strategy = "spec", graph = None))]
+    fn materialize_srl(
+        &self,
+        rule_set: &str,
+        strategy: &str,
+        graph: Option<&str>,
+    ) -> PyResult<usize> {
         let stratification = match strategy {
             "spec" => n3::srl::Stratification::Spec,
             "chains" => n3::srl::Stratification::Chains,
@@ -239,8 +246,11 @@ impl PyKolibrieDB {
         let set = n3::srl::parse_ruleset(rule_set, None)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let mut db = locked(&self.db, "database")?;
-        db.materialize_srl_rules(&set, stratification)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+        match graph {
+            Some(graph) => db.materialize_srl_rules_in_graph(&set, stratification, graph),
+            None => db.materialize_srl_rules(&set, stratification),
+        }
+        .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     /// Keeps what a rule set entails in the default graph up to date as triples are added and
