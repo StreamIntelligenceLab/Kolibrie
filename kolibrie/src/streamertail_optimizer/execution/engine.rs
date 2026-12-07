@@ -153,22 +153,13 @@ mod tests {
         let expected: usize = left
             .cells()
             .iter()
-            .map(|l| {
-                unbound_rights
-                    + right
-                        .cells()
-                        .iter()
-                        .filter(|r| r[0] == l[0])
-                        .count()
-            })
+            .map(|l| unbound_rights + right.cells().iter().filter(|r| r[0] == l[0]).count())
             .sum();
         assert_eq!(joined.len(), expected);
 
         // MINUS: an unbound shared variable removes nothing
-        let bound_right = Bindings::from_parts(
-            right.schema().to_vec(),
-            vec![vec![5, 0], vec![UNBOUND, 1]],
-        );
+        let bound_right =
+            Bindings::from_parts(right.schema().to_vec(), vec![vec![5, 0], vec![UNBOUND, 1]]);
         let kept = ExecutionEngine::hash_minus(left.clone(), bound_right);
         assert_eq!(
             kept.len(),

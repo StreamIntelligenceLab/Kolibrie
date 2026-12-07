@@ -137,12 +137,12 @@ fn describe_gives_each_resource_and_its_blank_nodes() {
         "a described IRI's own description is not followed"
     );
 
-    let named = graph(
-        &mut database,
-        "DESCRIBE ?p WHERE { ?p <urn:name> \"Bea\" }",
-    );
+    let named = graph(&mut database, "DESCRIBE ?p WHERE { ?p <urn:name> \"Bea\" }");
     assert_eq!(named.len(), 2, "{named:?}");
-    let both = graph(&mut database, "DESCRIBE * WHERE { <urn:ann> <urn:knows> ?p }");
+    let both = graph(
+        &mut database,
+        "DESCRIBE * WHERE { <urn:ann> <urn:knows> ?p }",
+    );
     assert_eq!(both, named);
     assert!(graph(&mut database, "DESCRIBE <urn:nobody>").is_empty());
 }
@@ -176,7 +176,10 @@ fn solutions_are_written_in_each_results_format() {
         serde_json::from_str(&answer.write(ResultFormat::Json).unwrap()).unwrap();
     assert_eq!(json["head"]["vars"], serde_json::json!(["s", "n", "a"]));
     let bindings = &json["results"]["bindings"];
-    assert_eq!(bindings[0]["s"], serde_json::json!({"type": "uri", "value": "urn:ann"}));
+    assert_eq!(
+        bindings[0]["s"],
+        serde_json::json!({"type": "uri", "value": "urn:ann"})
+    );
     assert_eq!(
         bindings[0]["n"],
         serde_json::json!({"type": "literal", "value": "Ann"})
@@ -193,11 +196,12 @@ fn solutions_are_written_in_each_results_format() {
 
     let xml = answer.write(ResultFormat::Xml).unwrap();
     assert!(xml.contains("<variable name=\"a\"/>"), "{xml}");
-    assert!(xml.contains("<binding name=\"s\"><uri>urn:ann</uri></binding>"), "{xml}");
     assert!(
-        xml.contains(
-            "<literal datatype=\"http://www.w3.org/2001/XMLSchema#integer\">30</literal>"
-        ),
+        xml.contains("<binding name=\"s\"><uri>urn:ann</uri></binding>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<literal datatype=\"http://www.w3.org/2001/XMLSchema#integer\">30</literal>"),
         "{xml}"
     );
 
@@ -255,7 +259,10 @@ fn the_protocol_answers_in_the_format_the_client_accepts() {
         ),
     );
     assert!(ask.starts_with("HTTP/1.1 200 OK"), "{ask}");
-    assert!(ask.contains("Content-Type: application/sparql-results+json\r\n"), "{ask}");
+    assert!(
+        ask.contains("Content-Type: application/sparql-results+json\r\n"),
+        "{ask}"
+    );
     assert!(ask.ends_with(r#"{"head":{},"boolean":true}"#), "{ask}");
 
     let plain = answer(&mut database, &post(None, "ASK { ?s <urn:nothing> ?o }"));
@@ -265,11 +272,20 @@ fn the_protocol_answers_in_the_format_the_client_accepts() {
     let construct = "CONSTRUCT WHERE { ?s <urn:knows> ?o }";
     let turtle = answer(&mut database, &post(Some("text/turtle"), construct));
     assert!(turtle.contains("Content-Type: text/turtle\r\n"), "{turtle}");
-    assert!(turtle.ends_with("<urn:ann> <urn:knows> <urn:bea> .\n"), "{turtle}");
+    assert!(
+        turtle.ends_with("<urn:ann> <urn:knows> <urn:bea> .\n"),
+        "{turtle}"
+    );
 
     let refused = answer(&mut database, &post(Some("text/csv"), construct));
-    assert!(refused.starts_with("HTTP/1.1 406 Not Acceptable"), "{refused}");
-    assert!(refused.contains("text/turtle"), "names what it offers: {refused}");
+    assert!(
+        refused.starts_with("HTTP/1.1 406 Not Acceptable"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("text/turtle"),
+        "names what it offers: {refused}"
+    );
 
     let select = answer(
         &mut database,

@@ -950,6 +950,34 @@ fn is_collection(node: &str) -> bool {
     node.starts_with('(') && node[1..].trim_start() != ")"
 }
 
+/// The triple patterns written anywhere in `pattern`, sub-selects and `OPTIONAL`s included
+pub(crate) fn collect_triple_patterns<'a>(
+    pattern: &'a GroupGraphPattern<'a>,
+    output: &mut Vec<(&'a str, &'a str, &'a str)>,
+) {
+    match pattern {
+        GroupGraphPattern::Bgp(patterns) => output.extend(patterns.iter().copied()),
+        GroupGraphPattern::Join(patterns) | GroupGraphPattern::Union(patterns) => {
+            for pattern in patterns {
+                collect_triple_patterns(pattern, output);
+            }
+        }
+        GroupGraphPattern::Graph { pattern, .. }
+        | GroupGraphPattern::Optional(pattern)
+        | GroupGraphPattern::Minus(pattern)
+        | GroupGraphPattern::Service { pattern, .. } => collect_triple_patterns(pattern, output),
+        GroupGraphPattern::SubQuery(subquery) => {
+            collect_triple_patterns(&subquery.query.pattern, output)
+        }
+        GroupGraphPattern::Unit
+        | GroupGraphPattern::Filter(_)
+        | GroupGraphPattern::Bind(_)
+        | GroupGraphPattern::BindExpression { .. }
+        | GroupGraphPattern::Path(_)
+        | GroupGraphPattern::Values(_) => {}
+    }
+}
+
 /// The triples of a basic graph pattern with each blank node a variable and each collection
 /// its cells
 pub(crate) fn expand_blank_nodes<'a>(

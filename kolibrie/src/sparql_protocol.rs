@@ -152,9 +152,7 @@ fn plain_text(results: &QueryResults) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         QueryResults::Boolean(answer) => answer.to_string(),
-        QueryResults::Graph(_) => results
-            .write(ResultFormat::NTriples)
-            .unwrap_or_default(),
+        QueryResults::Graph(_) => results.write(ResultFormat::NTriples).unwrap_or_default(),
     }
 }
 

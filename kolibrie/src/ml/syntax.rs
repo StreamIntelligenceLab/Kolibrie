@@ -101,3 +101,28 @@ fn collect_neural_input_patterns<'a>(
         | GroupGraphPattern::Values(_) => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lower_ml_predict_alias_test() {
+        let predict_input = r#"
+            ML.PREDICT(MODEL "fraud_predictor",
+                INPUT {
+                    SELECT ?tx ?amt WHERE {
+                        ?tx ex:amount ?amt .
+                    }
+                },
+                OUTPUT ?score
+            )
+        "#;
+        let (_, combined) = parse_combined_query(predict_input).unwrap();
+        let predict_clause = combined.ml_predict.expect("a top-level ML.PREDICT");
+        let relation_decl = lower_ml_predict_alias(&predict_clause).unwrap();
+        assert_eq!(relation_decl.model_name, "fraud_predictor");
+        assert_eq!(relation_decl.predicate, "?score");
+        assert_eq!(relation_decl.input_patterns.len(), 1);
+    }
+}

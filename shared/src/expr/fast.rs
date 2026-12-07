@@ -318,7 +318,12 @@ mod tests {
         use super::super::eval::{evaluate, Context, NoHost};
         use std::collections::HashMap;
         let variables = vec!["v".to_string()];
-        let ten = || Box::new(Expr::Const(Node::typed("10", super::super::node::XSD_INTEGER)));
+        let ten = || {
+            Box::new(Expr::Const(Node::typed(
+                "10",
+                super::super::node::XSD_INTEGER,
+            )))
+        };
         let var = || Box::new(Expr::Var("v".to_string()));
         let spellings = [
             "40000",
@@ -341,7 +346,10 @@ mod tests {
             BinaryOp::Eq,
             BinaryOp::NotEq,
         ] {
-            for expr in [Expr::Binary(op, var(), ten()), Expr::Binary(op, ten(), var())] {
+            for expr in [
+                Expr::Binary(op, var(), ten()),
+                Expr::Binary(op, ten(), var()),
+            ] {
                 let fast = Fast::compile(&expr, &variables).expect("a comparison with a number");
                 for spelling in spellings {
                     let Some(decided) = fast.evaluate(&Row(vec![Some(spelling.to_string())]))
@@ -367,7 +375,10 @@ mod tests {
         }
         let lt = Fast::compile(&Expr::Binary(BinaryOp::Lt, var(), ten()), &variables).unwrap();
         for spelling in ["40000", "\"chat\"@fr", "http://example.org/x", "_:b0"] {
-            assert_eq!(lt.evaluate(&Row(vec![Some(spelling.to_string())])), Some(Err(Error)));
+            assert_eq!(
+                lt.evaluate(&Row(vec![Some(spelling.to_string())])),
+                Some(Err(Error))
+            );
         }
         let typed_string = format!("\"4\"^^<{XSD}string>");
         assert_eq!(lt.evaluate(&Row(vec![Some(typed_string)])), None);

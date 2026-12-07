@@ -16,9 +16,9 @@ pub mod condition;
 pub mod dataset_index;
 /// Interning RDF terms to `u32` ids, and back
 pub mod dictionary;
-pub mod expr;
 /// Incremental maintenance of Sentential Decision Diagrams
 pub mod diff_sdd;
+pub mod expr;
 pub mod hybrid;
 /// A fast hasher for keys made of dictionary ids
 pub mod id_hash;

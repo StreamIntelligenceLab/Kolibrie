@@ -14,7 +14,8 @@ use super::term::ResultTerm;
 use super::Solutions;
 use std::fmt::Write;
 
-const HEADER: &str = "<?xml version=\"1.0\"?>\n<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\">\n";
+const HEADER: &str =
+    "<?xml version=\"1.0\"?>\n<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\">\n";
 
 pub(super) fn solutions(solutions: &Solutions) -> String {
     let mut out = String::from(HEADER);

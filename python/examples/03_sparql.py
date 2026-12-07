@@ -72,11 +72,13 @@ def aggregating_and_ordering():
     heading("Aggregates and ORDER BY")
     database = people()
 
-    for expression, expected in [("COUNT(?s)", "3"), ("SUM(?age)", "58"), ("MIN(?age)", None)]:
+    # An aggregate answers with a typed literal, such as "3"^^xsd:integer for COUNT
+    for expression, expected in [("COUNT(?s)", 3.0), ("SUM(?age)", 58.0), ("MIN(?age)", None)]:
         rows = database.exec_query(f"SELECT {expression} WHERE {{ ?s <urn:age> ?age }}")
         print(f"  {expression:12} {rows}")
         if expected is not None:
-            assert rows == [[expected]], rows
+            values = [[kolibrie.numeric_value(value) for value in row] for row in rows]
+            assert values == [[expected]], rows
 
     ordered = [
         kolibrie.numeric_value(age)
@@ -119,7 +121,8 @@ def updating():
     database = people()
 
     database.update(f'INSERT DATA {{ <urn:dave> <urn:age> "44"^^<{XSD_INTEGER}> }}')
-    assert database.exec_query("SELECT SUM(?age) WHERE { ?s <urn:age> ?age }") == [["102"]]
+    ((total,),) = database.exec_query("SELECT SUM(?age) WHERE { ?s <urn:age> ?age }")
+    assert kolibrie.numeric_value(total) == 102.0, total
     print("  after INSERT, SUM(?age) = 102")
 
     database.update("DELETE DATA { <urn:alice> <urn:knows> <urn:bob> }")

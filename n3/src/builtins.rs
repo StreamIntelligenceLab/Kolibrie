@@ -876,8 +876,7 @@ impl Builtin {
 /// number reads as that number, as Kolibrie stores numbers given as text
 fn spelled_node(spelling: &str) -> Node {
     if let Some(literal) = shared::rdf_term::read_literal(spelling) {
-        if literal.datatype.is_none() && literal.language.is_none() && !spelling.starts_with('"')
-        {
+        if literal.datatype.is_none() && literal.language.is_none() && !spelling.starts_with('"') {
             if let Some(typed) = shared::rdf_term::bare_literal(&literal.lexical)
                 .and_then(|typed| shared::rdf_term::read_literal(&typed))
             {
@@ -953,10 +952,7 @@ pub fn evaluate_ground(
                 items.iter().all(|n| n.integer),
             ),
         },
-        Builtin::Difference
-        | Builtin::Quotient
-        | Builtin::IntegerQuotient
-        | Builtin::Remainder => {
+        Builtin::Difference | Builtin::Quotient | Builtin::IntegerQuotient | Builtin::Remainder => {
             let [a, b] = items.as_slice() else {
                 return BuiltinOutcome::Fails;
             };
@@ -1020,7 +1016,11 @@ mod ground_tests {
         let (three, five) = (int(3), int(5));
         let sum = format!("{MATH}sum");
         assert_eq!(
-            evaluate_ground(&sum, &[&three, &five], Some("\"8.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>")),
+            evaluate_ground(
+                &sum,
+                &[&three, &five],
+                Some("\"8.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>")
+            ),
             BuiltinOutcome::Holds
         );
         assert_eq!(

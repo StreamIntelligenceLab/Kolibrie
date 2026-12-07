@@ -212,9 +212,9 @@ impl PyKolibrieDB {
                 dict.set_item("rows", rows)?;
                 dict.into_any()
             }
-            QueryResults::Boolean(answer) => pyo3::types::PyBool::new(py, answer)
-                .to_owned()
-                .into_any(),
+            QueryResults::Boolean(answer) => {
+                pyo3::types::PyBool::new(py, answer).to_owned().into_any()
+            }
             QueryResults::Graph(triples) => triples
                 .into_iter()
                 .map(|triple| (triple.subject, triple.predicate, triple.object))

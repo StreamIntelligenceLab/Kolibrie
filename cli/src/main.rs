@@ -62,9 +62,9 @@ fn main() {
     database.parse_rdf_from_file(&args.file);
 
     let format = match args.format.as_deref() {
-        Some(name) => Some(
-            result_format(name).unwrap_or_else(|| fail(format!("unknown format '{name}'"))),
-        ),
+        Some(name) => {
+            Some(result_format(name).unwrap_or_else(|| fail(format!("unknown format '{name}'"))))
+        }
         None => None,
     };
     let results = execute_query_results(&args.query, &mut database).unwrap_or_else(|e| fail(e));

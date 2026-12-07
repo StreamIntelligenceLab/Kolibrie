@@ -12,7 +12,6 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::ml::neural_relations::lower_ml_predict_alias;
     use crate::parser::bodies::kolibrie_triples_statement;
     use crate::parser::expressions::{sparql_bind_clause, sparql_filter_clause};
     use crate::parser::lexer::{identifier, sparql_variable};
@@ -20,6 +19,7 @@ mod tests {
         parse_ml_predict, parse_model_decl, parse_neural_relation_decl,
         parse_train_neural_relation_decl,
     };
+    use crate::parser::parse_combined_query;
     use crate::parser::patterns::sparql_values_clause;
     use crate::parser::query_forms::{
         sparql_group_conditions, sparql_limit_clause, sparql_order_by_clause,
@@ -29,7 +29,6 @@ mod tests {
     use crate::parser::rule::parse_rule;
     use crate::parser::terms::{kolibrie_predicate, sparql_iri_content};
     use crate::parser::{parse_arithmetic_expression, parse_combined_query_with_options};
-    use crate::prelude::*;
     use shared::hybrid::ThresholdPolicyKind;
     use shared::query::{
         FilterExpression, GroupGraphPattern, ModelArch, NeuralOutputKind, SelectQuery,
@@ -647,25 +646,6 @@ ML.PREDICT(MODEL "digit_model",
             .expect("top-level ML.PREDICT should be parsed");
         assert_eq!(ml_predict.model, "digit_model");
         assert_eq!(ml_predict.output, "?label");
-    }
-
-    #[test]
-    fn lower_ml_predict_alias_test() {
-        let predict_input = r#"
-            ML.PREDICT(MODEL "fraud_predictor",
-                INPUT {
-                    SELECT ?tx ?amt WHERE {
-                        ?tx ex:amount ?amt .
-                    }
-                },
-                OUTPUT ?score
-            )
-        "#;
-        let (_, predict_clause) = parse_ml_predict(predict_input).unwrap();
-        let relation_decl = lower_ml_predict_alias(&predict_clause).unwrap();
-        assert_eq!(relation_decl.model_name, "fraud_predictor");
-        assert_eq!(relation_decl.predicate, "?score");
-        assert_eq!(relation_decl.input_patterns.len(), 1);
     }
 
     #[test]

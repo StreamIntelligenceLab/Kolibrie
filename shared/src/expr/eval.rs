@@ -1263,8 +1263,14 @@ mod tests {
             call("SAMETERM", vec![var("s"), text("p1@example.org")]),
             call("HASLANG", vec![var("n")]),
             call("HASLANG", vec![var("i")]),
-            call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("de")]),
-            call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("DE-at")]),
+            call(
+                "LANGMATCHES",
+                vec![call("LANG", vec![var("n")]), text("de")],
+            ),
+            call(
+                "LANGMATCHES",
+                vec![call("LANG", vec![var("n")]), text("DE-at")],
+            ),
             call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("d")]),
             call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("*")]),
             call("LANGMATCHES", vec![text(""), text("*")]),
@@ -1276,10 +1282,17 @@ mod tests {
             call("REGEX", vec![var("s"), text("^P1")]),
             call("REGEX", vec![var("s"), text("(")]),
             call("STRLEN", vec![var("s")]),
-            call("IF", vec![call("BOUND", vec![var("a")]), var("a"), text("")]),
+            call(
+                "IF",
+                vec![call("BOUND", vec![var("a")]), var("a"), text("")],
+            ),
             call("COALESCE", vec![var("missing"), integer("0")]),
             binary_expr(BinaryOp::Gt, call("STRLEN", vec![var("s")]), integer("13")),
-            binary_expr(BinaryOp::Eq, var("a"), Expr::Const(Node::typed("41.0", XSD_DECIMAL))),
+            binary_expr(
+                BinaryOp::Eq,
+                var("a"),
+                Expr::Const(Node::typed("41.0", XSD_DECIMAL)),
+            ),
             binary_expr(BinaryOp::Lt, var("a"), var("s")),
             binary_expr(BinaryOp::NotEq, var("n"), var("s")),
             binary_expr(BinaryOp::Add, var("a"), integer("1")),
@@ -1318,7 +1331,10 @@ mod tests {
             let value = run(expr, &solution, &NoHost).and_then(|v| ebv(&v));
             assert_eq!(decided, value, "{expr}");
         }
-        let lang = call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("DE-at")]);
+        let lang = call(
+            "LANGMATCHES",
+            vec![call("LANG", vec![var("n")]), text("DE-at")],
+        );
         assert_eq!(run(&lang, &solution, &NoHost), Ok(boolean(true)));
         let prefix = call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("d")]);
         assert_eq!(run(&prefix, &solution, &NoHost), Ok(boolean(false)));
@@ -1333,9 +1349,15 @@ mod tests {
     fn integer_arithmetic_past_64_bits() {
         let max = integer("9223372036854775807");
         let sum = binary_expr(BinaryOp::Add, max.clone(), integer("1"));
-        assert_eq!(eval(&sum), Ok(Node::typed("9223372036854775808", XSD_INTEGER)));
+        assert_eq!(
+            eval(&sum),
+            Ok(Node::typed("9223372036854775808", XSD_INTEGER))
+        );
         let product = binary_expr(BinaryOp::Multiply, max.clone(), integer("-2"));
-        assert_eq!(eval(&product), Ok(Node::typed("-18446744073709551614", XSD_INTEGER)));
+        assert_eq!(
+            eval(&product),
+            Ok(Node::typed("-18446744073709551614", XSD_INTEGER))
+        );
         let more = binary_expr(BinaryOp::Gt, sum, max.clone());
         assert_eq!(eval(&more), Ok(boolean(true)));
         let small = binary_expr(BinaryOp::Subtract, integer("+5"), integer("7"));

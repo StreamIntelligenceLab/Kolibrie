@@ -12,12 +12,12 @@ use crate::database::KolibrieDB;
 use crate::error_handler::format_parse_error;
 use crate::parser::{parse_combined_query, parse_combined_query_with_options};
 pub use crate::query_error::QueryError;
-pub use crate::results::QueryResults;
+pub use crate::results::{QueryResults, Solution, Solutions};
+use crate::streamertail_optimizer::algebra::translate::collect_triple_patterns;
 use crate::streamertail_optimizer::algebra::translate::{projected_variables, Translator};
-use crate::streamertail_optimizer::{
-    DatasetView, ExecutionEngine,
-    Streamertail,
-};
+use crate::streamertail_optimizer::plan_and_execute;
+use crate::streamertail_optimizer::DatasetView;
+pub use crate::update::UpdateSummary;
 use rayon::prelude::*;
 use shared::dataset_index::{GraphId, GraphTerm};
 use shared::id_hash::TermMap;
@@ -70,143 +70,6 @@ impl TermInterner {
 
 /// Rows decoded per dictionary lock acquisition
 const DECODE_LOCK_CHUNK: usize = 1024;
-
-/// The rows a request answered with, and the variables they are rows of
-#[derive(Clone, Default)]
-pub struct Solutions {
-    variables: Vec<String>,
-    terms: Vec<String>,
-    rows: Vec<Vec<Option<u32>>>,
-}
-
-impl Solutions {
-    /// The value an interned cell refers to
-    fn term(&self, cell: Option<u32>) -> Option<&str> {
-        self.terms.get(cell? as usize).map(String::as_str)
-    }
-}
-
-/// Compared by what the solutions say, not by how they are interned
-impl PartialEq for Solutions {
-    fn eq(&self, other: &Self) -> bool {
-        self.variables == other.variables
-            && self.rows.len() == other.rows.len()
-            && self
-                .iter()
-                .zip(other.iter())
-                .all(|(left, right)| left.values().eq(right.values()))
-    }
-}
-
-impl Eq for Solutions {}
-
-/// Prints the values, not the indices behind them
-impl std::fmt::Debug for Solutions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Solutions")
-            .field("variables", &self.variables)
-            .field(
-                "rows",
-                &self
-                    .iter()
-                    .map(|solution| solution.values().collect::<Vec<_>>())
-                    .collect::<Vec<_>>(),
-            )
-            .finish()
-    }
-}
-
-impl Solutions {
-    /// The projected variables, in column order, without the leading `?` or `$`
-    pub fn variables(&self) -> &[String] {
-        &self.variables
-    }
-
-    /// Number of solutions
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// Whether there are no solutions
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    /// Whether `variable` is one of the projected variables, with or without its sigil
-    pub fn has_variable(&self, variable: &str) -> bool {
-        let name = normalize_variable(variable);
-        self.variables.iter().any(|v| v == name)
-    }
-
-    /// The rows as plain strings, dropping the variable names and rendering an unbound value as
-    /// `""`
-    pub fn into_rows(self) -> Vec<Vec<String>> {
-        self.into()
-    }
-
-    /// The solutions, in result order
-    pub fn iter(&self) -> impl Iterator<Item = Solution<'_>> {
-        self.rows.iter().map(|values| Solution {
-            variables: &self.variables,
-            terms: &self.terms,
-            values,
-        })
-    }
-}
-
-impl<'a> IntoIterator for &'a Solutions {
-    type Item = Solution<'a>;
-    type IntoIter = Box<dyn Iterator<Item = Solution<'a>> + 'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        Box::new(self.iter())
-    }
-}
-
-impl From<Solutions> for Vec<Vec<String>> {
-    /// The shape the older entry points return
-    fn from(solutions: Solutions) -> Self {
-        solutions
-            .rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|cell| solutions.term(*cell).unwrap_or_default().to_string())
-                    .collect()
-            })
-            .collect()
-    }
-}
-
-/// One solution: a value per projected variable
-#[derive(Debug, Clone, Copy)]
-pub struct Solution<'a> {
-    variables: &'a [String],
-    terms: &'a [String],
-    values: &'a [Option<u32>],
-}
-
-impl<'a> Solution<'a> {
-    /// The value bound to `variable`, with or without its leading `?` or `$`
-    pub fn get(&self, variable: &str) -> Option<&'a str> {
-        let name = normalize_variable(variable);
-        let column = self.variables.iter().position(|v| v == name)?;
-        self.term(*self.values.get(column)?)
-    }
-
-    /// The values in column order, matching [`Solutions::variables`]
-    pub fn values(&self) -> impl Iterator<Item = Option<&'a str>> + 'a {
-        let terms = self.terms;
-        self.values
-            .iter()
-            .map(move |cell| cell.and_then(|cell| terms.get(cell as usize).map(String::as_str)))
-    }
-
-    /// The value an interned cell refers to
-    fn term(&self, cell: Option<u32>) -> Option<&'a str> {
-        self.terms.get(cell? as usize).map(String::as_str)
-    }
-}
 
 /// Runs a SPARQL request and returns its solution rows
 ///
@@ -356,15 +219,6 @@ pub(crate) fn with_ml_context<R>(
     }
     let scope = ContextScope { database, previous };
     execute(scope.database)
-}
-
-/// Summary returned by the error-preserving update entry point
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UpdateSummary {
-    /// Quads added
-    pub inserted_quads: usize,
-    /// Quads removed
-    pub deleted_quads: usize,
 }
 
 /// Executes a query, reporting failure by returning no rows
@@ -802,24 +656,8 @@ fn evaluate(
     let dataset = build_dataset_view(query, prefixes, base, database)?;
     let logical_plan =
         Translator::new(prefixes, base, database).select(query, &GraphTerm::Default)?;
-    let bindings = optimize_and_execute(wrap(logical_plan), &dataset, database);
+    let bindings = plan_and_execute(wrap(logical_plan), &dataset, database);
     Ok((bindings, dataset))
-}
-
-pub(crate) fn optimize_and_execute(
-    logical_plan: crate::streamertail_optimizer::LogicalOperator,
-    dataset: &DatasetView,
-    database: &mut KolibrieDB,
-) -> Bindings {
-    let stats = if logical_plan.requires_cost_based_join_ordering() {
-        database.get_or_build_planning_stats()
-    } else {
-        std::sync::Arc::new(crate::stats::DatabaseStats::new())
-    };
-    let mut optimizer = Streamertail::with_cached_stats_and_dataset(stats, dataset.clone());
-    let physical_plan = optimizer.plan_once(logical_plan);
-    let cost = optimizer.estimated_cost(&physical_plan);
-    ExecutionEngine::execute_planned(&physical_plan, database, dataset, cost)
 }
 
 fn build_dataset_view(
@@ -993,33 +831,6 @@ fn predict_input_columns(predict: &shared::query::MLPredictClause<'_>) -> Vec<St
         .collect()
 }
 
-pub(crate) fn collect_triple_patterns<'a>(
-    pattern: &'a GroupGraphPattern<'a>,
-    output: &mut Vec<(&'a str, &'a str, &'a str)>,
-) {
-    match pattern {
-        GroupGraphPattern::Bgp(patterns) => output.extend(patterns.iter().copied()),
-        GroupGraphPattern::Join(patterns) | GroupGraphPattern::Union(patterns) => {
-            for pattern in patterns {
-                collect_triple_patterns(pattern, output);
-            }
-        }
-        GroupGraphPattern::Graph { pattern, .. }
-        | GroupGraphPattern::Optional(pattern)
-        | GroupGraphPattern::Minus(pattern)
-        | GroupGraphPattern::Service { pattern, .. } => collect_triple_patterns(pattern, output),
-        GroupGraphPattern::SubQuery(subquery) => {
-            collect_triple_patterns(&subquery.query.pattern, output)
-        }
-        GroupGraphPattern::Unit
-        | GroupGraphPattern::Filter(_)
-        | GroupGraphPattern::Bind(_)
-        | GroupGraphPattern::BindExpression { .. }
-        | GroupGraphPattern::Path(_)
-        | GroupGraphPattern::Values(_) => {}
-    }
-}
-
 /// Why a construct is refused: the parser accepts it, the engine cannot run it yet
 fn not_yet_executed(feature: &str) -> String {
     format!("{feature} is parsed but not yet executed")
@@ -1124,9 +935,9 @@ fn check_pattern_supported(
         }
         GroupGraphPattern::SubQuery(subquery) => check_select_supported(&subquery.query, database),
         GroupGraphPattern::Service { silent: true, .. } => Ok(()),
-        GroupGraphPattern::Service { .. } => Err(
-            crate::streamertail_optimizer::algebra::translate::SERVICE_REFUSED.to_string(),
-        ),
+        GroupGraphPattern::Service { .. } => {
+            Err(crate::streamertail_optimizer::algebra::translate::SERVICE_REFUSED.to_string())
+        }
     }
 }
 

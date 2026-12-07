@@ -96,7 +96,11 @@ fn a_limit_returns_the_first_solutions_of_the_full_sequence() {
             ),
         );
         let end = (offset + limit).min(full.len());
-        assert_eq!(sliced, full[offset.min(end)..end], "OFFSET {offset} LIMIT {limit}");
+        assert_eq!(
+            sliced,
+            full[offset.min(end)..end],
+            "OFFSET {offset} LIMIT {limit}"
+        );
     }
     let none = ordered(
         &mut database,

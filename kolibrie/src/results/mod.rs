@@ -32,11 +32,12 @@
 mod delimited;
 mod graph;
 mod json;
+mod solutions;
 mod term;
 mod xml;
 
-pub use crate::execute_query::{Solution, Solutions};
 pub use shared::rdf_term::TermTriple;
+pub use solutions::{Solution, Solutions};
 pub use term::ResultTerm;
 
 /// The answer to a query, by its form

@@ -29,7 +29,9 @@ pub(super) fn csv(solutions: &Solutions) -> String {
     for solution in solutions.iter() {
         let fields: Vec<String> = solution
             .values()
-            .map(|value| value.map_or_else(String::new, |value| csv_value(&ResultTerm::parse(value))))
+            .map(|value| {
+                value.map_or_else(String::new, |value| csv_value(&ResultTerm::parse(value)))
+            })
             .collect();
         out.push_str(&fields.join(","));
         out.push_str("\r\n");

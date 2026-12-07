@@ -19,15 +19,23 @@
 //! SPARQL protocol must not be able to read the server's files.
 
 use crate::database::KolibrieDB;
-use crate::execute_query::UpdateSummary;
-use crate::streamertail_optimizer::algebra::translate::Translator;
-use crate::streamertail_optimizer::DatasetView;
+use crate::streamertail_optimizer::algebra::translate::{collect_triple_patterns, Translator};
+use crate::streamertail_optimizer::{plan_and_execute, DatasetView};
 use crate::template::{encode_quads, Template};
 use shared::dataset_index::{GraphId, GraphTerm, Quad};
 use shared::query::{GraphTarget, GroupGraphPattern, LexicalQuadPattern, UpdateOperation};
 use shared::terms::{Bindings, Term};
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+/// What an Update request changed, as the error-preserving update entry points return it
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateSummary {
+    /// Quads added
+    pub inserted_quads: usize,
+    /// Quads removed
+    pub deleted_quads: usize,
+}
 
 /// The prologue the operations of one request are read with
 #[derive(Clone, Copy)]
@@ -211,7 +219,7 @@ impl Request<'_, '_> {
         };
 
         let mut lexical_patterns = Vec::new();
-        crate::execute_query::collect_triple_patterns(where_pattern, &mut lexical_patterns);
+        collect_triple_patterns(where_pattern, &mut lexical_patterns);
         crate::ml_runtime_for_build().materialize_for_patterns(
             self.database,
             &lexical_patterns,
@@ -220,8 +228,7 @@ impl Request<'_, '_> {
         let plan = self
             .translator()
             .pattern(where_pattern, &GraphTerm::Default)?;
-        let solutions =
-            crate::execute_query::optimize_and_execute(plan, &dataset, self.database);
+        let solutions = plan_and_execute(plan, &dataset, self.database);
 
         let deletions = match delete {
             Some(template) => self.instantiate(template, &solutions, with, false)?,
@@ -403,7 +410,11 @@ impl Request<'_, '_> {
     }
 
     fn create(&mut self, graph: u32) {
-        if self.database.dataset_index.create_graph(GraphId::Named(graph)) {
+        if self
+            .database
+            .dataset_index
+            .create_graph(GraphId::Named(graph))
+        {
             self.undo.push(Change::CreatedGraph(graph));
         }
     }

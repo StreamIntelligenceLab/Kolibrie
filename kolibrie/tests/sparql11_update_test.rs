@@ -36,7 +36,10 @@ fn names(database: &mut KolibrieDB, graph: Option<&str>) -> Vec<Vec<String>> {
 }
 
 fn graphs(database: &mut KolibrieDB) -> Vec<Vec<String>> {
-    query(database, "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }")
+    query(
+        database,
+        "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }",
+    )
 }
 
 /// Ann in the default graph, Bea in `<urn:g1>`, Cy in `<urn:g2>`
@@ -94,7 +97,11 @@ fn add_copy_and_move_transfer_a_graph() {
 
     let mut database = three_graphs();
     update(&mut database, "COPY DEFAULT TO <urn:g2>");
-    assert_eq!(names(&mut database, Some("urn:g2")), rows1(&["Ann"]), "COPY replaces");
+    assert_eq!(
+        names(&mut database, Some("urn:g2")),
+        rows1(&["Ann"]),
+        "COPY replaces"
+    );
     assert_eq!(names(&mut database, None), rows1(&["Ann"]));
 
     let mut database = three_graphs();
@@ -140,7 +147,10 @@ fn with_and_using_choose_the_graphs_an_update_reads_and_writes() {
         "WITH <urn:g1> INSERT { ?s <urn:seen> true } WHERE { ?s <urn:name> ?n }",
     );
     assert_eq!(
-        query(&mut database, "SELECT ?s WHERE { GRAPH <urn:g1> { ?s <urn:seen> true } }"),
+        query(
+            &mut database,
+            "SELECT ?s WHERE { GRAPH <urn:g1> { ?s <urn:seen> true } }"
+        ),
         rows1(&["urn:bea"]),
         "WITH is both the pattern's default graph and the template's"
     );
@@ -174,7 +184,10 @@ fn templates_take_blank_nodes_collections_and_the_base() {
         "INSERT { ?s <urn:card> [ <urn:says> ?n ] ; <urn:list> ( 1 2 ) } WHERE { ?s <urn:name> ?n }",
     );
     assert_eq!(
-        query(&mut database, "SELECT ?n WHERE { <urn:ann> <urn:card> [ <urn:says> ?n ] }"),
+        query(
+            &mut database,
+            "SELECT ?n WHERE { <urn:ann> <urn:card> [ <urn:says> ?n ] }"
+        ),
         rows1(&["Ann"])
     );
     assert_eq!(
@@ -187,14 +200,20 @@ fn templates_take_blank_nodes_collections_and_the_base() {
     );
 
     // The parser refuses a blank node in a DELETE template; the engine would too
-    refused(&mut database, "DELETE { ?s <urn:card> [] } WHERE { ?s ?p ?o }");
+    refused(
+        &mut database,
+        "DELETE { ?s <urn:card> [] } WHERE { ?s ?p ?o }",
+    );
 
     update(
         &mut database,
         "BASE <http://example.org/> INSERT DATA { <bob> <name> \"Bob\" }",
     );
     assert_eq!(
-        query(&mut database, "SELECT ?n WHERE { <http://example.org/bob> <http://example.org/name> ?n }"),
+        query(
+            &mut database,
+            "SELECT ?n WHERE { <http://example.org/bob> <http://example.org/name> ?n }"
+        ),
         rows1(&["Bob"])
     );
 }
@@ -210,17 +229,18 @@ fn each_solution_gets_its_own_blank_node() {
         "INSERT { _:card <urn:of> ?s } WHERE { ?s <urn:name> ?n }",
     );
     assert_eq!(
-        query(&mut database, "SELECT (COUNT(DISTINCT ?c) AS ?n) WHERE { ?c <urn:of> ?s }"),
+        query(
+            &mut database,
+            "SELECT (COUNT(DISTINCT ?c) AS ?n) WHERE { ?c <urn:of> ?s }"
+        ),
         rows1(&["\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"])
     );
 }
 
 /// A directory of its own under the system's temporary directory
 fn scratch_directory(name: &str) -> std::path::PathBuf {
-    let directory = std::env::temp_dir().join(format!(
-        "kolibrie-load-{name}-{}",
-        std::process::id()
-    ));
+    let directory =
+        std::env::temp_dir().join(format!("kolibrie-load-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     directory
 }
@@ -247,12 +267,21 @@ fn load_reads_files_only_where_allowed() {
 
     let mut database = KolibrieDB::new();
     let error = refused(&mut database, &format!("LOAD <{iri}>"));
-    assert!(error.contains("allow_file_load"), "LOAD is off by default: {error}");
+    assert!(
+        error.contains("allow_file_load"),
+        "LOAD is off by default: {error}"
+    );
     update(&mut database, &format!("LOAD SILENT <{iri}>"));
 
     database.allow_file_load(&directory).unwrap();
-    update(&mut database, &format!("LOAD <{iri}> INTO GRAPH <urn:people>"));
-    assert_eq!(names(&mut database, Some("urn:people")), rows1(&["Dee", "Eve"]));
+    update(
+        &mut database,
+        &format!("LOAD <{iri}> INTO GRAPH <urn:people>"),
+    );
+    assert_eq!(
+        names(&mut database, Some("urn:people")),
+        rows1(&["Dee", "Eve"])
+    );
     let subjects = query(
         &mut database,
         "SELECT ?s WHERE { GRAPH <urn:people> { ?s <urn:name> \"Dee\" } }",
@@ -271,7 +300,10 @@ fn load_reads_files_only_where_allowed() {
 
     let error = refused(&mut database, "LOAD <http://example.org/data.ttl>");
     assert!(error.contains("network"), "{error}");
-    update(&mut database, "LOAD SILENT <http://example.org/data.ttl> INTO GRAPH <urn:web>");
+    update(
+        &mut database,
+        "LOAD SILENT <http://example.org/data.ttl> INTO GRAPH <urn:web>",
+    );
     assert!(names(&mut database, Some("urn:web")).is_empty());
 
     let _ = std::fs::remove_dir_all(&directory);
@@ -291,6 +323,9 @@ fn the_protocol_applies_an_update_once_and_names_the_error() {
     let (status, body) =
         kolibrie::sparql_protocol::update_result(&mut database, "DROP GRAPH <urn:missing>");
     assert_eq!(status, "400 Bad Request");
-    assert!(body.starts_with("Update Failed: ") && body.contains("does not exist"), "{body}");
+    assert!(
+        body.starts_with("Update Failed: ") && body.contains("does not exist"),
+        "{body}"
+    );
     assert_eq!(names(&mut database, None), rows1(&["Ann", "Bea"]));
 }

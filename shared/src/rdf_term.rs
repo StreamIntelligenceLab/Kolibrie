@@ -445,7 +445,10 @@ mod tests {
             assert_eq!(read.datatype, None);
         }
         for lexical in ["", "\"quoted\"", "<<a b c>>", "?x", "(1 2)", "{a}", "[]"] {
-            assert!(spell_literal(lexical, None, None).starts_with('"'), "{lexical:?}");
+            assert!(
+                spell_literal(lexical, None, None).starts_with('"'),
+                "{lexical:?}"
+            );
             let read = read_literal(&spell_literal(lexical, None, None)).expect("a literal");
             assert_eq!(read.lexical, lexical, "{lexical:?} reads back");
         }

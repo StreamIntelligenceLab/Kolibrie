@@ -115,7 +115,9 @@ def building_a_graph_by_hand():
     for predicate, obj in sorted(database.exec_query("SELECT ?p ?o WHERE { ?s ?p ?o }")):
         print(f"  {predicate:12} {obj!r:52} [{kolibrie.term_kind(obj)}]")
 
-    assert database.exec_query("SELECT SUM(?o) WHERE { ?s <urn:age> ?o }") == [["30"]]
+    # SUM over integers is an xsd:integer, spelled as the store spells the literal it added
+    total = database.exec_query("SELECT SUM(?o) WHERE { ?s <urn:age> ?o }")
+    assert total == [[kolibrie.make_literal("30", XSD_INTEGER)]], total
 
 
 if __name__ == "__main__":

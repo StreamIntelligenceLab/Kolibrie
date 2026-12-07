@@ -125,13 +125,19 @@ impl KolibrieDB {
     ///
     /// # Errors
     /// Returns the error of resolving `directory`, which must exist.
-    pub fn allow_file_load(&mut self, directory: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+    pub fn allow_file_load(
+        &mut self,
+        directory: impl AsRef<std::path::Path>,
+    ) -> std::io::Result<()> {
         self.load_root = Some(std::fs::canonicalize(directory)?);
         Ok(())
     }
 
     /// The file `LOAD` may read for `path`, when it lies under the allowed directory
-    pub(crate) fn loadable_path(&self, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    pub(crate) fn loadable_path(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<std::path::PathBuf, String> {
         let Some(root) = &self.load_root else {
             return Err(format!(
                 "cannot LOAD {}: LOAD is off; KolibrieDB::allow_file_load turns it on for a directory",

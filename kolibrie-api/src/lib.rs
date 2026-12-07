@@ -41,9 +41,9 @@ pub mod prelude {
         execute, execute_query_results, execute_sparql_query, execute_sparql_update, Solution,
         Solutions, UpdateSummary,
     };
-    pub use kolibrie::results::{QueryResults, ResultFormat, ResultTerm, TermTriple};
     pub use kolibrie::parse_error::{Expected, ParseError, ParseResult};
     pub use kolibrie::query_error::QueryError;
+    pub use kolibrie::results::{QueryResults, ResultFormat, ResultTerm, TermTriple};
 
     pub use kolibrie::query_builder::QueryBuilder;
 

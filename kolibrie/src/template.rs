@@ -224,10 +224,14 @@ fn slot(
     let text = text.trim();
     if let Some(label) = text.strip_prefix("?_:") {
         let next = blanks.len() as u32;
-        return Ok(Slot::Blank(*blanks.entry(label.to_string()).or_insert(next)));
+        return Ok(Slot::Blank(
+            *blanks.entry(label.to_string()).or_insert(next),
+        ));
     }
     if let Some(name) = text.strip_prefix(['?', '$']) {
-        return Ok(Slot::Variable(schema.iter().position(|column| column == name)));
+        return Ok(Slot::Variable(
+            schema.iter().position(|column| column == name),
+        ));
     }
     if let Some(inner) = text
         .strip_prefix("<<")
@@ -239,15 +243,14 @@ fn slot(
         } else {
             predicate
         };
-        let quoted = |text: &str,
-                      translator: &mut Translator<'_, '_>,
-                      blanks: &mut HashMap<String, u32>| {
-            let text = match text.trim().strip_prefix("_:") {
-                Some(label) => format!("?_:{label}"),
-                None => text.to_string(),
+        let quoted =
+            |text: &str, translator: &mut Translator<'_, '_>, blanks: &mut HashMap<String, u32>| {
+                let text = match text.trim().strip_prefix("_:") {
+                    Some(label) => format!("?_:{label}"),
+                    None => text.to_string(),
+                };
+                slot(&text, translator, schema, blanks)
             };
-            slot(&text, translator, schema, blanks)
-        };
         return Ok(Slot::Quoted(Box::new([
             quoted(&subject, translator, blanks)?,
             quoted(&predicate, translator, blanks)?,
@@ -320,9 +323,7 @@ fn collect_ids(node: &Node, seen: &mut HashSet<u32>, ids: &mut Vec<u32>) {
             }
         }
         Node::Fresh(..) => {}
-        Node::Quoted(parts) => parts
-            .iter()
-            .for_each(|part| collect_ids(part, seen, ids)),
+        Node::Quoted(parts) => parts.iter().for_each(|part| collect_ids(part, seen, ids)),
     }
 }
 

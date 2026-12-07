@@ -23,8 +23,8 @@ mod w3c_eval;
 
 use kolibrie::database::KolibrieDB;
 use kolibrie::execute_query::{execute_query_results, execute_sparql_update};
-use kolibrie::results::{QueryResults, ResultFormat};
 use kolibrie::parser::parse_combined_query;
+use kolibrie::results::{QueryResults, ResultFormat};
 use n3::syntax::Node;
 use shared::query::SparqlOperation;
 use std::collections::{BTreeMap, BTreeSet};
