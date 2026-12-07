@@ -91,14 +91,17 @@ pub struct DatasetIndex {
     resets: u64,
     #[serde(skip)]
     journal: Option<Journal>,
+    /// The graphs whose changes the journal records
+    #[serde(skip)]
+    journaled: HashSet<GraphId, TermBuildHasher>,
 }
 
-/// The default-graph insertions and deletions asked of an index since its journal was read
+/// The insertions and deletions asked of an index's journaled graphs since its journal was read
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Journal {
-    /// Each triple asked to be inserted (`true`) or deleted (`false`), in order, whether or not
+    /// Each quad asked to be inserted (`true`) or deleted (`false`), in order, whether or not
     /// the request changed the index
-    pub changes: Vec<(Triple, bool)>,
+    pub changes: Vec<(Quad, bool)>,
     /// Set when the index was cleared, which the changes do not list
     pub reset: bool,
 }
@@ -124,8 +127,9 @@ impl DatasetIndex {
     }
 
     /// Starts recording default-graph insertions and deletions, dropping any recorded before
-    pub fn start_journal(&mut self) {
+    pub fn start_journal(&mut self, graphs: impl IntoIterator<Item = GraphId>) {
         self.journal = Some(Journal::default());
+        self.journaled = graphs.into_iter().collect();
     }
 
     /// Stops recording, returning what was recorded since it was last read
@@ -140,8 +144,10 @@ impl DatasetIndex {
     }
 
     fn journal(&mut self, quad: &Quad, inserted: bool) {
-        if let (Some(journal), GraphId::Default) = (self.journal.as_mut(), quad.graph) {
-            journal.changes.push((quad.triple(), inserted));
+        if let Some(journal) = self.journal.as_mut() {
+            if self.journaled.contains(&quad.graph) {
+                journal.changes.push((quad.clone(), inserted));
+            }
         }
     }
 
@@ -226,14 +232,7 @@ impl DatasetIndex {
             .entry(s)
             .or_default()
             .insert(p);
-        self.spog
-            .entry(s)
-            .or_default()
-            .entry(p)
-            .or_default()
-            .entry(o)
-            .or_default()
-            .insert(g);
+        add_to_spog(&mut self.spog, s, p, o, g);
         self.record_change();
         true
     }
@@ -527,6 +526,70 @@ impl DatasetIndex {
         }
     }
 
+    /// Moves `graph` out into a new index that holds its quads as its default graph, leaving
+    /// `graph` here empty, a named graph still existing; [`Self::put_graph`] moves them back.
+    /// One pass over the graph's quads and none over any other graph's, and no journal entry,
+    /// as a graph taken out is put back with its content only added to
+    pub fn take_graph(&mut self, graph: GraphId) -> DatasetIndex {
+        if let GraphId::Named(id) = graph {
+            self.named_graphs.insert(id);
+        }
+        let mut taken = DatasetIndex::new();
+        let Some(gspo) = self.gspo.remove(&graph) else {
+            return taken;
+        };
+        for_each_nested(&gspo, |s, p, o| {
+            remove_from_spog(&mut self.spog, s, p, o, graph);
+            add_to_spog(&mut taken.spog, s, p, o, GraphId::Default);
+        });
+        taken.gspo.insert(GraphId::Default, gspo);
+        for (from, to) in [
+            (&mut self.gpos, &mut taken.gpos),
+            (&mut self.gosp, &mut taken.gosp),
+        ] {
+            if let Some(nested) = from.remove(&graph) {
+                to.insert(GraphId::Default, nested);
+            }
+        }
+        self.record_change();
+        taken
+    }
+
+    /// Moves the default graph of `from` into `graph`, creating a named graph if needed: the
+    /// inverse of [`Self::take_graph`]. Quads `graph` already holds are kept; any other graph
+    /// of `from` is dropped
+    pub fn put_graph(&mut self, graph: GraphId, mut from: DatasetIndex) {
+        if let GraphId::Named(id) = graph {
+            self.named_graphs.insert(id);
+        }
+        let Some(gspo) = from.gspo.remove(&GraphId::Default) else {
+            self.record_change();
+            return;
+        };
+        if self.gspo.contains_key(&graph) {
+            for_each_nested(&gspo, |subject, predicate, object| {
+                self.insert_quad(&Quad {
+                    subject,
+                    predicate,
+                    object,
+                    graph,
+                });
+            });
+            return;
+        }
+        for_each_nested(&gspo, |s, p, o| add_to_spog(&mut self.spog, s, p, o, graph));
+        self.gspo.insert(graph, gspo);
+        for (source, target) in [
+            (&mut from.gpos, &mut self.gpos),
+            (&mut from.gosp, &mut self.gosp),
+        ] {
+            if let Some(nested) = source.remove(&GraphId::Default) {
+                target.insert(graph, nested);
+            }
+        }
+        self.record_change();
+    }
+
     /// Drops a graph identity and all of its quads
     pub fn drop_graph(&mut self, graph: GraphId) -> bool {
         match graph {
@@ -613,16 +676,9 @@ impl DatasetIndex {
     }
 
     /// Visits every quad of one graph in place
-    pub fn for_each_quad_in_graph(&self, graph: GraphId, mut visit: impl FnMut(u32, u32, u32)) {
-        let Some(subjects) = self.gspo.get(&graph) else {
-            return;
-        };
-        for (&subject, predicates) in subjects {
-            for (&predicate, objects) in predicates {
-                for &object in objects {
-                    visit(subject, predicate, object);
-                }
-            }
+    pub fn for_each_quad_in_graph(&self, graph: GraphId, visit: impl FnMut(u32, u32, u32)) {
+        if let Some(subjects) = self.gspo.get(&graph) {
+            for_each_nested(subjects, visit);
         }
     }
 
@@ -689,6 +745,28 @@ fn remove_from_nested_index(index: &mut NestedIndex, key1: u32, key2: u32, value
             index.remove(&key1);
         }
     }
+}
+
+/// Visits every `(key1, key2, value)` of one graph's nested index
+fn for_each_nested(index: &NestedIndex, mut visit: impl FnMut(u32, u32, u32)) {
+    for (&key1, inner) in index {
+        for (&key2, values) in inner {
+            for &value in values {
+                visit(key1, key2, value);
+            }
+        }
+    }
+}
+
+fn add_to_spog(index: &mut SpoGraphIndex, s: u32, p: u32, o: u32, graph: GraphId) {
+    index
+        .entry(s)
+        .or_default()
+        .entry(p)
+        .or_default()
+        .entry(o)
+        .or_default()
+        .insert(graph);
 }
 
 fn remove_from_spog(index: &mut SpoGraphIndex, s: u32, p: u32, o: u32, graph: GraphId) {
@@ -1127,6 +1205,143 @@ mod tests {
         visited.sort_unstable();
 
         assert_eq!(visited, index.all_quads());
+    }
+
+    /// Whether two indexes answer alike through every ordering, not only the quad snapshot
+    fn assert_same(left: &DatasetIndex, right: &DatasetIndex) {
+        assert_eq!(left.all_quads(), right.all_quads());
+        assert_eq!(left.named_graphs(), right.named_graphs());
+        for quad in left.all_quads() {
+            let (s, p, o, g) = (quad.subject, quad.predicate, quad.object, quad.graph);
+            assert_eq!(
+                left.graphs_for_triple(&quad.triple()),
+                right.graphs_for_triple(&quad.triple())
+            );
+            for (s, p, o) in [
+                (Some(s), None, None),
+                (None, Some(p), None),
+                (None, None, Some(o)),
+            ] {
+                assert_eq!(left.query_graph(g, s, p, o), right.query_graph(g, s, p, o));
+            }
+        }
+    }
+
+    fn sample() -> DatasetIndex {
+        let mut index = DatasetIndex::new();
+        index.insert_triple(&triple(1, 2, 3));
+        index.insert_quad(&quad(1, 2, 3, named(7)));
+        index.insert_quad(&quad(4, 5, 6, named(7)));
+        index.insert_quad(&quad(4, 5, 6, named(8)));
+        index.insert_quad(&quad(9, 5, 6, named(8)));
+        index
+    }
+
+    #[test]
+    fn a_taken_graph_is_the_default_graph_of_its_own_index() {
+        let mut index = sample();
+        let generation = index.generation();
+        let taken = index.take_graph(named(7));
+
+        let mut expected = DatasetIndex::new();
+        expected.insert_triple(&triple(1, 2, 3));
+        expected.insert_triple(&triple(4, 5, 6));
+        assert_same(&taken, &expected);
+
+        let mut rest = sample();
+        rest.clear_graph(named(7));
+        assert_same(&index, &rest);
+        assert!(
+            index.graph_exists(named(7)),
+            "the emptied graph still exists"
+        );
+        assert_ne!(index.generation(), generation);
+    }
+
+    #[test]
+    fn putting_a_taken_graph_back_restores_the_index() {
+        let mut index = sample();
+        let mut taken = index.take_graph(named(7));
+        taken.insert_triple(&triple(10, 11, 12));
+        index.put_graph(named(7), taken);
+
+        let mut expected = sample();
+        expected.insert_quad(&quad(10, 11, 12, named(7)));
+        assert_same(&index, &expected);
+    }
+
+    #[test]
+    fn putting_into_a_graph_that_holds_quads_keeps_them() {
+        let mut index = sample();
+        let mut other = DatasetIndex::new();
+        other.insert_triple(&triple(9, 5, 6));
+        other.insert_triple(&triple(20, 21, 22));
+        index.put_graph(named(8), other);
+
+        let mut expected = sample();
+        expected.insert_quad(&quad(20, 21, 22, named(8)));
+        assert_same(&index, &expected);
+    }
+
+    #[test]
+    fn taking_an_empty_graph_creates_it_and_journals_nothing() {
+        let mut index = sample();
+        index.start_journal([GraphId::Default, named(7), named(42)]);
+        let taken = index.take_graph(named(42));
+        assert_eq!(taken.count_quads(), 0);
+        assert!(index.graph_exists(named(42)));
+        index.put_graph(named(42), taken);
+        for graph in [named(7), GraphId::Default] {
+            let taken = index.take_graph(graph);
+            index.put_graph(graph, taken);
+        }
+        assert_eq!(index.read_journal(), Some(Journal::default()));
+        let mut expected = sample();
+        expected.create_graph(named(42));
+        assert_same(&index, &expected);
+    }
+
+    #[test]
+    fn the_default_graph_can_be_taken_out_and_put_back() {
+        let mut index = sample();
+        let mut taken = index.take_graph(GraphId::Default);
+        let mut expected = DatasetIndex::new();
+        expected.insert_triple(&triple(1, 2, 3));
+        assert_same(&taken, &expected);
+        assert_eq!(index.count_graph(GraphId::Default), 0);
+        assert_eq!(index.count_graph(named(7)), 2, "named graphs stay");
+
+        taken.insert_triple(&triple(10, 11, 12));
+        index.put_graph(GraphId::Default, taken);
+        let mut expected = sample();
+        expected.insert_triple(&triple(10, 11, 12));
+        assert_same(&index, &expected);
+    }
+
+    #[test]
+    fn the_journal_records_only_the_graphs_it_watches() {
+        let mut index = sample();
+        index.start_journal([named(7), named(9)]);
+        index.insert_triple(&triple(20, 21, 22));
+        index.insert_quad(&quad(20, 21, 22, named(7)));
+        index.delete_quad(&quad(4, 5, 6, named(8)));
+        index.delete_quad(&quad(1, 2, 3, named(7)));
+        index.insert_quad(&quad(30, 31, 32, named(9)));
+        assert_eq!(
+            index.read_journal().map(|journal| journal.changes),
+            Some(vec![
+                (quad(20, 21, 22, named(7)), true),
+                (quad(1, 2, 3, named(7)), false),
+                (quad(30, 31, 32, named(9)), true),
+            ])
+        );
+        index.start_journal([GraphId::Default]);
+        index.insert_quad(&quad(40, 41, 42, named(7)));
+        index.insert_triple(&triple(40, 41, 42));
+        assert_eq!(
+            index.read_journal().map(|journal| journal.changes),
+            Some(vec![(quad(40, 41, 42, GraphId::Default), true)])
+        );
     }
 }
 

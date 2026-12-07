@@ -10,11 +10,12 @@
 
 //! Materialising what N3 or SPARQL 1.2 RL rules entail, so that queries over the store see it
 
+use super::scope::ReasoningScope;
 use super::KolibrieDB;
 use n3::srl::{RuleSet, SrlReasoner, Stratification};
 use n3::terms::{Compound, TermStore};
 use n3::{N3Error, N3Reasoner};
-use shared::dataset_index::DatasetIndex;
+use shared::dataset_index::{DatasetIndex, GraphId, Quad};
 use shared::quoted_triple_store::{is_quoted_triple_id, QuotedTripleStore};
 use shared::rdf_term;
 use shared::triple::Triple;
@@ -47,34 +48,45 @@ impl KolibrieDB {
         &mut self,
         document: &n3::syntax::Document,
     ) -> Result<usize, N3Error> {
+        self.materialize_n3_in(document, &ReasoningScope::default_graph())
+    }
+
+    /// [`Self::materialize_n3_document`] over the graphs `scope` reads, adding what the
+    /// document entails to the graph it writes; see [`ReasoningScope`]
+    ///
+    /// # Errors
+    /// As [`Self::materialize_n3_document`]; the store is unchanged then
+    pub fn materialize_n3_in(
+        &mut self,
+        document: &n3::syntax::Document,
+        scope: &ReasoningScope,
+    ) -> Result<usize, N3Error> {
+        let mut working = self.take_scope(scope);
         // Held throughout, so no other user of the dictionary sees it taken out
         let mut terms = self.dictionary.write();
         let mut store = TermStore::new();
         store.dictionary = std::mem::take(&mut *terms);
         let mut reasoner = N3Reasoner::with_store(store);
-        // The reasoner works in the store's own index, so no triple is copied
-        let adopted = reasoner.adopt_facts(std::mem::take(&mut self.dataset_index));
+        // The reasoner works in the scope's own index, so the output graph is not copied
+        let adopted = reasoner.adopt_facts(std::mem::take(&mut working.index));
         let stored = reasoner.fact_count();
         let entailed = adopted.and_then(|()| entail(&mut reasoner, document));
         let new = reasoner.facts_since(stored);
         let triples = entailed
             .map(|()| Storable::new(&mut reasoner.store, &mut Rewrites::new()).triples(&new));
-        let mut index = reasoner.take_facts();
+        working.index = reasoner.take_facts();
         *terms = std::mem::take(&mut reasoner.store.dictionary);
         drop(terms);
         // Every new fact goes back in below only if the run succeeded, as a storable triple
         for triple in &new {
-            index.delete_triple(triple);
+            working.index.delete_triple(triple);
         }
-        self.dataset_index = index;
+        self.return_scope(scope, working);
         let triples = triples?;
         for (prefix, iri) in &document.prefixes {
             self.prefixes.insert(prefix.clone(), iri.clone());
         }
-        Ok(triples
-            .iter()
-            .filter(|triple| self.insert_triple(triple))
-            .count())
+        Ok(self.add_to_graph(scope.write(), triples).len())
     }
 
     /// Adds to the default graph what a SPARQL 1.2 RL rule set infers from the stored default
@@ -113,7 +125,7 @@ impl KolibrieDB {
         set: &RuleSet,
         stratification: Stratification,
     ) -> Result<Vec<Triple>, N3Error> {
-        self.run_srl(set, stratification, None)
+        self.run_srl(set, stratification, None, &ReasoningScope::default_graph())
             .map(|(triples, _)| triples)
     }
 
@@ -131,18 +143,40 @@ impl KolibrieDB {
         source: &str,
         graphs: Vec<(String, Option<String>)>,
     ) -> Result<(Vec<Triple>, String), N3Error> {
-        self.run_srl(set, stratification, Some((source, graphs)))
-            .map(|(triples, proof)| (triples, proof.unwrap_or_default()))
+        self.run_srl(
+            set,
+            stratification,
+            Some((source, graphs)),
+            &ReasoningScope::default_graph(),
+        )
+        .map(|(triples, proof)| (triples, proof.unwrap_or_default()))
     }
 
-    /// Runs a rule set over the store and adds what it infers, with a proof when `proof` names
-    /// the source to attribute the store's triples to
+    /// [`Self::materialize_srl_rules`] over the graphs `scope` reads, adding what the rule set
+    /// infers, DATA blocks included, to the graph it writes; see [`ReasoningScope`]
+    ///
+    /// # Errors
+    /// As [`Self::materialize_srl_rules`]; the store is unchanged then
+    pub fn materialize_srl_rules_in(
+        &mut self,
+        set: &RuleSet,
+        stratification: Stratification,
+        scope: &ReasoningScope,
+    ) -> Result<usize, N3Error> {
+        self.run_srl(set, stratification, None, scope)
+            .map(|(triples, _)| triples.len())
+    }
+
+    /// Runs a rule set over the graphs `scope` reads and adds what it infers to the graph it
+    /// writes, with a proof when `proof` names the source to attribute the store's triples to
     fn run_srl(
         &mut self,
         set: &RuleSet,
         stratification: Stratification,
         proof: Option<(&str, Vec<(String, Option<String>)>)>,
+        scope: &ReasoningScope,
     ) -> Result<(Vec<Triple>, Option<String>), N3Error> {
+        let mut working = self.take_scope(scope);
         let mut terms = self.dictionary.write();
         let mut store = TermStore::new();
         store.dictionary = std::mem::take(&mut *terms);
@@ -150,9 +184,8 @@ impl KolibrieDB {
             .quoted_triple_store
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut index = std::mem::take(&mut self.dataset_index);
         // The reasoner reads triple terms as its own formulas, put back as stored afterwards
-        let restored = triple_terms_as_formulas(&mut index, &mut store, &quoted);
+        let restored = triple_terms_as_formulas(&mut working.index, &mut store, &quoted);
         let mut reasoner = SrlReasoner::with_store(store);
         let proved = proof.is_some();
         if let Some((source, graphs)) = proof {
@@ -160,7 +193,7 @@ impl KolibrieDB {
             reasoner.set_source_label(source);
             reasoner.set_predicate_graphs("urn:kolibrie:window", graphs);
         }
-        reasoner.adopt_facts(index);
+        reasoner.adopt_facts(std::mem::take(&mut working.index));
         let ran = reasoner.infer_with(set, stratification).map(|_| ());
         let new = reasoner.inferred().to_vec();
         let written = proved.then(|| reasoner.proof());
@@ -169,27 +202,39 @@ impl KolibrieDB {
                 .with_triple_terms(&mut quoted)
                 .triples(&new)
         });
-        let mut index = reasoner.take_facts();
+        working.index = reasoner.take_facts();
         *terms = std::mem::take(&mut reasoner.store.dictionary);
         drop(terms);
         drop(quoted);
         for triple in &new {
-            index.delete_triple(triple);
+            working.index.delete_triple(triple);
         }
         for (stored, read) in restored {
-            index.delete_triple(&read);
-            index.insert_triple(&stored);
+            working.index.delete_triple(&read);
+            working.index.insert_triple(&stored);
         }
-        self.dataset_index = index;
+        self.return_scope(scope, working);
         let triples = triples?;
         for (prefix, iri) in &set.prefixes {
             self.prefixes.insert(prefix.clone(), iri.clone());
         }
-        let added = triples
-            .into_iter()
-            .filter(|triple| self.insert_triple(triple))
-            .collect();
+        let added = self.add_to_graph(scope.write(), triples);
         Ok((added, written))
+    }
+
+    /// Adds `triples` to `graph`, returning those that were new to it
+    fn add_to_graph(&mut self, graph: GraphId, triples: Vec<Triple>) -> Vec<Triple> {
+        triples
+            .into_iter()
+            .filter(|triple| {
+                self.dataset_index.insert_quad(&Quad {
+                    subject: triple.subject,
+                    predicate: triple.predicate,
+                    object: triple.object,
+                    graph,
+                })
+            })
+            .collect()
     }
 }
 

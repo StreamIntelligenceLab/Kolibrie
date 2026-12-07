@@ -11,12 +11,13 @@
 //! Keeping what rules entail in the store up to date as its triples change
 
 use super::entailment::{as_formulas, Rewrites, Storable};
+use super::scope::ReasoningScope;
 use super::KolibrieDB;
 use datalog::reasoning::materialisation::dred::DredReasoner;
 use n3::srl::{RuleSet, SrlDredReasoner, SrlReasoner, Stratification};
 use n3::terms::TermStore;
 use n3::{N3DredReasoner, N3Error};
-use shared::dataset_index::GraphId;
+use shared::dataset_index::{GraphId, Quad};
 use shared::reasoning::dred::{Change, TripleSet};
 use shared::rule::Rule;
 use shared::triple::Triple;
@@ -24,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
 
-/// Rules whose entailments the store keeps in its default graph as its triples change
+/// Rules whose entailments the store keeps up to date as its triples change
 #[derive(Debug, Clone)]
 pub enum Entailment {
     /// Datalog rules, encoded against the store's dictionary
@@ -102,8 +103,13 @@ impl Engine {
 #[derive(Debug)]
 pub(crate) struct Maintained {
     spec: Entailment,
-    /// The store's base triples: those not there only because they are entailed
+    /// The graphs the rules read and the graph what they entail is kept in
+    scope: ReasoningScope,
+    /// The triples the rules read: every triple of the graphs read, but of the output graph only
+    /// those written there, not those there only because they are entailed
     base: HashSet<Triple>,
+    /// The output graph's triples that were written there, which stay when no longer entailed
+    written: HashSet<Triple>,
     /// The base triples as the reasoner reads them
     read_base: HashSet<Triple>,
     /// How many derived facts each stored triple stands for
@@ -120,7 +126,9 @@ impl Clone for Maintained {
     fn clone(&self) -> Self {
         Maintained {
             spec: self.spec.clone(),
+            scope: self.scope.clone(),
             base: self.base.clone(),
+            written: self.written.clone(),
             read_base: HashSet::new(),
             refs: self.refs.clone(),
             stored_of: HashMap::new(),
@@ -142,7 +150,23 @@ impl KolibrieDB {
     /// [`EntailmentError::Reasoning`] when the SPARQL 1.2 RL or N3 reasoner stops; the store is
     /// left without entailment then
     pub fn set_entailment(&mut self, entailment: Entailment) -> Result<(), EntailmentError> {
+        self.set_entailment_in(entailment, ReasoningScope::default_graph())
+    }
+
+    /// [`Self::set_entailment`] over the graphs `scope` reads, keeping what they entail in the
+    /// graph it writes, which is created if needed: maintained after any change to those graphs
+    /// or to the output graph. Changes to any other graph are not looked at; see
+    /// [`ReasoningScope`]
+    ///
+    /// # Errors
+    /// As [`Self::set_entailment`]
+    pub fn set_entailment_in(
+        &mut self,
+        entailment: Entailment,
+        scope: ReasoningScope,
+    ) -> Result<(), EntailmentError> {
         self.clear_entailment();
+        self.dataset_index.create_graph(scope.write());
         let prefixes = match &entailment {
             Entailment::SparqlRl(set, _) => set.prefixes.clone(),
             Entailment::N3(document) => document.prefixes.clone(),
@@ -150,7 +174,9 @@ impl KolibrieDB {
         };
         self.entailment = Some(Box::new(Maintained {
             spec: entailment,
+            scope,
             base: HashSet::new(),
+            written: HashSet::new(),
             read_base: HashSet::new(),
             refs: HashMap::new(),
             stored_of: HashMap::new(),
@@ -167,15 +193,16 @@ impl KolibrieDB {
         Ok(())
     }
 
-    /// Removes the entailed triples that are not also base triples and stops maintaining them
+    /// Removes the entailed triples that were not also written and stops maintaining them
     pub fn clear_entailment(&mut self) {
         let Some(maintained) = self.entailment.take() else {
             return;
         };
         self.dataset_index.stop_journal();
+        let output = maintained.scope.write();
         for triple in maintained.refs.keys() {
-            if !maintained.base.contains(triple) {
-                self.dataset_index.delete_triple(triple);
+            if !maintained.written.contains(triple) {
+                self.dataset_index.delete_quad(&in_graph(triple, output));
             }
         }
     }
@@ -185,8 +212,9 @@ impl KolibrieDB {
         self.entailment.is_some()
     }
 
-    /// Brings the entailed triples up to date with the changes to the default graph since the
-    /// last call, returning the entailed triples that were added and removed
+    /// Brings the entailed triples up to date with the changes to the graphs the entailment's
+    /// scope reads or writes since the last call, returning the entailed triples that were added
+    /// and removed
     ///
     /// # Errors
     /// As [`Self::set_entailment`]; the entailment is dropped then, and its triples with it
@@ -201,7 +229,7 @@ impl KolibrieDB {
             }
             _ => self.rebuild(&mut maintained),
         };
-        self.dataset_index.start_journal();
+        self.dataset_index.start_journal(maintained.scope.graphs());
         match result {
             Ok(change) => {
                 self.entailment = Some(maintained);
@@ -215,29 +243,44 @@ impl KolibrieDB {
         }
     }
 
-    /// Builds the reasoner afresh over the default graph without the entailed-only triples
+    /// Builds the reasoner afresh over the graphs read, the output graph without the triples
+    /// there only because they are entailed
     fn rebuild(&mut self, maintained: &mut Maintained) -> Result<Change, EntailmentError> {
         self.dataset_index.stop_journal();
+        let output = maintained.scope.write();
         let entailed_only: HashSet<Triple> = maintained
             .refs
             .keys()
-            .filter(|t| !maintained.base.contains(*t))
+            .filter(|t| !maintained.written.contains(*t))
             .cloned()
             .collect();
-        let mut base = HashSet::new();
-        self.dataset_index.for_each_quad_in_graph(
-            GraphId::Default,
-            |subject, predicate, object| {
+        let mut written = HashSet::new();
+        self.dataset_index
+            .for_each_quad_in_graph(output, |subject, predicate, object| {
                 let triple = Triple {
                     subject,
                     predicate,
                     object,
                 };
                 if !entailed_only.contains(&triple) {
-                    base.insert(triple);
+                    written.insert(triple);
                 }
-            },
-        );
+            });
+        let mut base = HashSet::new();
+        if maintained.scope.reads_output() {
+            base.extend(written.iter().cloned());
+        }
+        for graph in maintained.scope.other_reads() {
+            self.dataset_index
+                .for_each_quad_in_graph(graph, |subject, predicate, object| {
+                    base.insert(Triple {
+                        subject,
+                        predicate,
+                        object,
+                    });
+                });
+        }
+        maintained.written = written;
         maintained.base = base;
         maintained.refs.clear();
         maintained.stored_of.clear();
@@ -258,7 +301,9 @@ impl KolibrieDB {
             self.store_fact(maintained, fact, &mut change);
         }
         for triple in entailed_only {
-            if !maintained.refs.contains_key(&triple) && self.dataset_index.delete_triple(&triple) {
+            if !maintained.refs.contains_key(&triple)
+                && self.dataset_index.delete_quad(&in_graph(&triple, output))
+            {
                 change.removed.push(triple);
             }
         }
@@ -266,25 +311,47 @@ impl KolibrieDB {
     }
 
     /// Feeds the base changes a journal recorded to the reasoner and stores what changes
+    ///
+    /// A triple is in the base while any graph read holds it, the output graph counting only
+    /// what was written there; so it is looked up again in every graph read, after the changes,
+    /// rather than taken from the one change that touched it.
     fn apply_journal(
         &mut self,
         maintained: &mut Maintained,
-        changes: Vec<(Triple, bool)>,
+        changes: Vec<(Quad, bool)>,
     ) -> Result<Change, EntailmentError> {
         if changes.is_empty() {
             return Ok(Change::default());
         }
         self.dataset_index.stop_journal();
-        let mut last: HashMap<Triple, bool> = HashMap::new();
-        for (triple, inserted) in changes {
-            last.insert(triple, inserted);
+        let output = maintained.scope.write();
+        let mut touched: HashSet<Triple> = HashSet::new();
+        let mut written: HashMap<Triple, bool> = HashMap::new();
+        for (quad, inserted) in changes {
+            let triple = quad.triple();
+            if quad.graph == output {
+                written.insert(triple.clone(), inserted);
+            }
+            touched.insert(triple);
+        }
+        for (triple, &inserted) in &written {
+            if inserted {
+                maintained.written.insert(triple.clone());
+            } else {
+                maintained.written.remove(triple);
+            }
         }
         let mut insertions = Vec::new();
         let mut deletions = Vec::new();
-        for (triple, &inserted) in &last {
-            if inserted && maintained.base.insert(triple.clone()) {
+        for triple in &touched {
+            let in_base = (maintained.scope.reads_output() && maintained.written.contains(triple))
+                || maintained
+                    .scope
+                    .other_reads()
+                    .any(|graph| self.dataset_index.contains_quad(&in_graph(triple, graph)));
+            if in_base && maintained.base.insert(triple.clone()) {
                 insertions.push(triple.clone());
-            } else if !inserted && maintained.base.remove(triple) {
+            } else if !in_base && maintained.base.remove(triple) {
                 deletions.push(triple.clone());
             }
         }
@@ -326,18 +393,26 @@ impl KolibrieDB {
                 self.store_fact(maintained, fact, &mut change);
             }
         }
+        // A fact the rules read is not kept in the output graph as entailed as well
+        for fact in &read_insertions {
+            if maintained.stored_of.contains_key(fact) {
+                self.unstore_fact(maintained, fact, &mut change);
+            }
+        }
         let removed: HashSet<&Triple> = engine_change.removed.iter().collect();
         for fact in read_deletions {
             if !removed.contains(&fact) && !maintained.stored_of.contains_key(&fact) {
                 self.store_fact(maintained, fact, &mut change);
             }
         }
-        for triple in last.keys() {
-            let kept = maintained.base.contains(triple) || maintained.refs.contains_key(triple);
+        // A write to the output graph cannot take away what is still entailed, nor add it twice
+        for triple in written.keys() {
+            let kept = maintained.written.contains(triple) || maintained.refs.contains_key(triple);
+            let quad = in_graph(triple, output);
             if kept {
-                self.dataset_index.insert_triple(triple);
+                self.dataset_index.insert_quad(&quad);
             } else {
-                self.dataset_index.delete_triple(triple);
+                self.dataset_index.delete_quad(&quad);
             }
         }
         Ok(change)
@@ -446,7 +521,11 @@ impl KolibrieDB {
         for triple in &triples {
             let count = maintained.refs.entry(triple.clone()).or_insert(0);
             *count += 1;
-            if *count == 1 && self.dataset_index.insert_triple(triple) {
+            if *count == 1
+                && self
+                    .dataset_index
+                    .insert_quad(&in_graph(triple, maintained.scope.write()))
+            {
                 change.added.push(triple.clone());
             }
         }
@@ -465,10 +544,24 @@ impl KolibrieDB {
             *count -= 1;
             if *count == 0 {
                 maintained.refs.remove(&triple);
-                if !maintained.base.contains(&triple) && self.dataset_index.delete_triple(&triple) {
+                if !maintained.written.contains(&triple)
+                    && self
+                        .dataset_index
+                        .delete_quad(&in_graph(&triple, maintained.scope.write()))
+                {
                     change.removed.push(triple);
                 }
             }
         }
+    }
+}
+
+/// `triple` in `graph`
+fn in_graph(triple: &Triple, graph: GraphId) -> Quad {
+    Quad {
+        subject: triple.subject,
+        predicate: triple.predicate,
+        object: triple.object,
+        graph,
     }
 }

@@ -17,7 +17,8 @@
 //! - `serialize`: writing RDF/XML, N-Triples, N-Quads, Turtle and TriG
 //! - `parse_rdf_xml`, `parse_turtle`, `parse_n3`, `parse_ntriples`: reading those formats,
 //!   TriG and N-Quads included
-//! - `entailment`: adding what N3 rules entail, so queries see it
+//! - `entailment`: adding what N3 or SPARQL 1.2 RL rules entail, so queries see it
+//! - `scope`: which graphs rules read and which graph their inferences go to
 //! - `extensions`: user-defined functions, rule names, ML and probabilistic state
 
 mod dataset;
@@ -30,6 +31,7 @@ mod parse_rdf_xml;
 mod parse_turtle;
 mod planning_stats;
 mod prefixes;
+mod scope;
 mod serialize;
 mod terms;
 #[cfg(test)]
@@ -37,6 +39,7 @@ mod tests;
 
 pub use maintained::{Entailment, EntailmentError};
 pub use planning_stats::{PlanningStatsPolicy, PlanningStatsSnapshot};
+pub use scope::ReasoningScope;
 pub(crate) use terms::reencode_term_id;
 pub use terms::{DictionaryMut, DictionaryRef, QuotedTriplesMut, QuotedTriplesRef};
 

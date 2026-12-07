@@ -259,6 +259,26 @@ let ntriples_data = r#"
 db.parse_ntriples_and_add(ntriples_data);
 ```
 
+#### Parsing TriG and N-Quads from a String
+
+TriG and N-Quads hold named graphs. Each `g { … }` or `GRAPH g { … }` block of a TriG
+document goes into the named graph `g`; triples outside any block go into the default
+graph. `generate_trig` and `generate_nquads` write every graph back out.
+
+```rust
+let trig_data = r#"
+@prefix ex: <http://example.org/> .
+
+ex:Alice ex:knows ex:Bob .
+ex:people { ex:Bob ex:knows ex:Charlie }
+"#;
+
+db.try_parse_trig(trig_data).expect("the TriG should parse");
+db.parse_nquads_and_add(
+    "<http://example.org/Dan> <http://example.org/knows> <http://example.org/Eve> <http://example.org/people> .\n",
+);
+```
+
 ### Adding Triples Programmatically
 
 Add individual triples directly to the database:
@@ -874,6 +894,41 @@ db.materialize_srl_rules(&rules, Stratification::Chains)
     .expect("the rule set should run");
 ```
 
+**Named graphs.** Rules run on the default graph. A `ReasoningScope` runs them over
+several graphs instead, read together as one, and names the graph what they infer is added
+to. `materialize_srl_rules_in` and `materialize_n3_in` take one:
+
+- `reasoning_scope(read, write)` names each graph by its IRI, or `None` for the default
+  graph. `write` left out means the first graph read. As in SPARQL, a graph the store
+  does not have reads as empty.
+- An inference that a graph read already holds is not added to the output graph.
+- Graphs outside the scope stay as they were. So do the graphs read, other than the
+  output graph.
+- If the output graph is not read, the triples already in it are not read either.
+
+```rust
+use n3::srl::{parse_ruleset, Stratification};
+
+db.try_parse_trig(r#"
+@prefix ex: <http://example.org/> .
+ex:backlog { ex:t1 a ex:Ticket . }
+ex:sprint { ex:t2 a ex:Ticket . }
+"#).expect("the data should parse");
+let rules = parse_ruleset(r#"
+PREFIX ex: <http://example.org/>
+RULE { ?t a ex:Open } WHERE { ?t a ex:Ticket }
+"#, None)
+.expect("the rule set should parse");
+let scope = db
+    .reasoning_scope(
+        &[Some("http://example.org/backlog"), Some("http://example.org/sprint")],
+        Some(Some("http://example.org/open")),
+    )
+    .expect("a scope");
+db.materialize_srl_rules_in(&rules, Stratification::Spec, &scope)
+    .expect("the rule set should run");
+```
+
 **Proofs.** `materialize_srl_proved` also returns a proof of what the rule set inferred.
 It uses the `pe:` vocabulary of Kolibrie's N3 proofs. Each inferred triple gets a step
 naming its rule, the solution the rule fired with and the triples it matched, down to
@@ -891,11 +946,16 @@ The same engine is available in four other places:
 - **Command line:** the `srl_reason` example (`cargo run -p n3 --example srl_reason --
   rules.srl data.ttl`) prints the inference graph. It takes `--strat chains` and
   `--proof`, and checks a result against an expected one with `--expect`.
-- **HTTP server:** the `srl` field of `/query` runs a rule set before the query.
+- **HTTP server:** the `srl` field of `/query` runs a rule set before the query. With
+  `srl_graphs`, a list of graph IRIs (`DEFAULT` names the default graph), it reads those
+  graphs and adds to `srl_into`, the first of them unless set. `/query` takes `trig` and
+  `nquads` as its `format` as well.
   `POST /srl/reason` takes `rules`, `data`, `strategy` and `proof`, and returns the
   inference graph and its strata.
 - **Playground:** a SPARQL RL rule tab.
-- **Python:** `KolibrieDB.materialize_srl(rule_set, strategy="spec")`.
+- **Python:** `KolibrieDB.materialize_srl(rule_set, strategy="spec", graphs=None,
+  into=None)`. `graphs` lists the graphs to read, as `srl_graphs` does over HTTP, and
+  `into` names the output graph.
 
 ### Keeping inferences up to date
 
@@ -954,6 +1014,10 @@ let ancestors = execute(
 - Deleting a triple that is only inferred leaves it in place, as what it was inferred
   from still holds. `clear_entailment` removes the inferred triples and stops keeping
   them.
+- `set_entailment_in(entailment, scope)` takes a `ReasoningScope`, as above. It
+  watches the graphs read and the output graph, and keeps the inferences in the output
+  graph. A triple written to the output graph stays there when it is no longer
+  inferred. A store keeps one entailment, so one scope.
 
 How each rule is kept up to date depends on what it uses. The rules are maintained
 stratum by stratum:
@@ -984,8 +1048,9 @@ rule instances derive each fact in strata without recursion, so a deletion there
 no search. This speeds up large batches of changes but makes loading slower, so it is
 off unless asked for.
 
-In Python, `KolibrieDB.set_entailment(rules, language="srl", strategy="spec")` takes
-SPARQL 1.2 RL (`"srl"`) or N3 (`"n3"`) rules. `maintain_entailment` returns how many
+In Python, `KolibrieDB.set_entailment(rules, language="srl", strategy="spec",
+graphs=None, into=None)` takes SPARQL 1.2 RL (`"srl"`) or N3 (`"n3"`) rules, with a
+scope as for `materialize_srl`. `maintain_entailment` returns how many
 triples were added and removed. `clear_entailment` and `has_entailment` round it off.
 
 ### RDF Stream Processing

@@ -88,6 +88,14 @@ struct QueryRequest {
     /// `chains` for chain stratification; the specification's algorithm otherwise
     #[serde(default)]
     srl_strategy: Option<String>,
+    /// The graphs the `srl` rules read together, each an IRI or `DEFAULT` for the default
+    /// graph; the default graph alone when left out
+    #[serde(default)]
+    srl_graphs: Option<Vec<String>>,
+    /// The graph the `srl` rules add to, named as in `srl_graphs`; the first graph read when
+    /// left out
+    #[serde(default)]
+    srl_into: Option<String>,
     #[serde(default)]
     rule: Option<String>,
     #[serde(default)]
@@ -1171,6 +1179,20 @@ fn execute_sparql_with_policy(
                     database.get_or_build_stats();
                     database.build_all_indexes();
                 }
+                "trig" => {
+                    println!("Parsing TriG dataset...");
+                    if let Err(error) = database.try_parse_trig(rdf_data_for_parse) {
+                        return json_error_response(&format!("TriG: {error}"));
+                    }
+                    database.get_or_build_stats();
+                    database.build_all_indexes();
+                }
+                "nquads" => {
+                    println!("Parsing N-Quads data...");
+                    database.parse_nquads_and_add(rdf_data_for_parse);
+                    database.get_or_build_stats();
+                    database.build_all_indexes();
+                }
                 "rdfxml" | _ => {
                     println!("Parsing RDF/XML data...");
                     database.parse_rdf(rdf_data_for_parse);
@@ -1251,8 +1273,24 @@ fn execute_sparql_with_policy(
 
     if let Some(text) = request.srl.as_deref().filter(|t| !t.trim().is_empty()) {
         let stratification = srl_stratification(request.srl_strategy.as_deref());
-        let materialised = n3::srl::parse_ruleset(text, None)
-            .and_then(|set| database.materialize_srl_rules(&set, stratification));
+        let graphs: Vec<&str> = request
+            .srl_graphs
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|g| !g.trim().is_empty())
+            .collect();
+        let into = request.srl_into.as_deref().filter(|g| !g.trim().is_empty());
+        let materialised = n3::srl::parse_ruleset(text, None).and_then(|set| {
+            let scope = if graphs.is_empty() && into.is_none() {
+                kolibrie::database::ReasoningScope::default_graph()
+            } else if graphs.is_empty() {
+                database.reasoning_scope_named(&["DEFAULT"], into)?
+            } else {
+                database.reasoning_scope_named(&graphs, into)?
+            };
+            database.materialize_srl_rules_in(&set, stratification, &scope)
+        });
         match materialised {
             Ok(added) => {
                 println!("SPARQL 1.2 RL inferred {added} triple(s)");
@@ -1564,6 +1602,40 @@ mod tests {
         .to_string();
         let response = super::execute_sparql_with_context(&body);
         assert!(response.contains("http://example/a"), "{response}");
+    }
+
+    #[test]
+    fn srl_rules_read_the_graphs_asked_for_into_the_graph_asked_for() {
+        let body = |graphs: serde_json::Value, into: serde_json::Value| {
+            serde_json::json!({
+                "sparql": "PREFIX : <http://example/> \
+                           SELECT ?g ?x WHERE { GRAPH ?g { ?x :q :yes } }",
+                "rdf": "@prefix : <http://example/> .\n:d :p :z .\n\
+                        :g1 { :a :p :z }\n:g2 { :b :p :z }\n:g3 { :c :p :z }",
+                "format": "trig",
+                "srl": "PREFIX : <http://example/> RULE { ?x :q :yes } WHERE { ?x :p :z }",
+                "srl_graphs": graphs,
+                "srl_into": into
+            })
+            .to_string()
+        };
+        let response = super::execute_sparql_with_context(&body(
+            serde_json::json!(["http://example/g1", "DEFAULT"]),
+            serde_json::json!("http://example/out"),
+        ));
+        for inferred in ["http://example/a", "http://example/d", "http://example/out"] {
+            assert!(response.contains(inferred), "{inferred}: {response}");
+        }
+        for elsewhere in ["http://example/b", "http://example/c", "http://example/g1"] {
+            assert!(!response.contains(elsewhere), "{elsewhere}: {response}");
+        }
+
+        let response = super::execute_sparql_with_context(&body(
+            serde_json::json!(["http://example/g2"]),
+            serde_json::Value::Null,
+        ));
+        assert!(response.contains("http://example/g2"), "{response}");
+        assert!(!response.contains("http://example/a"), "{response}");
     }
 
     fn register(body: serde_json::Value) -> (String, usize) {
