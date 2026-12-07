@@ -931,7 +931,9 @@ The same engine is available in four other places:
 - **Command line:** the `srl_reason` example (`cargo run -p n3 --example srl_reason --
   rules.srl data.ttl`) prints the inference graph. It takes `--strat chains` and
   `--proof`, and checks a result against an expected one with `--expect`.
-- **HTTP server:** the `srl` field of `/query` runs a rule set before the query.
+- **HTTP server:** the `srl` field of `/query` runs a rule set before the query, on
+  the named graph `srl_graph` names if it is set. `/query` takes `trig` and `nquads`
+  as its `format` as well.
   `POST /srl/reason` takes `rules`, `data`, `strategy` and `proof`, and returns the
   inference graph and its strata.
 - **Playground:** a SPARQL RL rule tab.

@@ -88,6 +88,9 @@ struct QueryRequest {
     /// `chains` for chain stratification; the specification's algorithm otherwise
     #[serde(default)]
     srl_strategy: Option<String>,
+    /// The IRI of the named graph the `srl` rules read and add to; the default graph otherwise
+    #[serde(default)]
+    srl_graph: Option<String>,
     #[serde(default)]
     rule: Option<String>,
     #[serde(default)]
@@ -1171,6 +1174,20 @@ fn execute_sparql_with_policy(
                     database.get_or_build_stats();
                     database.build_all_indexes();
                 }
+                "trig" => {
+                    println!("Parsing TriG dataset...");
+                    if let Err(error) = database.try_parse_trig(rdf_data_for_parse) {
+                        return json_error_response(&format!("TriG: {error}"));
+                    }
+                    database.get_or_build_stats();
+                    database.build_all_indexes();
+                }
+                "nquads" => {
+                    println!("Parsing N-Quads data...");
+                    database.parse_nquads_and_add(rdf_data_for_parse);
+                    database.get_or_build_stats();
+                    database.build_all_indexes();
+                }
                 "rdfxml" | _ => {
                     println!("Parsing RDF/XML data...");
                     database.parse_rdf(rdf_data_for_parse);
@@ -1251,8 +1268,14 @@ fn execute_sparql_with_policy(
 
     if let Some(text) = request.srl.as_deref().filter(|t| !t.trim().is_empty()) {
         let stratification = srl_stratification(request.srl_strategy.as_deref());
-        let materialised = n3::srl::parse_ruleset(text, None)
-            .and_then(|set| database.materialize_srl_rules(&set, stratification));
+        let graph = request
+            .srl_graph
+            .as_deref()
+            .filter(|g| !g.trim().is_empty());
+        let materialised = n3::srl::parse_ruleset(text, None).and_then(|set| match graph {
+            Some(graph) => database.materialize_srl_rules_in_graph(&set, stratification, graph),
+            None => database.materialize_srl_rules(&set, stratification),
+        });
         match materialised {
             Ok(added) => {
                 println!("SPARQL 1.2 RL inferred {added} triple(s)");
@@ -1564,6 +1587,29 @@ mod tests {
         .to_string();
         let response = super::execute_sparql_with_context(&body);
         assert!(response.contains("http://example/a"), "{response}");
+    }
+
+    #[test]
+    fn srl_rules_run_on_the_named_graph_asked_for() {
+        let body = |graph: &str| {
+            serde_json::json!({
+                "sparql": "PREFIX : <http://example/> \
+                           SELECT ?g ?x WHERE { GRAPH ?g { ?x :q :yes } }",
+                "rdf": "@prefix : <http://example/> .\n:d :p :z .\n\
+                        :g1 { :a :p :z }\n:g2 { :b :p :z }",
+                "format": "trig",
+                "srl": "PREFIX : <http://example/> RULE { ?x :q :yes } WHERE { ?x :p :z }",
+                "srl_graph": graph
+            })
+            .to_string()
+        };
+        let response = super::execute_sparql_with_context(&body("http://example/g1"));
+        assert!(response.contains("http://example/a"), "{response}");
+        assert!(!response.contains("http://example/b"), "{response}");
+        assert!(!response.contains("http://example/d"), "{response}");
+
+        let response = super::execute_sparql_with_context(&body("http://example/g3"));
+        assert!(response.contains("no graph named"), "{response}");
     }
 
     fn register(body: serde_json::Value) -> (String, usize) {
