@@ -70,7 +70,7 @@ impl TermStore {
 
     /// The id of an already-interned spelling, without interning anything
     pub fn lookup(&self, spelling: &str) -> Option<u32> {
-        self.dictionary.string_to_id.get(spelling).copied()
+        self.dictionary.lookup(spelling)
     }
 
     /// Interns a node; variables inside it become quoted-variable terms

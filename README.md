@@ -259,6 +259,26 @@ let ntriples_data = r#"
 db.parse_ntriples_and_add(ntriples_data);
 ```
 
+#### Parsing TriG and N-Quads from a String
+
+TriG and N-Quads hold named graphs. Each `g { … }` or `GRAPH g { … }` block of a TriG
+document goes into the named graph `g`; triples outside any block go into the default
+graph. `generate_trig` and `generate_nquads` write every graph back out.
+
+```rust
+let trig_data = r#"
+@prefix ex: <http://example.org/> .
+
+ex:Alice ex:knows ex:Bob .
+ex:people { ex:Bob ex:knows ex:Charlie }
+"#;
+
+db.try_parse_trig(trig_data).expect("the TriG should parse");
+db.parse_nquads_and_add(
+    "<http://example.org/Dan> <http://example.org/knows> <http://example.org/Eve> <http://example.org/people> .\n",
+);
+```
+
 ### Adding Triples Programmatically
 
 Add individual triples directly to the database:
@@ -871,6 +891,26 @@ RULE { ?x ex:root true } WHERE { ?x ex:node true NOT { ?x ex:parent ?p } }
 "#, None)
 .expect("the rule set should parse");
 db.materialize_srl_rules(&rules, Stratification::Chains)
+    .expect("the rule set should run");
+```
+
+**Named graphs.** Rules run on the default graph. `materialize_srl_rules_in_graph` runs
+them on one named graph instead: they read only that graph, and what they infer goes back
+into it. Every other graph, the default graph included, stays as it was:
+
+```rust
+use n3::srl::{parse_ruleset, Stratification};
+
+db.try_parse_trig(r#"
+@prefix ex: <http://example.org/> .
+ex:backlog { ex:t1 a ex:Ticket . }
+"#).expect("the data should parse");
+let rules = parse_ruleset(r#"
+PREFIX ex: <http://example.org/>
+RULE { ?t a ex:Open } WHERE { ?t a ex:Ticket }
+"#, None)
+.expect("the rule set should parse");
+db.materialize_srl_rules_in_graph(&rules, Stratification::Spec, "http://example.org/backlog")
     .expect("the rule set should run");
 ```
 

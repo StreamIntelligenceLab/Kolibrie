@@ -14,7 +14,7 @@ use super::KolibrieDB;
 use n3::srl::{RuleSet, SrlReasoner, Stratification};
 use n3::terms::{Compound, TermStore};
 use n3::{N3Error, N3Reasoner};
-use shared::dataset_index::DatasetIndex;
+use shared::dataset_index::{DatasetIndex, GraphId, Quad};
 use shared::quoted_triple_store::{is_quoted_triple_id, QuotedTripleStore};
 use shared::rdf_term;
 use shared::triple::Triple;
@@ -113,7 +113,7 @@ impl KolibrieDB {
         set: &RuleSet,
         stratification: Stratification,
     ) -> Result<Vec<Triple>, N3Error> {
-        self.run_srl(set, stratification, None)
+        self.run_srl(set, stratification, None, GraphId::Default)
             .map(|(triples, _)| triples)
     }
 
@@ -131,17 +131,54 @@ impl KolibrieDB {
         source: &str,
         graphs: Vec<(String, Option<String>)>,
     ) -> Result<(Vec<Triple>, String), N3Error> {
-        self.run_srl(set, stratification, Some((source, graphs)))
-            .map(|(triples, proof)| (triples, proof.unwrap_or_default()))
+        self.run_srl(
+            set,
+            stratification,
+            Some((source, graphs)),
+            GraphId::Default,
+        )
+        .map(|(triples, proof)| (triples, proof.unwrap_or_default()))
     }
 
-    /// Runs a rule set over the store and adds what it infers, with a proof when `proof` names
-    /// the source to attribute the store's triples to
+    /// [`Self::materialize_srl_rules`] over the named graph `graph` instead of the default
+    /// graph: the rules read only that graph, and what they infer, DATA blocks included, is
+    /// added to it. `graph` is the graph's IRI, with or without angle brackets
+    ///
+    /// # Errors
+    /// As [`Self::materialize_srl_rules`], and [`N3Error::Unsupported`] when the store has no
+    /// graph named `graph`; the store is unchanged then
+    pub fn materialize_srl_rules_in_graph(
+        &mut self,
+        set: &RuleSet,
+        stratification: Stratification,
+        graph: &str,
+    ) -> Result<usize, N3Error> {
+        let name = graph
+            .trim()
+            .strip_prefix('<')
+            .and_then(|name| name.strip_suffix('>'))
+            .unwrap_or(graph.trim());
+        let id = self
+            .dictionary
+            .read()
+            .lookup(name)
+            .map(GraphId::Named)
+            .filter(|&id| self.dataset_index.graph_exists(id))
+            .ok_or_else(|| N3Error::Unsupported(format!("no graph named <{name}>")))?;
+        self.run_srl(set, stratification, None, id)
+            .map(|(triples, _)| triples.len())
+    }
+
+    /// Runs a rule set over one graph of the store and adds what it infers to that graph, with
+    /// a proof when `proof` names the source to attribute the store's triples to. A named graph
+    /// is moved out to be the reasoner's default graph for the run and moved back after it, so
+    /// no other graph is touched
     fn run_srl(
         &mut self,
         set: &RuleSet,
         stratification: Stratification,
         proof: Option<(&str, Vec<(String, Option<String>)>)>,
+        graph: GraphId,
     ) -> Result<(Vec<Triple>, Option<String>), N3Error> {
         let mut terms = self.dictionary.write();
         let mut store = TermStore::new();
@@ -150,7 +187,10 @@ impl KolibrieDB {
             .quoted_triple_store
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut index = std::mem::take(&mut self.dataset_index);
+        let mut index = match graph {
+            GraphId::Default => std::mem::take(&mut self.dataset_index),
+            GraphId::Named(id) => self.dataset_index.take_named_graph(id),
+        };
         // The reasoner reads triple terms as its own formulas, put back as stored afterwards
         let restored = triple_terms_as_formulas(&mut index, &mut store, &quoted);
         let mut reasoner = SrlReasoner::with_store(store);
@@ -180,14 +220,24 @@ impl KolibrieDB {
             index.delete_triple(&read);
             index.insert_triple(&stored);
         }
-        self.dataset_index = index;
+        match graph {
+            GraphId::Default => self.dataset_index = index,
+            GraphId::Named(id) => self.dataset_index.put_named_graph(id, index),
+        }
         let triples = triples?;
         for (prefix, iri) in &set.prefixes {
             self.prefixes.insert(prefix.clone(), iri.clone());
         }
         let added = triples
             .into_iter()
-            .filter(|triple| self.insert_triple(triple))
+            .filter(|triple| {
+                self.dataset_index.insert_quad(&Quad {
+                    subject: triple.subject,
+                    predicate: triple.predicate,
+                    object: triple.object,
+                    graph,
+                })
+            })
             .collect();
         Ok((added, written))
     }

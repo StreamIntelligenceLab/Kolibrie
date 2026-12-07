@@ -47,6 +47,11 @@ impl Dictionary {
         }
     }
 
+    /// The id of an already-interned `value`, interning nothing
+    pub fn lookup(&self, value: &str) -> Option<u32> {
+        self.string_to_id.get(value).copied()
+    }
+
     /// Returns `value`'s id, interning it if this is the first time it is seen
     pub fn encode(&mut self, value: &str) -> u32 {
         if let Some(&id) = self.string_to_id.get(value) {

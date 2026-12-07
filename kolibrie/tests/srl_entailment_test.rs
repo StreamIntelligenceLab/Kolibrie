@@ -138,3 +138,138 @@ fn rules_match_stored_triple_terms() {
         "the stored triple term is still there"
     );
 }
+
+/// The data of [`DATA`] in the named graph `ex:g1`, a different student in `ex:g2`, and one
+/// default-graph triple
+const TRIG: &str = "@prefix ex: <http://example.org/> .\n\
+                    ex:dave a ex:Student .\n\
+                    ex:g1 { ex:alice a ex:Student ; ex:age 20 ; ex:supervisor ex:bob .\n\
+                            ex:bob a ex:Professor ; ex:age 47 .\n\
+                            ex:carol a ex:Student ; ex:age 31 ;\n\
+                                     ex:claims <<( ex:carol ex:age 31 )>> . }\n\
+                    ex:g2 { ex:erin a ex:Student . }\n";
+
+const SUBCLASS_RULES: &str = "DATA { ex:Student rdfs:subClassOf ex:Person . \
+                              ex:Professor rdfs:subClassOf ex:Person }\n\
+                              RULE { ?x a ?d } WHERE { ?x a ?c . ?c rdfs:subClassOf ?d }";
+
+fn graphs() -> KolibrieDB {
+    let mut database = KolibrieDB::new();
+    database
+        .try_parse_trig(TRIG)
+        .expect("the data should parse");
+    database
+}
+
+fn rules(text: &str) -> n3::srl::RuleSet {
+    n3::srl::parse_ruleset(&format!("{PREFIX}{text}"), None).expect("the rules should parse")
+}
+
+/// Every quad, its graph first, the default graph spelled `default`
+fn quads(database: &mut KolibrieDB) -> Vec<Vec<String>> {
+    let mut rows = select(
+        database,
+        "SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }",
+    );
+    for row in select(database, "SELECT ?s ?p ?o WHERE { ?s ?p ?o }") {
+        rows.push([vec!["default".to_string()], row].concat());
+    }
+    rows.sort();
+    rows
+}
+
+#[test]
+fn rules_on_a_named_graph_read_and_extend_only_that_graph() {
+    let mut database = graphs();
+    let before = quads(&mut database);
+    let added = database
+        .materialize_srl_rules_in_graph(
+            &rules(SUBCLASS_RULES),
+            n3::srl::Stratification::Spec,
+            "http://example.org/g1",
+        )
+        .expect("the rule set should run");
+    assert_eq!(added, 5, "two DATA triples and three derived types");
+
+    assert_eq!(
+        select(
+            &mut database,
+            "SELECT ?x WHERE { GRAPH ex:g1 { ?x a ex:Person } }"
+        ),
+        vec![
+            vec!["http://example.org/alice".to_string()],
+            vec!["http://example.org/bob".to_string()],
+            vec!["http://example.org/carol".to_string()],
+        ]
+    );
+    let after = quads(&mut database);
+    let new: Vec<_> = after.iter().filter(|row| !before.contains(row)).collect();
+    assert_eq!(new.len(), 5);
+    assert!(
+        new.iter().all(|row| row[0] == "http://example.org/g1"),
+        "everything inferred is in ex:g1: {new:?}"
+    );
+    assert!(before.iter().all(|row| after.contains(row)));
+}
+
+#[test]
+fn rules_on_a_named_graph_match_its_triple_terms() {
+    let mut database = graphs();
+    database
+        .materialize_srl_rules_in_graph(
+            &rules("RULE { ?x ex:claimedAge ?a } WHERE { ?x ex:claims <<( ?x ex:age ?a )>> }"),
+            n3::srl::Stratification::Spec,
+            "<http://example.org/g1>",
+        )
+        .expect("the rule set should run");
+    assert_eq!(
+        select(
+            &mut database,
+            "SELECT ?x WHERE { GRAPH ex:g1 { ?x ex:claimedAge ?a } }"
+        ),
+        vec![vec!["http://example.org/carol".to_string()]]
+    );
+    assert_eq!(
+        select(
+            &mut database,
+            "SELECT ?t WHERE { GRAPH ex:g1 { ex:carol ex:claims ?t } }"
+        )
+        .len(),
+        1,
+        "the stored triple term is put back as it was"
+    );
+}
+
+#[test]
+fn a_failing_rule_set_leaves_the_named_graph_unchanged() {
+    let mut database = graphs();
+    let before = quads(&mut database);
+    let result = database.materialize_srl_rules_in_graph(
+        &rules("RULE { ?s ex:p \"ABC\" } WHERE { ?s ex:age ?a NOT { ?s ex:p \"ABC\" } }"),
+        n3::srl::Stratification::Spec,
+        "http://example.org/g1",
+    );
+    assert!(
+        matches!(result, Err(N3Error::Unstratifiable(_))),
+        "{result:?}"
+    );
+    assert_eq!(quads(&mut database), before);
+}
+
+#[test]
+fn rules_on_an_unknown_graph_are_refused() {
+    let mut database = graphs();
+    let before = quads(&mut database);
+    for name in ["http://example.org/nowhere", "http://example.org/alice"] {
+        let result = database.materialize_srl_rules_in_graph(
+            &rules(SUBCLASS_RULES),
+            n3::srl::Stratification::Spec,
+            name,
+        );
+        assert!(
+            matches!(&result, Err(N3Error::Unsupported(message)) if message.contains(name)),
+            "{result:?}"
+        );
+    }
+    assert_eq!(quads(&mut database), before);
+}
