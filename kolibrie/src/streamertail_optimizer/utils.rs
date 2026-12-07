@@ -399,26 +399,6 @@ pub(crate) fn query_instant() -> String {
     shared::expr::numeric::utc_now()
 }
 
-/// The SPARQL keyword naming a graph-pattern form, for error messages
-pub(crate) fn pattern_feature_name(pattern: &GroupGraphPattern<'_>) -> &'static str {
-    match pattern {
-        GroupGraphPattern::Unit | GroupGraphPattern::Join(_) => "a group graph pattern",
-        GroupGraphPattern::Bgp(_) => "a basic graph pattern",
-        GroupGraphPattern::Union(_) => "UNION",
-        GroupGraphPattern::Graph { .. } => "GRAPH",
-        GroupGraphPattern::Filter(_) => "FILTER",
-        GroupGraphPattern::Bind(_) | GroupGraphPattern::BindExpression { .. } => {
-            "BIND of a general expression"
-        }
-        GroupGraphPattern::Values(_) => "VALUES",
-        GroupGraphPattern::SubQuery(_) => "a sub-select",
-        GroupGraphPattern::Optional(_) => "OPTIONAL",
-        GroupGraphPattern::Minus(_) => "MINUS",
-        GroupGraphPattern::Service { .. } => "SERVICE",
-        GroupGraphPattern::Path(_) => "a property path",
-    }
-}
-
 pub(crate) fn append_join(left: LogicalOperator, right: LogicalOperator) -> LogicalOperator {
     if matches!(left, LogicalOperator::Unit) {
         right

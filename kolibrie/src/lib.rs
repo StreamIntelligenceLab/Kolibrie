@@ -28,6 +28,7 @@ pub mod program;
 /// Building a query programmatically instead of writing SPARQL text
 pub mod query_builder;
 pub mod query_error;
+pub mod results;
 pub mod rsp;
 /// The RDF stream processing engine: named streams, windows, and their joins
 pub mod rsp_engine;
@@ -35,6 +36,8 @@ pub mod rule_execution;
 pub mod sparql_protocol;
 pub mod stats;
 pub mod streamertail_optimizer;
+mod template;
+mod update;
 /// Small helpers: user-defined function wrappers, timestamps, a demo server
 pub mod utils;
 

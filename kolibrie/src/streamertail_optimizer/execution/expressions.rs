@@ -15,6 +15,7 @@
 //! pass under the write lock, per operator rather than per row, and only for terms the dictionary
 //! does not hold yet.
 
+use super::parallel::MIN_ROWS_PER_TASK;
 use crate::database::KolibrieDB;
 use rayon::prelude::*;
 use shared::dictionary::Dictionary;
@@ -192,11 +193,16 @@ fn evaluate_rows(
 /// Dictionary ids for computed values: those the dictionary holds are looked up in parallel under
 /// the read lock; the rest are added in one pass under the write lock
 pub(crate) fn encode_values(values: Vec<Option<Node>>, database: &KolibrieDB) -> Vec<u32> {
-    let spellings: Vec<Option<Spelled>> = values.into_par_iter().map(|v| v.map(spell)).collect();
+    let spellings: Vec<Option<Spelled>> = values
+        .into_par_iter()
+        .with_min_len(MIN_ROWS_PER_TASK)
+        .map(|v| v.map(spell))
+        .collect();
     let mut ids: Vec<u32> = {
         let dictionary = database.dictionary.read();
         spellings
             .par_iter()
+            .with_min_len(MIN_ROWS_PER_TASK)
             .map(|spelled| match spelled {
                 Some(Spelled::Term(text)) => dictionary
                     .string_to_id

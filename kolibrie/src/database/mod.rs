@@ -77,6 +77,8 @@ pub struct KolibrieDB {
     implicit_neural_materialization: bool,
     training_seed: Option<u64>,
     entailment: Option<Box<maintained::Maintained>>,
+    /// The directory SPARQL `LOAD` may read files under; `None` refuses every `LOAD`
+    load_root: Option<std::path::PathBuf>,
 }
 
 impl KolibrieDB {
@@ -113,6 +115,38 @@ impl KolibrieDB {
             implicit_neural_materialization: true,
             training_seed: None,
             entailment: None,
+            load_root: None,
+        }
+    }
+
+    /// Lets SPARQL `LOAD` read `file:` IRIs naming files under `directory`. A new store refuses
+    /// every `LOAD`, so a client of the SPARQL protocol cannot read the server's files unless
+    /// the application allows a directory.
+    ///
+    /// # Errors
+    /// Returns the error of resolving `directory`, which must exist.
+    pub fn allow_file_load(&mut self, directory: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        self.load_root = Some(std::fs::canonicalize(directory)?);
+        Ok(())
+    }
+
+    /// The file `LOAD` may read for `path`, when it lies under the allowed directory
+    pub(crate) fn loadable_path(&self, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        let Some(root) = &self.load_root else {
+            return Err(format!(
+                "cannot LOAD {}: LOAD is off; KolibrieDB::allow_file_load turns it on for a directory",
+                path.display()
+            ));
+        };
+        let resolved = std::fs::canonicalize(path)
+            .map_err(|error| format!("cannot LOAD {}: {error}", path.display()))?;
+        if resolved.starts_with(root) {
+            Ok(resolved)
+        } else {
+            Err(format!(
+                "cannot LOAD {}: it is outside the directory LOAD may read",
+                path.display()
+            ))
         }
     }
 }

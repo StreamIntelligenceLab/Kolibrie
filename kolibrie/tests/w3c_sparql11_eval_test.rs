@@ -22,7 +22,8 @@
 mod w3c_eval;
 
 use kolibrie::database::KolibrieDB;
-use kolibrie::execute_query::{execute, execute_sparql_update};
+use kolibrie::execute_query::{execute_query_results, execute_sparql_update};
+use kolibrie::results::{QueryResults, ResultFormat};
 use kolibrie::parser::parse_combined_query;
 use n3::syntax::Node;
 use shared::query::SparqlOperation;
@@ -149,24 +150,78 @@ fn run_query(case: &Case) -> Result<(), String> {
         .collect();
     load(&mut database, &named)?;
 
-    if case.kind == Kind::CsvResult {
-        return Err("no SPARQL CSV results writer yet".to_string());
-    }
     let result = case.result.as_ref().ok_or("no mf:result")?;
+    let results = execute_query_results(&text, &mut database).map_err(|error| error.to_string())?;
+    if case.kind == Kind::CsvResult {
+        let written = results.write(ResultFormat::Csv)?;
+        let expected = fs::read_to_string(result)
+            .map_err(|error| format!("cannot read {}: {error}", result.display()))?;
+        let (expected_variables, expected_rows) = read_csv(&expected)?;
+        let (variables, rows) = read_csv(&written)?;
+        if expected_variables != variables || !same_bag(&expected_rows, &rows) {
+            return Err(format!(
+                "CSV differs
+  expected:
+{expected}
+  actual:
+{written}"
+            ));
+        }
+        return Ok(());
+    }
     let (expected, ordered) = expected_answer(result, shape.form)?;
 
-    if shape.form != "SELECT" {
-        // Only SELECT answers through `execute`; the other forms are refused for now
-        execute(&text, &mut database).map_err(|error| error.to_string())?;
-        return Err(format!("{} is not answered yet", shape.form));
-    }
-    let solutions = execute(&text, &mut database).map_err(|error| error.to_string())?;
-    let Answer::Solutions {
-        variables: expected_variables,
-        rows: expected_rows,
-    } = expected
+    let solutions = match (results, expected) {
+        (QueryResults::Boolean(actual), Answer::Boolean(expected)) => {
+            return if actual == expected {
+                Ok(())
+            } else {
+                Err(format!("expected {expected}, answered {actual}"))
+            };
+        }
+        (QueryResults::Graph(triples), Answer::Graph(expected)) => {
+            let mut actual = Vec::with_capacity(triples.len());
+            for triple in &triples {
+                let [subject, predicate, object] = triple.terms();
+                actual.push(n3::syntax::Statement::new(
+                    w3c_eval::terms::from_kolibrie(subject)?,
+                    w3c_eval::terms::from_kolibrie(predicate)?,
+                    w3c_eval::terms::from_kolibrie(object)?,
+                ));
+            }
+            return if same_graph(&expected, &actual) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "graphs differ
+  expected:
+{}
+  actual:
+{}",
+                    describe_graph(&expected),
+                    describe_graph(&actual)
+                ))
+            };
+        }
+        (QueryResults::Solutions(solutions), expected @ Answer::Solutions { .. }) => {
+            (solutions, expected)
+        }
+        (actual, _) => {
+            return Err(format!(
+                "a {} test answered with the wrong form: {actual:?}",
+                shape.form
+            ))
+        }
+    };
+    let (
+        solutions,
+        Answer::Solutions {
+            variables: expected_variables,
+            rows: expected_rows,
+        },
+    ) = solutions
     else {
-        return Err("a SELECT test expects solutions".to_string());
+        unreachable!("matched above")
     };
 
     let mut variables = expected_variables.clone();
@@ -233,6 +288,51 @@ fn run_query(case: &Case) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The variables and rows of SPARQL CSV results. CSV does not tell an IRI from a string, so
+/// every value reads as a plain literal, a `_:` value as a blank node, an empty field as unbound
+fn read_csv(text: &str) -> Result<(Vec<String>, Vec<Row>), String> {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut record = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' if quoted && characters.peek() == Some(&'"') => {
+                characters.next();
+                field.push('"');
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => record.push(std::mem::take(&mut field)),
+            '\r' if !quoted => {}
+            '\n' if !quoted => {
+                record.push(std::mem::take(&mut field));
+                records.push(std::mem::take(&mut record));
+            }
+            _ => field.push(character),
+        }
+    }
+    if !field.is_empty() || !record.is_empty() {
+        record.push(field);
+        records.push(record);
+    }
+    let mut records = records.into_iter();
+    let variables = records.next().ok_or("CSV results without a header")?;
+    let rows = records
+        .map(|record| {
+            record
+                .into_iter()
+                .map(|value| match value.strip_prefix("_:") {
+                    _ if value.is_empty() => None,
+                    Some(label) => Some(Node::Blank(label.to_string())),
+                    None => Some(w3c_eval::terms::literal(&value, None, None)),
+                })
+                .collect()
+        })
+        .collect();
+    Ok((variables, rows))
 }
 
 /// Runs an update test

@@ -18,9 +18,10 @@ use super::node::{
 };
 use super::numeric::datetime_seconds;
 use super::text::{md5_hex, rust_replacement, sha1_hex, sha2_hex, uuid_of, with_regex};
-use super::value::{float_lexical, Arith, Decimal, Num};
+use super::value::{float_lexical, Arith, Decimal, Num, INTEGER_TYPES};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// An expression evaluation error, which SPARQL treats as neither true nor false
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,61 +93,118 @@ impl Context<'_> {
 pub trait Solution {
     /// The term the variable is bound to, if any
     fn term(&self, name: &str) -> Option<Node>;
+
+    /// The term the variable is bound to, lent or shared where the solution holds it, so reading
+    /// a variable need not copy its term
+    fn operand(&self, name: &str) -> Option<Operand<'_>> {
+        self.term(name).map(Operand::Owned)
+    }
+
+    /// Whether the variable is bound, without reading its term
+    fn is_bound(&self, name: &str) -> bool {
+        self.operand(name).is_some()
+    }
 }
 
 impl Solution for HashMap<String, Node> {
     fn term(&self, name: &str) -> Option<Node> {
         self.get(name).cloned()
     }
+
+    fn operand(&self, name: &str) -> Option<Operand<'_>> {
+        self.get(name).map(Operand::Borrowed)
+    }
+
+    fn is_bound(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
+}
+
+/// A term an expression reads: lent by the expression or the solution, shared with a solution's
+/// term cache, or computed. Constants and variables are read without copying their terms
+#[derive(Debug, Clone)]
+pub enum Operand<'a> {
+    /// A term held elsewhere for at least as long as the evaluation
+    Borrowed(&'a Node),
+    /// A term held by a cache that other rows read too
+    Shared(Rc<Node>),
+    /// A term computed for this evaluation
+    Owned(Node),
+}
+
+impl Operand<'_> {
+    /// The term, copied only where it is held elsewhere
+    pub fn into_node(self) -> Node {
+        match self {
+            Operand::Borrowed(node) => node.clone(),
+            Operand::Shared(node) => Rc::try_unwrap(node).unwrap_or_else(|node| (*node).clone()),
+            Operand::Owned(node) => node,
+        }
+    }
+}
+
+impl std::ops::Deref for Operand<'_> {
+    type Target = Node;
+
+    fn deref(&self) -> &Node {
+        match self {
+            Operand::Borrowed(node) => node,
+            Operand::Shared(node) => node,
+            Operand::Owned(node) => node,
+        }
+    }
 }
 
 /// Evaluates an expression under a solution
 pub fn evaluate(expr: &Expr, binding: &dyn Solution, cx: &mut Context<'_>) -> Value {
+    operand(expr, binding, cx).map(Operand::into_node)
+}
+
+/// The effective boolean value of an expression under a solution, as `ebv` of [`evaluate`]'s
+/// value, without building the boolean literals that comparisons and tests would return
+///
+/// # Errors
+/// [`Error`] where the expression is an error or its value has no effective boolean value
+pub fn truth(expr: &Expr, binding: &dyn Solution, cx: &mut Context<'_>) -> Result<bool, Error> {
     match expr {
-        Expr::Var(name) => binding.term(name).ok_or(Error),
-        Expr::Const(node) => Ok(node.clone()),
         Expr::Or(a, b) => {
-            let left = evaluate(a, binding, cx).and_then(|v| ebv(&v));
+            let left = truth(a, binding, cx);
             if left == Ok(true) {
-                return Ok(boolean(true));
+                return Ok(true);
             }
-            let right = evaluate(b, binding, cx).and_then(|v| ebv(&v));
-            match (left, right) {
-                (_, Ok(true)) => Ok(boolean(true)),
-                (Ok(false), Ok(false)) => Ok(boolean(false)),
+            match (left, truth(b, binding, cx)) {
+                (_, Ok(true)) => Ok(true),
+                (Ok(false), Ok(false)) => Ok(false),
                 _ => Err(Error),
             }
         }
         Expr::And(a, b) => {
-            let left = evaluate(a, binding, cx).and_then(|v| ebv(&v));
+            let left = truth(a, binding, cx);
             if left == Ok(false) {
-                return Ok(boolean(false));
+                return Ok(false);
             }
-            let right = evaluate(b, binding, cx).and_then(|v| ebv(&v));
-            match (left, right) {
-                (_, Ok(false)) => Ok(boolean(false)),
-                (Ok(true), Ok(true)) => Ok(boolean(true)),
+            match (left, truth(b, binding, cx)) {
+                (_, Ok(false)) => Ok(false),
+                (Ok(true), Ok(true)) => Ok(true),
                 _ => Err(Error),
             }
         }
-        Expr::Not(a) => Ok(boolean(!ebv(&evaluate(a, binding, cx)?)?)),
-        Expr::Negate(a) => Ok(number(&evaluate(a, binding, cx)?)?.negate().literal()),
-        Expr::Plus(a) => Ok(number(&evaluate(a, binding, cx)?)?.literal()),
-        Expr::Binary(op, a, b) => {
-            let left = evaluate(a, binding, cx)?;
-            let right = evaluate(b, binding, cx)?;
-            binary(*op, &left, &right)
+        Expr::Not(a) => Ok(!truth(a, binding, cx)?),
+        Expr::Binary(op, a, b) if is_comparison(*op) => {
+            let left = operand(a, binding, cx)?;
+            let right = operand(b, binding, cx)?;
+            compare(*op, &left, &right)
         }
         Expr::In {
             value,
             list,
             negated,
         } => {
-            let value = evaluate(value, binding, cx)?;
+            let value = operand(value, binding, cx)?;
             let mut error = false;
             for candidate in list {
-                match evaluate(candidate, binding, cx).and_then(|c| equals(&value, &c)) {
-                    Ok(true) => return Ok(boolean(!negated)),
+                match operand(candidate, binding, cx).and_then(|c| equals(&value, &c)) {
+                    Ok(true) => return Ok(!negated),
                     Ok(false) => {}
                     Err(_) => error = true,
                 }
@@ -154,34 +212,68 @@ pub fn evaluate(expr: &Expr, binding: &dyn Solution, cx: &mut Context<'_>) -> Va
             if error {
                 Err(Error)
             } else {
-                Ok(boolean(*negated))
+                Ok(*negated)
             }
         }
-        Expr::Builtin(name, arguments) => builtin(name, arguments, binding, cx),
+        Expr::Builtin(name, arguments) => match builtin(name, arguments, binding, cx)? {
+            Out::Bool(value) => Ok(value),
+            Out::Term(term) => ebv(&term),
+        },
+        Expr::Exists { pattern, negated } => Ok(cx.host.exists(*pattern, binding)? != *negated),
+        _ => ebv(&*operand(expr, binding, cx)?),
+    }
+}
+
+/// The value of an expression, lent where it is a constant or a variable the solution holds
+fn operand<'e>(
+    expr: &'e Expr,
+    binding: &'e dyn Solution,
+    cx: &mut Context<'_>,
+) -> Result<Operand<'e>, Error> {
+    Ok(match expr {
+        Expr::Var(name) => binding.operand(name).ok_or(Error)?,
+        Expr::Const(node) => Operand::Borrowed(node),
+        Expr::Or(..) | Expr::And(..) | Expr::Not(_) | Expr::In { .. } | Expr::Exists { .. } => {
+            Operand::Owned(boolean(truth(expr, binding, cx)?))
+        }
+        Expr::Negate(a) => Operand::Owned(number(&*operand(a, binding, cx)?)?.negate().literal()),
+        Expr::Plus(a) => Operand::Owned(number(&*operand(a, binding, cx)?)?.literal()),
+        Expr::Binary(op, a, b) => {
+            let left = operand(a, binding, cx)?;
+            let right = operand(b, binding, cx)?;
+            Operand::Owned(binary(*op, &left, &right)?)
+        }
+        Expr::Builtin(name, arguments) => match builtin(name, arguments, binding, cx)? {
+            Out::Bool(value) => Operand::Owned(boolean(value)),
+            Out::Term(term) => term,
+        },
         Expr::Function(iri, arguments) => {
             let values: Vec<Node> = arguments
                 .iter()
                 .map(|a| evaluate(a, binding, cx))
                 .collect::<Result<_, _>>()?;
             if let Some(result) = cx.host.call(iri, &values) {
-                return result;
+                return result.map(Operand::Owned);
             }
             let [argument] = values.as_slice() else {
                 return Err(Error);
             };
-            cast(iri, argument)
-        }
-        Expr::Exists { pattern, negated } => {
-            let found = cx.host.exists(*pattern, binding)?;
-            Ok(boolean(found != *negated))
+            Operand::Owned(cast(iri, argument)?)
         }
         Expr::Triple(s, p, o) => {
             let subject = evaluate(s, binding, cx)?;
             let predicate = evaluate(p, binding, cx)?;
             let object = evaluate(o, binding, cx)?;
-            triple(subject, predicate, object)
+            Operand::Owned(triple(subject, predicate, object)?)
         }
-    }
+    })
+}
+
+/// What a built-in returns: a truth value, kept apart so a filter reads it without a literal,
+/// or a term
+enum Out<'e> {
+    Bool(bool),
+    Term(Operand<'e>),
 }
 
 /// The effective boolean value of a term
@@ -211,7 +303,9 @@ pub fn ebv(node: &Node) -> Result<bool, Error> {
 }
 
 fn is_numeric_type(datatype: &str) -> bool {
-    Num::of(&Node::typed("0", datatype)).is_some()
+    datatype.strip_prefix(XSD).is_some_and(|local| {
+        INTEGER_TYPES.contains(&local) || matches!(local, "decimal" | "double" | "float")
+    })
 }
 
 fn boolean(value: bool) -> Node {
@@ -284,13 +378,14 @@ fn date_time(node: &Node) -> Option<&str> {
 
 /// SPARQL `=`: by value for the types it knows, by term otherwise
 pub fn equals(left: &Node, right: &Node) -> Result<bool, Error> {
+    if let (Some(a), Some(b)) = (small_integer(left), small_integer(right)) {
+        return Ok(a == b);
+    }
     if let (Some(a), Some(b)) = (Num::of(left), Num::of(right)) {
         return Ok(a.compare(&b) == Some(Ordering::Equal));
     }
     if let (Some(a), Some(b)) = (string_of(left), string_of(right)) {
-        return Ok(
-            a.0 == b.0 && a.1.map(str::to_ascii_lowercase) == b.1.map(str::to_ascii_lowercase)
-        );
+        return Ok(a.0 == b.0 && same_tag(a.1, b.1));
     }
     if let (Some(a), Some(b)) = (boolean_value(left), boolean_value(right)) {
         return Ok(a == b);
@@ -319,8 +414,38 @@ pub fn equals(left: &Node, right: &Node) -> Result<bool, Error> {
     }
 }
 
+/// Whether two optional language tags are the same, tags being case-insensitive
+fn same_tag(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// The value of an integer literal that fits in 64 bits, read without the numeric tower, so the
+/// most common comparisons allocate nothing; `None` leaves the literal to [`Num::of`], which
+/// reads it to the same value where this does
+fn small_integer(node: &Node) -> Option<i64> {
+    let Node::Literal {
+        lexical,
+        datatype: Some(datatype),
+        ..
+    } = node
+    else {
+        return None;
+    };
+    if !INTEGER_TYPES.contains(&datatype.strip_prefix(XSD)?) {
+        return None;
+    }
+    lexical.trim().parse().ok()
+}
+
 /// The order `<` and its relatives compare by
 fn order(left: &Node, right: &Node) -> Result<Ordering, Error> {
+    if let (Some(a), Some(b)) = (small_integer(left), small_integer(right)) {
+        return Ok(a.cmp(&b));
+    }
     if let (Some(a), Some(b)) = (Num::of(left), Num::of(right)) {
         return a.compare(&b).ok_or(Error);
     }
@@ -402,25 +527,52 @@ impl SortKey {
     }
 }
 
+fn is_comparison(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Ge
+    )
+}
+
+/// A comparison's truth value
+fn compare(op: BinaryOp, left: &Node, right: &Node) -> Result<bool, Error> {
+    let ordered = |test: fn(Ordering) -> bool| Ok(test(order(left, right)?));
+    match op {
+        BinaryOp::Eq => equals(left, right),
+        BinaryOp::NotEq => Ok(!equals(left, right)?),
+        BinaryOp::Lt => ordered(|o| o == Ordering::Less),
+        BinaryOp::Gt => ordered(|o| o == Ordering::Greater),
+        BinaryOp::Le => ordered(|o| o != Ordering::Greater),
+        _ => ordered(|o| o != Ordering::Less),
+    }
+}
+
 fn binary(op: BinaryOp, left: &Node, right: &Node) -> Value {
+    // Integers that fit in 64 bits add, subtract and multiply without the numeric tower, while
+    // the result fits too; division gives a decimal, which the tower computes
+    if let (Some(a), Some(b)) = (small_integer(left), small_integer(right)) {
+        let result = match op {
+            BinaryOp::Add => a.checked_add(b),
+            BinaryOp::Subtract => a.checked_sub(b),
+            BinaryOp::Multiply => a.checked_mul(b),
+            _ => None,
+        };
+        if let Some(result) = result {
+            return Ok(Node::typed(result.to_string(), XSD_INTEGER));
+        }
+    }
     let arith = |op: Arith| -> Value {
         Ok(number(left)?
             .apply(op, &number(right)?)
             .ok_or(Error)?
             .literal())
     };
-    let compare = |test: fn(Ordering) -> bool| Ok(boolean(test(order(left, right)?)));
     match op {
-        BinaryOp::Eq => Ok(boolean(equals(left, right)?)),
-        BinaryOp::NotEq => Ok(boolean(!equals(left, right)?)),
-        BinaryOp::Lt => compare(|o| o == Ordering::Less),
-        BinaryOp::Gt => compare(|o| o == Ordering::Greater),
-        BinaryOp::Le => compare(|o| o != Ordering::Greater),
-        BinaryOp::Ge => compare(|o| o != Ordering::Less),
         BinaryOp::Add => arith(Arith::Add),
         BinaryOp::Subtract => arith(Arith::Subtract),
         BinaryOp::Multiply => arith(Arith::Multiply),
         BinaryOp::Divide => arith(Arith::Divide),
+        comparison => Ok(boolean(compare(comparison, left, right)?)),
     }
 }
 
@@ -440,22 +592,29 @@ fn direction(language: &str) -> (&str, &str) {
 
 /// Whether the second argument of a string test is compatible with the first
 fn compatible(first: Option<&str>, second: Option<&str>) -> bool {
-    second.is_none() || first.map(str::to_ascii_lowercase) == second.map(str::to_ascii_lowercase)
+    second.is_none() || same_tag(first, second)
 }
 
-fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Context<'_>) -> Value {
+fn builtin<'e>(
+    name: &str,
+    arguments: &'e [Expr],
+    binding: &'e dyn Solution,
+    cx: &mut Context<'_>,
+) -> Result<Out<'e>, Error> {
+    let computed = |node: Node| Ok(Out::Term(Operand::Owned(node)));
     // Functional forms read only the arguments they need, so an error elsewhere is no error
     match name {
         "BOUND" => {
             return match arguments {
-                [Expr::Var(name)] => Ok(boolean(binding.term(name).is_some())),
+                [Expr::Var(name)] => Ok(Out::Bool(binding.is_bound(name))),
                 _ => Err(Error),
             };
         }
         "COALESCE" => {
             return arguments
                 .iter()
-                .find_map(|a| evaluate(a, binding, cx).ok())
+                .find_map(|a| operand(a, binding, cx).ok())
+                .map(Out::Term)
                 .ok_or(Error);
         }
         "RAND" => {
@@ -463,21 +622,21 @@ fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Cont
             let hex = sha1_hex(format!("{}:rand:{n}", cx.nonce).as_bytes());
             let bits = u64::from_str_radix(&hex[..14], 16).map_err(|_| Error)? >> 3;
             let value = bits as f64 / (1u64 << 53) as f64;
-            return Ok(Num::Double(value).literal());
+            return computed(Num::Double(value).literal());
         }
         "IF" => {
-            let condition = ebv(&evaluate(&arguments[0], binding, cx)?)?;
-            return evaluate(&arguments[if condition { 1 } else { 2 }], binding, cx);
+            let condition = truth(&arguments[0], binding, cx)?;
+            return operand(&arguments[if condition { 1 } else { 2 }], binding, cx).map(Out::Term);
         }
         "BNODE" if arguments.is_empty() => {
             let n = cx.mint();
-            return Ok(Node::Blank(format!("kolibrie-srl-{}-.b{n}", cx.nonce)));
+            return computed(Node::Blank(format!("kolibrie-srl-{}-.b{n}", cx.nonce)));
         }
-        "NOW" => return Ok(Node::typed(cx.now, XSD_DATE_TIME)),
+        "NOW" => return computed(Node::typed(cx.now, XSD_DATE_TIME)),
         "UUID" | "STRUUID" => {
             let n = cx.mint();
             let uuid = uuid_of(&format!("{}:{n}", cx.nonce));
-            return Ok(if name == "UUID" {
+            return computed(if name == "UUID" {
                 Node::Iri(format!("urn:uuid:{uuid}"))
             } else {
                 plain(uuid)
@@ -485,17 +644,20 @@ fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Cont
         }
         _ => {}
     }
-    let values: Vec<Node> = arguments
+    let values: Vec<Operand<'e>> = arguments
         .iter()
-        .map(|a| evaluate(a, binding, cx))
+        .map(|a| operand(a, binding, cx))
         .collect::<Result<_, _>>()?;
-    let arg = |i: usize| &values[i];
+    if let Some(result) = test(name, &values) {
+        return result.map(Out::Bool);
+    }
+    let arg = |i: usize| -> &Node { &values[i] };
     let text = |i: usize| string_of(&values[i]).ok_or(Error);
     let simple = |i: usize| match string_of(&values[i]) {
         Some((text, None)) => Ok(text),
         _ => Err(Error),
     };
-    Ok(match name {
+    computed(match name {
         "STR" => match arg(0) {
             Node::Iri(iri) => plain(iri.clone()),
             Node::Literal { lexical, .. } => plain(lexical.clone()),
@@ -513,27 +675,6 @@ fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Cont
             }
             _ => return Err(Error),
         },
-        "HASLANG" => match arg(0) {
-            Node::Literal { language, .. } => boolean(language.is_some()),
-            _ => return Err(Error),
-        },
-        "HASLANGDIR" => match arg(0) {
-            Node::Literal { language, .. } => boolean(
-                language
-                    .as_deref()
-                    .is_some_and(|l| !direction(l).1.is_empty()),
-            ),
-            _ => return Err(Error),
-        },
-        "LANGMATCHES" => {
-            let (tag, range) = (simple(0)?, simple(1)?);
-            let (tag, range) = (tag.to_ascii_lowercase(), range.to_ascii_lowercase());
-            boolean(if range == "*" {
-                !tag.is_empty()
-            } else {
-                tag == range || tag.starts_with(&format!("{range}-"))
-            })
-        }
         "DATATYPE" => match arg(0) {
             Node::Literal {
                 datatype: Some(datatype),
@@ -563,7 +704,7 @@ fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Cont
         "BNODE" => {
             let label = simple(0)?.to_string();
             if let Some(node) = cx.bnodes.get(&label) {
-                return Ok(node.clone());
+                return computed(node.clone());
             }
             let n = cx.mint();
             let node = Node::Blank(format!("kolibrie-srl-{}-.b{n}", cx.nonce));
@@ -581,7 +722,7 @@ fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Cont
                 if shared { language } else { None },
             )
         }
-        "STRLEN" => Num::Integer(text(0)?.0.chars().count().into()).literal(),
+        "STRLEN" => Node::typed(text(0)?.0.chars().count().to_string(), XSD_INTEGER),
         "UCASE" => {
             let (s, l) = text(0)?;
             like(s.to_uppercase(), l)
@@ -622,15 +763,12 @@ fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Cont
             }
             plain(out)
         }
-        "CONTAINS" | "STRSTARTS" | "STRENDS" | "STRBEFORE" | "STRAFTER" => {
+        "STRBEFORE" | "STRAFTER" => {
             let ((s, l), (t, m)) = (text(0)?, text(1)?);
             if !compatible(l, m) {
                 return Err(Error);
             }
             match name {
-                "CONTAINS" => boolean(s.contains(t)),
-                "STRSTARTS" => boolean(s.starts_with(t)),
-                "STRENDS" => boolean(s.ends_with(t)),
                 "STRBEFORE" => match s.find(t) {
                     Some(i) => like(&s[..i], if t.is_empty() && i == 0 { None } else { l }),
                     None => plain(""),
@@ -669,7 +807,6 @@ fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Cont
                 Node::typed(s, datatype)
             }
         }
-        "SAMETERM" => boolean(arg(0) == arg(1)),
         "MD5" | "SHA1" | "SHA256" | "SHA384" | "SHA512" => {
             let data = simple(0)?.as_bytes();
             plain(match name {
@@ -678,12 +815,7 @@ fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Cont
                 _ => sha2_hex(name[3..].parse().map_err(|_| Error)?, data).ok_or(Error)?,
             })
         }
-        "ISIRI" | "ISURI" => boolean(matches!(arg(0), Node::Iri(_))),
-        "ISBLANK" => boolean(matches!(arg(0), Node::Blank(_))),
-        "ISLITERAL" => boolean(matches!(arg(0), Node::Literal { .. })),
-        "ISNUMERIC" => boolean(Num::of(arg(0)).is_some()),
-        "ISTRIPLE" => boolean(matches!(arg(0), Node::Formula(_))),
-        "TRIPLE" => return triple(arg(0).clone(), arg(1).clone(), arg(2).clone()),
+        "TRIPLE" => triple(arg(0).clone(), arg(1).clone(), arg(2).clone())?,
         "SUBJECT" | "PREDICATE" | "OBJECT" => match arg(0) {
             Node::Formula(statements) if statements.len() == 1 => match name {
                 "SUBJECT" => statements[0].subject.clone(),
@@ -692,12 +824,6 @@ fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Cont
             },
             _ => return Err(Error),
         },
-        "REGEX" => {
-            let ((s, _), pattern) = (text(0)?, simple(1)?);
-            let flags = values.get(2).map(|_| simple(2)).transpose()?.unwrap_or("");
-            let pattern = regex_pattern(pattern, flags)?;
-            boolean(with_regex(&pattern, |re| re.is_match(s)).ok_or(Error)?)
-        }
         "REPLACE" => {
             let ((s, l), pattern, replacement) = (text(0)?, simple(1)?, simple(2)?);
             let flags = values.get(3).map(|_| simple(3)).transpose()?.unwrap_or("");
@@ -720,6 +846,90 @@ fn builtin(name: &str, arguments: &[Expr], binding: &dyn Solution, cx: &mut Cont
         }
         _ => return Err(Error),
     })
+}
+
+/// The built-ins that return a truth value, on evaluated arguments; `None` for another built-in
+fn test(name: &str, values: &[Operand<'_>]) -> Option<Result<bool, Error>> {
+    let arg = |i: usize| -> Result<&Node, Error> { values.get(i).map(|v| &**v).ok_or(Error) };
+    let text = |i: usize| string_of(arg(i)?).ok_or(Error);
+    let simple = |i: usize| match string_of(arg(i)?) {
+        Some((text, None)) => Ok(text),
+        _ => Err(Error),
+    };
+    let result = || -> Result<bool, Error> {
+        Ok(match name {
+            "ISIRI" | "ISURI" => matches!(arg(0)?, Node::Iri(_)),
+            "ISBLANK" => matches!(arg(0)?, Node::Blank(_)),
+            "ISLITERAL" => matches!(arg(0)?, Node::Literal { .. }),
+            "ISNUMERIC" => Num::of(arg(0)?).is_some(),
+            "ISTRIPLE" => matches!(arg(0)?, Node::Formula(_)),
+            "SAMETERM" => arg(0)? == arg(1)?,
+            "HASLANG" => match arg(0)? {
+                Node::Literal { language, .. } => language.is_some(),
+                _ => return Err(Error),
+            },
+            "HASLANGDIR" => match arg(0)? {
+                Node::Literal { language, .. } => language
+                    .as_deref()
+                    .is_some_and(|l| !direction(l).1.is_empty()),
+                _ => return Err(Error),
+            },
+            "LANGMATCHES" => {
+                let (tag, range) = (simple(0)?.as_bytes(), simple(1)?.as_bytes());
+                if range == b"*" {
+                    !tag.is_empty()
+                } else {
+                    tag.eq_ignore_ascii_case(range)
+                        || (tag.len() > range.len()
+                            && tag[range.len()] == b'-'
+                            && tag[..range.len()].eq_ignore_ascii_case(range))
+                }
+            }
+            "CONTAINS" | "STRSTARTS" | "STRENDS" => {
+                let ((s, l), (t, m)) = (text(0)?, text(1)?);
+                if !compatible(l, m) {
+                    return Err(Error);
+                }
+                match name {
+                    "CONTAINS" => s.contains(t),
+                    "STRSTARTS" => s.starts_with(t),
+                    _ => s.ends_with(t),
+                }
+            }
+            "REGEX" => {
+                let ((s, _), pattern) = (text(0)?, simple(1)?);
+                let flags = values.get(2).map(|_| simple(2)).transpose()?.unwrap_or("");
+                // Without flags the pattern is the regex as written, so no text is built per row
+                let written;
+                let pattern = if flags.is_empty() {
+                    pattern
+                } else {
+                    written = regex_pattern(pattern, flags)?;
+                    written.as_str()
+                };
+                with_regex(pattern, |re| re.is_match(s)).ok_or(Error)?
+            }
+            _ => unreachable!("only the tests are evaluated here"),
+        })
+    };
+    matches!(
+        name,
+        "ISIRI"
+            | "ISURI"
+            | "ISBLANK"
+            | "ISLITERAL"
+            | "ISNUMERIC"
+            | "ISTRIPLE"
+            | "SAMETERM"
+            | "HASLANG"
+            | "HASLANGDIR"
+            | "LANGMATCHES"
+            | "CONTAINS"
+            | "STRSTARTS"
+            | "STRENDS"
+            | "REGEX"
+    )
+    .then(result)
 }
 
 /// An XPath pattern with its flags, written for the regex crate
@@ -906,6 +1116,7 @@ fn cast(iri: &str, value: &Node) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::expr::node::XSD_DECIMAL;
 
     fn call(name: &str, arguments: Vec<Expr>) -> Expr {
         Expr::Builtin(name.to_string(), arguments)
@@ -1023,5 +1234,115 @@ mod tests {
         // Without a host, EXISTS is an error and an unknown IRI is a failed cast
         assert_eq!(run(&exists, &solution, &NoHost), Err(Error));
         assert_eq!(run(&twice, &solution, &NoHost), Err(Error));
+    }
+
+    fn integer(value: &str) -> Expr {
+        Expr::Const(Node::typed(value, XSD_INTEGER))
+    }
+
+    fn binary_expr(op: BinaryOp, a: Expr, b: Expr) -> Expr {
+        Expr::Binary(op, Box::new(a), Box::new(b))
+    }
+
+    /// A filter's truth value is the effective boolean value of the expression's value, for
+    /// every form `truth` decides without building that value
+    #[test]
+    fn truth_is_the_effective_boolean_value() {
+        let solution = HashMap::from([
+            ("s".to_string(), plain("p1@example.org")),
+            ("n".to_string(), like("Hallo", Some("de-AT"))),
+            ("i".to_string(), Node::iri("http://example.org/x")),
+            ("a".to_string(), Node::typed("41", XSD_INTEGER)),
+        ]);
+        let expressions = vec![
+            call("BOUND", vec![var("s")]),
+            call("BOUND", vec![var("missing")]),
+            call("ISIRI", vec![var("i")]),
+            call("ISLITERAL", vec![var("i")]),
+            call("ISNUMERIC", vec![var("a")]),
+            call("SAMETERM", vec![var("s"), text("p1@example.org")]),
+            call("HASLANG", vec![var("n")]),
+            call("HASLANG", vec![var("i")]),
+            call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("de")]),
+            call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("DE-at")]),
+            call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("d")]),
+            call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("*")]),
+            call("LANGMATCHES", vec![text(""), text("*")]),
+            call("STRSTARTS", vec![var("s"), text("p1")]),
+            call("CONTAINS", vec![var("n"), text("all")]),
+            call("CONTAINS", vec![var("s"), var("n")]),
+            call("STRENDS", vec![var("i"), text("x")]),
+            call("REGEX", vec![var("s"), text("^P1"), text("i")]),
+            call("REGEX", vec![var("s"), text("^P1")]),
+            call("REGEX", vec![var("s"), text("(")]),
+            call("STRLEN", vec![var("s")]),
+            call("IF", vec![call("BOUND", vec![var("a")]), var("a"), text("")]),
+            call("COALESCE", vec![var("missing"), integer("0")]),
+            binary_expr(BinaryOp::Gt, call("STRLEN", vec![var("s")]), integer("13")),
+            binary_expr(BinaryOp::Eq, var("a"), Expr::Const(Node::typed("41.0", XSD_DECIMAL))),
+            binary_expr(BinaryOp::Lt, var("a"), var("s")),
+            binary_expr(BinaryOp::NotEq, var("n"), var("s")),
+            binary_expr(BinaryOp::Add, var("a"), integer("1")),
+            binary_expr(BinaryOp::Subtract, var("a"), integer("41")),
+            Expr::Not(Box::new(call("BOUND", vec![var("missing")]))),
+            Expr::And(
+                Box::new(call("BOUND", vec![var("missing")])),
+                Box::new(binary_expr(BinaryOp::Lt, var("a"), var("s"))),
+            ),
+            Expr::Or(
+                Box::new(binary_expr(BinaryOp::Lt, var("a"), var("s"))),
+                Box::new(call("ISIRI", vec![var("i")])),
+            ),
+            Expr::In {
+                value: Box::new(var("a")),
+                list: vec![var("s"), integer("41")],
+                negated: false,
+            },
+            Expr::In {
+                value: Box::new(var("a")),
+                list: vec![var("s"), integer("40")],
+                negated: true,
+            },
+        ];
+        for expr in &expressions {
+            let mut fresh = 0;
+            let mut cx = Context {
+                base: None,
+                now: "2026-01-01T00:00:00Z",
+                fresh: &mut fresh,
+                nonce: "test",
+                bnodes: HashMap::new(),
+                host: &NoHost,
+            };
+            let decided = truth(expr, &solution, &mut cx);
+            let value = run(expr, &solution, &NoHost).and_then(|v| ebv(&v));
+            assert_eq!(decided, value, "{expr}");
+        }
+        let lang = call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("DE-at")]);
+        assert_eq!(run(&lang, &solution, &NoHost), Ok(boolean(true)));
+        let prefix = call("LANGMATCHES", vec![call("LANG", vec![var("n")]), text("d")]);
+        assert_eq!(run(&prefix, &solution, &NoHost), Ok(boolean(false)));
+        let flags = call("REGEX", vec![var("s"), text("^P1"), text("i")]);
+        assert_eq!(run(&flags, &solution, &NoHost), Ok(boolean(true)));
+        let broken = call("REGEX", vec![var("s"), text("(")]);
+        assert_eq!(run(&broken, &solution, &NoHost), Err(Error));
+    }
+
+    /// Integers past 64 bits are computed and compared by the numeric tower
+    #[test]
+    fn integer_arithmetic_past_64_bits() {
+        let max = integer("9223372036854775807");
+        let sum = binary_expr(BinaryOp::Add, max.clone(), integer("1"));
+        assert_eq!(eval(&sum), Ok(Node::typed("9223372036854775808", XSD_INTEGER)));
+        let product = binary_expr(BinaryOp::Multiply, max.clone(), integer("-2"));
+        assert_eq!(eval(&product), Ok(Node::typed("-18446744073709551614", XSD_INTEGER)));
+        let more = binary_expr(BinaryOp::Gt, sum, max.clone());
+        assert_eq!(eval(&more), Ok(boolean(true)));
+        let small = binary_expr(BinaryOp::Subtract, integer("+5"), integer("7"));
+        assert_eq!(eval(&small), Ok(Node::typed("-2", XSD_INTEGER)));
+        let quotient = binary_expr(BinaryOp::Divide, integer("7"), integer("2"));
+        assert_eq!(eval(&quotient), Ok(Node::typed("3.5", XSD_DECIMAL)));
+        let equal = binary_expr(BinaryOp::Eq, integer("007"), integer("7"));
+        assert_eq!(eval(&equal), Ok(boolean(true)));
     }
 }

@@ -27,7 +27,7 @@ For more information about our research and ongoing projects, please visit the [
 - **Efficient RDF Parsing**: Supports parsing RDF/XML, Turtle, and N3 formats with robust error handling and prefix management.
 - **Concurrent Processing**: Utilizes Rayon and Crossbeam for parallel data processing, ensuring optimal performance on multi-core systems.
 - **SIMD Optimizations**: Implements SIMD instructions for accelerated query filtering and aggregation.
-- **Flexible Querying**: Supports complex SPARQL queries, including SELECT, INSERT, FILTER, GROUP BY, and VALUES clauses.
+- **SPARQL 1.1**: Runs SPARQL 1.1 Query and Update, all but `SERVICE`, which needs the network: `OPTIONAL`, `MINUS`, `EXISTS`, property paths, every built-in function, aggregates and solution modifiers, `ASK`, `CONSTRUCT` and `DESCRIBE`, and every Update operation. Operators run in parallel over dictionary ids, and results are written as SPARQL JSON, XML, CSV or TSV, or as N-Triples or Turtle.
 - **Volcano Optimizer**: Incorporates a cost-based query optimizer based on the Volcano model to determine the most efficient execution plans.
 - **SPARQL 1.2 RL**: Runs rule sets in the [SPARQL 1.2 Rules Language](https://www.w3.org/TR/sparql12-rl/), with negation, grouping and assignment, stratified as the specification says or by chain stratification; every test of the W3C test suite passes. The rules also run over stream windows, across windows too.
 - **Reasoner**: Provides robust support for building and querying knowledge graphs, including ABox (instance-level) and TBox (schema-level) assertions, dynamic rule-based inference, and backward chaining.
@@ -301,6 +301,46 @@ for row in results {
 }
 ```
 
+#### `ASK`, `CONSTRUCT`, `DESCRIBE` and result formats
+
+`execute` returns the solutions of a `SELECT`. `execute_query_results` answers
+any query form with a `QueryResults`: `Solutions` for a `SELECT`, `Boolean` for
+an `ASK`, and `Graph` for a `CONSTRUCT` or `DESCRIBE`. Any of them can be
+written in a standard format.
+
+```rust
+use kolibrie::execute_query::execute_query_results;
+use kolibrie::results::ResultFormat;
+
+let answer = execute_query_results(
+    "PREFIX ex: <http://example.org/>
+     CONSTRUCT { ?b ex:knownBy ?a } WHERE { ?a ex:knows ?b }",
+    &mut db,
+)
+.expect("the query should run");
+print!("{}", answer.write(ResultFormat::Turtle).unwrap());
+```
+
+- **`ASK`** stops at its first solution.
+- **`CONSTRUCT`** fills its template in once per solution, with new blank nodes
+  for each solution. It leaves out triples RDF does not allow, such as one with
+  a literal subject, and adds nothing to the store.
+- **`DESCRIBE`** gives each resource's Concise Bounded Description: the triples
+  with the resource as subject and, through each blank node object, that blank
+  node's own triples.
+- **Formats:** `ResultFormat` writes solutions as SPARQL JSON, XML, CSV or
+  TSV, an `ASK` answer as JSON or XML, and a graph as N-Triples or Turtle.
+  `ResultFormat::negotiate` picks one from an HTTP `Accept` header.
+
+The other front ends use the same results:
+
+- The SPARQL protocol handler (`sparql_protocol::answer`) answers in the format
+  the client's `Accept` header asks for, or with `406 Not Acceptable`. Without
+  an `Accept` header it answers in plain text.
+- The HTTP server's `/query` adds `vars`, `boolean` and `graph` to each result.
+- Python has `KolibrieDB.query_results(query, format=None)`.
+- The CLI takes `--format json|xml|csv|tsv|ntriples|turtle`.
+
 #### Named graphs, `GRAPH`, and `UNION`
 
 Kolibrie's standard SELECT and Update paths use one architecture: the existing
@@ -335,12 +375,11 @@ dataset clause is present, only graphs listed by `FROM NAMED` are visible to
 `FROM` without `FROM NAMED` exposes no named graphs. With no dataset clauses,
 the physical default graph and all catalogued named graphs are visible.
 
-#### Supported SPARQL Update forms
+#### SPARQL Update
 
-The error-preserving Rust API accepts exactly the six Update forms listed
-below. Default and named-graph templates can be mixed in the same operation,
-and each `WHERE` uses the same parser, logical planner, optimizer, and executor
-as SELECT.
+`execute_sparql_update` runs every SPARQL 1.1 Update operation. Default and
+named-graph templates can be mixed in the same operation, and each `WHERE` uses
+the same parser, logical planner, optimizer, and executor as SELECT.
 
 ```rust
 execute_sparql_update(
@@ -355,40 +394,77 @@ execute_sparql_update(
 .expect("the update should run");
 ```
 
-Supported forms are `INSERT DATA`, `DELETE DATA`, `INSERT ... WHERE`,
-`DELETE ... WHERE`, combined `DELETE/INSERT ... WHERE`, and `DELETE WHERE`.
-Several of them can be sent in one request, separated by `;`, and run in order.
-The `WHERE` pattern is evaluated once before changes are applied, with deletes
-performed before inserts. Python exposes the same behavior as
-`KolibrieDB.update()`. The other SPARQL 1.1 Update forms (`WITH`, `USING`,
-`LOAD`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE`, `COPY`) parse, but are
-refused with `QUERY_UNSUPPORTED` when run.
+- **Changing triples:** `INSERT DATA`, `DELETE DATA`, `INSERT ... WHERE`,
+  `DELETE ... WHERE`, combined `DELETE/INSERT ... WHERE` and `DELETE WHERE`.
+  The `WHERE` pattern is evaluated once, both templates are filled in from its
+  solutions, and then deletes are applied before inserts. Templates take `[ ]`,
+  `( )` and quoted triples. An insert template makes new blank nodes for each
+  solution.
+- **Choosing graphs:** `WITH` names the graph the templates write to and the
+  pattern reads from. `USING` and `USING NAMED` set the pattern's dataset, as
+  `FROM` and `FROM NAMED` do in a query.
+- **Managing graphs:** `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY`.
+  Naming a graph that does not exist (or, for `CREATE`, one that does) is an
+  error. With `SILENT`, that error is ignored and the operation does nothing.
+- **Loading files:** `LOAD` reads a Turtle, N-Triples or RDF/XML file from a
+  `file:` IRI, into the default graph or `INTO GRAPH`. It is off until the
+  application allows a directory with `KolibrieDB::allow_file_load`, so a
+  client of the SPARQL endpoint cannot read the server's files. Kolibrie does
+  not access the network, so `LOAD` of an `http:` IRI is an error.
+
+`BASE` resolves relative IRIs in every operation. Several operations can be sent
+in one request, separated by `;`, and run in order. A request is applied whole
+or not at all: when an operation fails, every change the request made is
+undone. Python exposes the same behavior as `KolibrieDB.update()`.
 
 #### SPARQL 1.1 coverage
 
-The parser covers the whole SPARQL 1.1 Query and Update grammar, including
-`SERVICE`. It passes all 1,085 W3C SPARQL 1.0 and 1.1 syntax tests, plus the
-queries and updates the W3C evaluation tests use
-(`cargo test -p kolibrie --test w3c_sparql11_syntax_test`). The engine runs
-part of that grammar. A request using a form it cannot run yet is refused with
-`QUERY_UNSUPPORTED: <form> is parsed but not yet executed`, never answered with
-wrong rows.
+The parser covers the whole SPARQL 1.1 Query and Update grammar. It passes all
+1,085 W3C SPARQL 1.0 and 1.1 syntax tests
+(`cargo test -p kolibrie --test w3c_sparql11_syntax_test`).
+
+The engine runs all of it, with two exceptions:
+
+- **`SERVICE`:** it needs network access, which Kolibrie does not perform, so
+  it is refused with `QUERY_UNSUPPORTED`. `SERVICE SILENT` gives the one
+  solution that binds nothing, as the specification allows when an endpoint
+  fails.
+- **`EXISTS` in four places:** an `OPTIONAL`'s own `FILTER`, `HAVING`, and
+  expressions in `SELECT`, `GROUP BY` or `ORDER BY`. These are refused with
+  `QUERY_UNSUPPORTED: EXISTS is parsed but not yet executed`. `EXISTS` runs
+  everywhere else.
+
+A refused request is never answered with wrong rows.
+
+The W3C SPARQL 1.0 and 1.1 evaluation tests run with
+`cargo test -p kolibrie --test w3c_sparql11_eval_test`:
+
+- 584 of the 637 pass, including every Update test.
+- 13 of the rest are tests the test harness cannot read yet: results written
+  as RDF result sets, and TriG data.
+- One has a data file Kolibrie's Turtle reader refuses: a name with a
+  combining accent.
+- 39 give different answers. These are mostly sub-selects, casts and a few
+  functions.
+
+The tests still failing are listed in `kolibrie/tests/w3c_eval/known_failures.txt`.
+The test fails if that list goes out of date, so it can only shrink.
 
 | SPARQL 1.1 feature | Parsed | Executed |
 |---|---|---|
-| `SELECT`, `DISTINCT`, `REDUCED`, `FROM`, `FROM NAMED`, `LIMIT` | yes | yes |
-| Basic graph patterns, `UNION`, `GRAPH`, `VALUES` in a group, sub-`SELECT` | yes | yes |
-| `FILTER` comparisons, `&&`, `\|\|`, `!` and arithmetic over variables and literals | yes | yes |
-| `BIND` of `CONCAT`, an RDF-star function or a registered user-defined function | yes | yes |
-| `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` (with `DISTINCT`) over a variable, `GROUP BY` and `ORDER BY` a variable | yes | yes |
-| `INSERT DATA`, `DELETE DATA`, `INSERT/DELETE ... WHERE`, `DELETE WHERE`, `;` sequences | yes | yes |
-| `OPTIONAL`, `MINUS`, `FILTER [NOT] EXISTS`, `IN`, `NOT IN` | yes | no |
-| Property paths, `[ ]` blank nodes, `( )` collections | yes | no |
-| Built-in functions (`REGEX`, `STR`, `LANG`, ...), `SAMPLE`, `GROUP_CONCAT`, `SELECT` expressions | yes | no |
-| `HAVING`, `OFFSET`, expressions in `GROUP BY` and `ORDER BY`, `VALUES` after `WHERE` | yes | no |
-| `CONSTRUCT`, `ASK`, `DESCRIBE`, `BASE` | yes | no |
-| `SERVICE` | yes | no |
-| `WITH`, `USING`, `LOAD`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE`, `COPY` | yes | no |
+| `SELECT`, `DISTINCT`, `REDUCED`, `FROM`, `FROM NAMED`, `BASE` | yes | yes |
+| Basic graph patterns, `UNION`, `GRAPH`, `VALUES`, sub-`SELECT` | yes | yes |
+| `OPTIONAL`, `MINUS`, `FILTER [NOT] EXISTS`, `IN`, `NOT IN` | yes | yes, except `EXISTS` in the four places above |
+| Property paths, `[ ]` blank nodes, `( )` collections | yes | yes |
+| Every built-in function, `BIND`, expressions in `SELECT` | yes | yes |
+| All seven aggregates (with `DISTINCT`), `GROUP BY`, `HAVING` | yes | yes |
+| `ORDER BY`, `LIMIT`, `OFFSET`, `VALUES` after `WHERE` | yes | yes |
+| `ASK`, `CONSTRUCT`, `DESCRIBE` (through `execute_query_results`) | yes | yes |
+| `INSERT DATA`, `DELETE DATA`, `DELETE/INSERT ... WHERE`, `DELETE WHERE`, `;` sequences | yes | yes |
+| `WITH`, `USING`, `USING NAMED` | yes | yes |
+| `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE`, `COPY` | yes | yes |
+| `LOAD` | yes | `file:` IRIs only, once allowed with `allow_file_load` |
+| `SERVICE` | yes | `SERVICE SILENT` only |
 
 `parse_sparql11_query` and `parse_sparql11_update` in `kolibrie::parser`
 accept standard SPARQL 1.1 only. The default parser behind `execute` also
@@ -485,11 +561,17 @@ for row in results {
 ```
 
 **Supported Aggregations:**
-- `AVG(? var)` - Calculate average
-- `COUNT(?var)` - Count occurrences
+- `AVG(?var)` - Calculate average
+- `COUNT(?var)` and `COUNT(*)` - Count occurrences
 - `SUM(?var)` - Sum values
 - `MIN(?var)` - Find minimum
-- `MAX(? var)` - Find maximum
+- `MAX(?var)` - Find maximum
+- `SAMPLE(?var)` - Pick any one value
+- `GROUP_CONCAT(?var; SEPARATOR=", ")` - Join values into one string
+
+Each takes `DISTINCT`, and any expression in place of `?var`. The example uses
+Kolibrie's shorter syntax; standard SPARQL writes
+`SELECT (AVG(?salary) AS ?average_salary)` with `GROUP BY`.
 
 #### Query with String Functions
 

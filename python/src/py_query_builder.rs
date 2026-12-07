@@ -168,6 +168,62 @@ impl PyKolibrieDB {
             .map_err(|error| PyErr::new::<PyRuntimeError, _>(error.to_string()))
     }
 
+    /// Runs any query and returns its answer in the form the query asks for: for `SELECT`, a
+    /// dict with `vars` and `rows` (`None` where a variable is unbound); for `ASK`, a bool; for
+    /// `CONSTRUCT` and `DESCRIBE`, a list of `(subject, predicate, object)` tuples. With `format`
+    /// (`"json"`, `"xml"`, `"csv"`, `"tsv"`, `"ntriples"`, `"turtle"` or a media type), returns
+    /// the answer written in that format instead
+    #[pyo3(signature = (query, format=None))]
+    fn query_results<'py>(
+        &self,
+        py: Python<'py>,
+        query: &str,
+        format: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        use kolibrie_core::results::{QueryResults, ResultFormat};
+        let results = {
+            let mut db = locked(&self.db, "database")?;
+            kolibrie_core::execute_query::execute_query_results(query, &mut db)
+                .map_err(|error| PyErr::new::<PyRuntimeError, _>(error.to_string()))?
+        };
+        if let Some(name) = format {
+            let format = match name.to_ascii_lowercase().as_str() {
+                "json" => ResultFormat::Json,
+                "xml" => ResultFormat::Xml,
+                "csv" => ResultFormat::Csv,
+                "tsv" => ResultFormat::Tsv,
+                "ntriples" | "n-triples" | "nt" => ResultFormat::NTriples,
+                "turtle" | "ttl" => ResultFormat::Turtle,
+                other => ResultFormat::from_media_type(other).ok_or_else(|| {
+                    PyValueError::new_err(format!("unknown results format '{name}'"))
+                })?,
+            };
+            let written = results.write(format).map_err(PyValueError::new_err)?;
+            return Ok(written.into_pyobject(py)?.into_any());
+        }
+        Ok(match results {
+            QueryResults::Solutions(solutions) => {
+                let rows: Vec<Vec<Option<String>>> = solutions
+                    .iter()
+                    .map(|solution| solution.values().map(|v| v.map(str::to_string)).collect())
+                    .collect();
+                let dict = pyo3::types::PyDict::new(py);
+                dict.set_item("vars", solutions.variables().to_vec())?;
+                dict.set_item("rows", rows)?;
+                dict.into_any()
+            }
+            QueryResults::Boolean(answer) => pyo3::types::PyBool::new(py, answer)
+                .to_owned()
+                .into_any(),
+            QueryResults::Graph(triples) => triples
+                .into_iter()
+                .map(|triple| (triple.subject, triple.predicate, triple.object))
+                .collect::<Vec<_>>()
+                .into_pyobject(py)?
+                .into_any(),
+        })
+    }
+
     /// Parses a Kolibrie `RULE` block, runs it, and returns the triples it derived
     fn add_rule(&self, rule: &str) -> PyResult<Vec<(String, String, String)>> {
         let mut db = locked(&self.db, "database")?;
@@ -262,7 +318,14 @@ impl PyKolibrieDB {
         Ok(locked(&self.db, "database")?.has_entailment())
     }
 
-    /// Execute INSERT/DELETE DATA or a template-based INSERT/DELETE WHERE
+    /// Lets SPARQL `LOAD` read files under `directory`; `LOAD` is off until this is called
+    fn allow_file_load(&self, directory: &str) -> PyResult<()> {
+        locked(&self.db, "database")?
+            .allow_file_load(directory)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Runs a SPARQL 1.1 Update request, all of it or, when an operation fails, none of it
     fn update(&self, update: &str) -> PyResult<()> {
         let mut db = locked(&self.db, "database")?;
         kolibrie_core::execute_query::execute_sparql_update(update, &mut db)

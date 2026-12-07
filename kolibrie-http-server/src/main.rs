@@ -109,7 +109,18 @@ struct QueryResponse {
 struct QueryResult {
     query_index: usize,
     query: String,
+    /// A `SELECT`'s rows, a value per variable of `vars` (`""` when unbound); empty for the
+    /// other forms
     data: Vec<Vec<String>>,
+    /// A `SELECT`'s variables, naming the columns of `data`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vars: Option<Vec<String>>,
+    /// An `ASK`'s answer
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boolean: Option<bool>,
+    /// A `CONSTRUCT`'s or `DESCRIBE`'s triples, each as subject, predicate and object
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph: Option<Vec<[String; 3]>>,
     execution_time_ms: f64,
 }
 
@@ -1296,13 +1307,29 @@ fn execute_sparql_with_policy(
         let start_time = std::time::Instant::now();
         let executable_query = strip_hash_comments(query);
 
-        let results = match kolibrie::execute_query::execute_sparql_with_ml_context(
+        let results = match kolibrie::execute_query::execute_query_results_with_ml_context(
             &executable_query,
             &mut database,
             context,
         ) {
-            Ok(rows) => rows,
+            Ok(results) => results,
             Err(error) => return query_error_response(&error),
+        };
+        let (data, vars, boolean, graph) = match results {
+            kolibrie::results::QueryResults::Solutions(solutions) => {
+                let vars = solutions.variables().to_vec();
+                (solutions.into_rows(), Some(vars), None, None)
+            }
+            kolibrie::results::QueryResults::Boolean(answer) => {
+                (Vec::new(), None, Some(answer), None)
+            }
+            kolibrie::results::QueryResults::Graph(triples) => {
+                let triples = triples
+                    .into_iter()
+                    .map(|triple| [triple.subject, triple.predicate, triple.object])
+                    .collect();
+                (Vec::new(), None, None, Some(triples))
+            }
         };
 
         let execution_time = start_time.elapsed().as_secs_f64() * 1000.0;
@@ -1310,7 +1337,10 @@ fn execute_sparql_with_policy(
         all_results.push(QueryResult {
             query_index: idx,
             query: query.clone(),
-            data: results,
+            data,
+            vars,
+            boolean,
+            graph,
             execution_time_ms: execution_time,
         });
     }

@@ -15,6 +15,7 @@ pub mod exec_stats;
 mod expressions;
 mod join_table;
 mod modifiers;
+pub(crate) mod parallel;
 mod paths;
 
 pub use engine::{DatasetView, ExecutionContext, ExecutionEngine};

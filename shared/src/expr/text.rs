@@ -22,20 +22,20 @@ thread_local! {
 }
 
 /// Runs `apply` with the compiled pattern, or returns `None` when it does not compile
+///
+/// The cached regex is lent, not cloned: a clone gets a fresh search cache, which would be built
+/// again for every call. `apply` must not call `with_regex` itself
 pub fn with_regex<T>(pattern: &str, apply: impl FnOnce(&Regex) -> T) -> Option<T> {
-    let compiled = REGEX_CACHE.with(|cache| {
+    REGEX_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(found) = cache.get(pattern) {
-            return found.clone();
+        if !cache.contains_key(pattern) {
+            if cache.len() >= REGEX_CACHE_CAPACITY {
+                cache.clear();
+            }
+            cache.insert(pattern.to_string(), Regex::new(pattern).ok());
         }
-        if cache.len() >= REGEX_CACHE_CAPACITY {
-            cache.clear();
-        }
-        let compiled = Regex::new(pattern).ok();
-        cache.insert(pattern.to_string(), compiled.clone());
-        compiled
-    });
-    compiled.as_ref().map(apply)
+        cache.get(pattern)?.as_ref().map(apply)
+    })
 }
 
 /// Rewrites an XPath-style replacement for the regex crate: `\$` is a literal dollar sign and

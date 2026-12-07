@@ -174,7 +174,13 @@ impl Fast {
                 let Some(id) = row.id(*variable) else {
                     return Some(Err(Error));
                 };
-                let value = Number::of_spelling(row.spelling(id)?)?;
+                let spelling = row.spelling(id)?;
+                let Some(value) = Number::of_spelling(spelling) else {
+                    // Ordering a number against a term that is no number is an error; equality
+                    // is left to the evaluator, which knows when two terms may still be equal
+                    let ordering = !matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
+                    return (ordering && never_numeric(spelling)).then_some(Err(Error));
+                };
                 let order = if *flipped {
                     constant.compare(value)
                 } else {
@@ -218,6 +224,23 @@ impl Fast {
             }
             Fast::Not(a) => a.evaluate(row).map(|value| value.map(|b| !b)),
         }
+    }
+}
+
+/// Whether a spelling denotes a term that is no number whatever its text: an IRI, a blank node,
+/// a simple literal (bare or quoted) or a language-tagged string. A literal of any other datatype
+/// may be numeric, and is left to the evaluator
+fn never_numeric(spelling: &str) -> bool {
+    let Some(rest) = spelling.strip_prefix('"') else {
+        return true;
+    };
+    // Quotes inside the lexical form are escaped, so the last one closes it
+    match rest.rfind('"') {
+        Some(close) => {
+            let suffix = &rest[close + 1..];
+            suffix.is_empty() || suffix.starts_with('@')
+        }
+        None => false,
     }
 }
 
@@ -279,8 +302,74 @@ mod tests {
             Some(Ok(false))
         );
         assert_eq!(fast.evaluate(&Row(vec![None])), Some(Err(Error)));
-        assert_eq!(fast.evaluate(&row("eleven")), None, "left to the evaluator");
+        assert_eq!(
+            fast.evaluate(&row(&format!("\"1.5\"^^<{XSD}decimal>"))),
+            None,
+            "left to the evaluator"
+        );
         let either = Fast::Or(Box::new(fast.clone()), Box::new(fast));
         assert_eq!(either.evaluate(&Row(vec![None])), Some(Err(Error)));
+    }
+
+    /// Where the fast path decides a comparison with a term that is no number, it decides as
+    /// the general evaluator does
+    #[test]
+    fn decides_non_numbers_like_the_evaluator() {
+        use super::super::eval::{evaluate, Context, NoHost};
+        use std::collections::HashMap;
+        let variables = vec!["v".to_string()];
+        let ten = || Box::new(Expr::Const(Node::typed("10", super::super::node::XSD_INTEGER)));
+        let var = || Box::new(Expr::Var("v".to_string()));
+        let spellings = [
+            "40000",
+            "\"40000\"",
+            "\"a \\\"quoted\\\" word\"",
+            "\"\"",
+            "\"chat\"@fr",
+            "http://example.org/x",
+            "_:b0",
+            &format!("\"40000\"^^<{XSD}string>"),
+            &format!("\"1.5\"^^<{XSD}decimal>"),
+            &format!("\"true\"^^<{XSD}boolean>"),
+            &format!("\"40000\"^^<{XSD}integer>"),
+        ];
+        for op in [
+            BinaryOp::Lt,
+            BinaryOp::Gt,
+            BinaryOp::Le,
+            BinaryOp::Ge,
+            BinaryOp::Eq,
+            BinaryOp::NotEq,
+        ] {
+            for expr in [Expr::Binary(op, var(), ten()), Expr::Binary(op, ten(), var())] {
+                let fast = Fast::compile(&expr, &variables).expect("a comparison with a number");
+                for spelling in spellings {
+                    let Some(decided) = fast.evaluate(&Row(vec![Some(spelling.to_string())]))
+                    else {
+                        continue;
+                    };
+                    let solution =
+                        HashMap::from([("v".to_string(), Node::from_spelling(spelling))]);
+                    let mut fresh = 0;
+                    let mut cx = Context {
+                        base: None,
+                        now: "2026-01-01T00:00:00Z",
+                        fresh: &mut fresh,
+                        nonce: "test",
+                        bnodes: HashMap::new(),
+                        host: &NoHost,
+                    };
+                    let general = evaluate(&expr, &solution, &mut cx)
+                        .and_then(|value| super::super::eval::ebv(&value));
+                    assert_eq!(decided, general, "{expr} with ?v = {spelling}");
+                }
+            }
+        }
+        let lt = Fast::compile(&Expr::Binary(BinaryOp::Lt, var(), ten()), &variables).unwrap();
+        for spelling in ["40000", "\"chat\"@fr", "http://example.org/x", "_:b0"] {
+            assert_eq!(lt.evaluate(&Row(vec![Some(spelling.to_string())])), Some(Err(Error)));
+        }
+        let typed_string = format!("\"4\"^^<{XSD}string>");
+        assert_eq!(lt.evaluate(&Row(vec![Some(typed_string)])), None);
     }
 }

@@ -448,8 +448,7 @@ impl Condition {
             }
             ConditionExpression::Sparql(expression) => {
                 let solution = SpelledSolution(result);
-                let value = expression.evaluate_solution(&solution, || 0, &NoHost);
-                match value.and_then(|value| crate::expr::ebv(&value)) {
+                match expression.test_solution(&solution, || 0, &NoHost) {
                     Ok(true) => Truth::True,
                     Ok(false) => Truth::False,
                     Err(_) => Truth::Error,
@@ -621,13 +620,17 @@ impl Condition {
                     fn term(&self, name: &str) -> Option<crate::expr::Node> {
                         self.terms.node((self.lookup)(name)?)
                     }
+
+                    fn operand(&self, name: &str) -> Option<crate::expr::Operand<'_>> {
+                        let id = (self.lookup)(name)?;
+                        self.terms.shared(id).map(crate::expr::Operand::Shared)
+                    }
                 }
                 let solution = Lookup {
                     lookup,
                     terms: TermCache::new(dictionary),
                 };
-                let value = expression.evaluate_solution(&solution, || 0, &NoHost);
-                match value.and_then(|value| crate::expr::ebv(&value)) {
+                match expression.test_solution(&solution, || 0, &NoHost) {
                     Ok(true) => Truth::True,
                     Ok(false) => Truth::False,
                     Err(_) => Truth::Error,

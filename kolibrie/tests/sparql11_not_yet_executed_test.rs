@@ -37,31 +37,31 @@ fn unsupported_message(sparql: &str) -> String {
 }
 
 #[test]
+fn service_needs_the_network_unless_silent() {
+    let message =
+        unsupported_message("SELECT * WHERE { SERVICE <http://example.org/sparql> { ?s ?p ?o } }");
+    assert!(message.contains("network access"), "{message}");
+
+    let mut database = people();
+    assert_eq!(
+        query(
+            &mut database,
+            "SELECT ?n ?far WHERE { ?s <urn:name> ?n SERVICE SILENT <http://example.org/sparql> { ?s <urn:far> ?far } }"
+        ),
+        vec![
+            vec!["Ann".to_string(), String::new()],
+            vec!["Bea".to_string(), String::new()]
+        ],
+        "SERVICE SILENT is the one solution binding nothing"
+    );
+}
+
+#[test]
 fn each_new_form_is_refused_by_name() {
     let cases = [
         (
-            "SELECT * WHERE { SERVICE <http://example.org/sparql> { ?s ?p ?o } }",
-            "SERVICE",
-        ),
-        (
             "SELECT * WHERE { ?s <urn:name> ?n              OPTIONAL { ?s <urn:knows> ?k FILTER NOT EXISTS { ?k <urn:name> ?m } } }",
             "NOT EXISTS",
-        ),
-        (
-            "INSERT { [] <urn:named> ?n } WHERE { ?s <urn:name> ?n }",
-            "[ ]",
-        ),
-        ("ASK { ?s <urn:name> \"Ann\" }", "ASK"),
-        (
-            "CONSTRUCT { ?s <urn:label> ?n } WHERE { ?s <urn:name> ?n }",
-            "CONSTRUCT",
-        ),
-        ("DESCRIBE <urn:ann>", "DESCRIBE"),
-        ("CLEAR DEFAULT", "CLEAR"),
-        ("LOAD <http://example.org/data.ttl>", "LOAD"),
-        (
-            "WITH <urn:g> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
-            "WITH or USING",
         ),
     ];
     for (sparql, feature) in cases {
@@ -71,22 +71,6 @@ fn each_new_form_is_refused_by_name() {
             "{sparql}: message {message:?} should name {feature}"
         );
     }
-}
-
-#[test]
-fn a_refused_update_changes_nothing() {
-    let mut database = people();
-    let error = execute_sparql_update(
-        "INSERT DATA { <urn:cy> <urn:name> \"Cy\" } ; CLEAR DEFAULT",
-        &mut database,
-    )
-    .expect_err("CLEAR is not executed yet");
-    assert!(error.contains("CLEAR"), "{error}");
-    assert_eq!(
-        query(&mut database, "SELECT ?n WHERE { ?s <urn:name> ?n }").len(),
-        2,
-        "the INSERT DATA before CLEAR must not have run"
-    );
 }
 
 #[test]

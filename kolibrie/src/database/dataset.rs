@@ -360,6 +360,7 @@ impl KolibrieDB {
             implicit_neural_materialization: self.implicit_neural_materialization,
             training_seed: self.training_seed,
             entailment: None,
+            load_root: self.load_root.clone(),
         }
     }
 

@@ -36,7 +36,8 @@ pub mod value;
 
 pub use ast::{BinaryOp, Expr};
 pub use eval::{
-    ebv, equals, evaluate, sort_order, Context, Error, Host, NoHost, Solution, SortKey, Value,
+    ebv, equals, evaluate, sort_order, truth, Context, Error, Host, NoHost, Operand, Solution,
+    SortKey, Value,
 };
 pub use node::{Node, Statement};
 pub use rows::{Columns, RowExpression, TermCache, TermDecoder};

@@ -28,6 +28,31 @@ struct Args {
 
     #[arg(short, long, help = "SPARQL query string", value_name = "QUERY")]
     query: String,
+
+    #[arg(
+        long,
+        help = "Write the answer as json, xml, csv or tsv (SELECT, ASK) or ntriples or turtle (CONSTRUCT, DESCRIBE); without it SELECT prints its rows, ASK true or false, and a graph N-Triples",
+        value_name = "FORMAT"
+    )]
+    format: Option<String>,
+}
+
+/// The results format a `--format` name stands for
+fn result_format(name: &str) -> Option<ResultFormat> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "json" => ResultFormat::Json,
+        "xml" => ResultFormat::Xml,
+        "csv" => ResultFormat::Csv,
+        "tsv" => ResultFormat::Tsv,
+        "ntriples" | "n-triples" | "nt" => ResultFormat::NTriples,
+        "turtle" | "ttl" => ResultFormat::Turtle,
+        other => return ResultFormat::from_media_type(other),
+    })
+}
+
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("{message}");
+    std::process::exit(1);
 }
 
 fn main() {
@@ -36,11 +61,26 @@ fn main() {
     let mut database = KolibrieDB::new();
     database.parse_rdf_from_file(&args.file);
 
-    match execute(&args.query, &mut database) {
-        Ok(solutions) => println!("Results: {:?}", solutions.into_rows()),
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1);
+    let format = match args.format.as_deref() {
+        Some(name) => Some(
+            result_format(name).unwrap_or_else(|| fail(format!("unknown format '{name}'"))),
+        ),
+        None => None,
+    };
+    let results = execute_query_results(&args.query, &mut database).unwrap_or_else(|e| fail(e));
+    match (format, results) {
+        (Some(format), results) => {
+            print!("{}", results.write(format).unwrap_or_else(|e| fail(e)))
         }
+        (None, QueryResults::Solutions(solutions)) => {
+            println!("Results: {:?}", solutions.into_rows())
+        }
+        (None, QueryResults::Boolean(answer)) => println!("{answer}"),
+        (None, results @ QueryResults::Graph(_)) => print!(
+            "{}",
+            results
+                .write(ResultFormat::NTriples)
+                .unwrap_or_else(|e| fail(e))
+        ),
     }
 }

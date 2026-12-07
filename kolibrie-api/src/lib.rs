@@ -38,8 +38,10 @@
 pub mod prelude {
     pub use kolibrie::database::KolibrieDB;
     pub use kolibrie::execute_query::{
-        execute, execute_sparql_query, execute_sparql_update, Solution, Solutions, UpdateSummary,
+        execute, execute_query_results, execute_sparql_query, execute_sparql_update, Solution,
+        Solutions, UpdateSummary,
     };
+    pub use kolibrie::results::{QueryResults, ResultFormat, ResultTerm, TermTriple};
     pub use kolibrie::parse_error::{Expected, ParseError, ParseResult};
     pub use kolibrie::query_error::QueryError;
 

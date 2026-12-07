@@ -10,6 +10,7 @@
 
 //! [`Streamertail`]: enumerating candidate plans and selecting the cheapest
 
+use super::cost::estimator::Estimate;
 use super::cost::{collect_pattern_variables, CostEstimator};
 use super::execution::{DatasetView, ExecutionEngine};
 use super::operators::{LogicalOperator, PhysicalOperator};
@@ -118,10 +119,50 @@ impl Streamertail {
         if let Some(plan) = key.as_ref().and_then(|key| self.memo.get(key)) {
             return plan.clone();
         }
-        let rewritten = super::rewrite::rewrite(logical_plan.clone());
-        let reordered = self.reorder_logical(&rewritten);
-        let plan = Self::place_filters(self.find_best_plan_recursive(&reordered));
+        let plan = self.plan_once(logical_plan.clone());
         self.memoize(key, plan)
+    }
+
+    /// The plan [`Self::find_best_plan`] gives, for a logical plan planned only once, such as one
+    /// query's: nothing is memoized, since the memo key costs more to build than a plan used
+    /// once gains from it
+    pub fn plan_once(&mut self, logical_plan: LogicalOperator) -> PhysicalOperator {
+        let rewritten = super::rewrite::rewrite(logical_plan);
+        let reordered = self.reorder_logical(rewritten);
+        Self::place_filters(self.find_best_plan_recursive(&reordered))
+    }
+
+    /// What running a physical plan is estimated to cost
+    pub fn estimated_cost(&self, plan: &PhysicalOperator) -> u64 {
+        self.cost_estimator().estimate_cost(plan)
+    }
+
+    /// The cheapest of `shapes`, operators over the same `children` written with placeholder
+    /// inputs, with `children` put in their place. Each shape is priced from the children's
+    /// estimates, so the children are estimated once, not once per shape; a tie goes to the
+    /// earlier shape
+    fn cheapest(
+        &self,
+        shapes: Vec<PhysicalOperator>,
+        children: Vec<PhysicalOperator>,
+    ) -> PhysicalOperator {
+        let best = {
+            let estimator = self.cost_estimator();
+            let estimates: Vec<Estimate<'_>> =
+                children.iter().map(|child| estimator.estimate(child)).collect();
+            shapes
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, shape)| estimator.estimate_over(shape, &estimates, None).cost)
+                .map(|(index, _)| index)
+                .expect("an operator has at least one shape")
+        };
+        let mut children = children.into_iter();
+        shapes
+            .into_iter()
+            .nth(best)
+            .expect("the cheapest shape is one of the shapes")
+            .map_children(|_| children.next().expect("a shape takes each child once"))
     }
 
     /// Moves each filter over a join onto the side that binds every variable it reads, so it
@@ -157,29 +198,67 @@ impl Streamertail {
 
     /// Reorders each uninterrupted group of same-scope scans so every scan after the first shares a
     /// variable with the ones before it
-    fn reorder_logical(&self, plan: &LogicalOperator) -> LogicalOperator {
+    fn reorder_logical(&self, plan: LogicalOperator) -> LogicalOperator {
+        self.reorder_logical_bound(plan, &HashSet::new())
+    }
+
+    /// [`Self::reorder_logical`] for a plan whose solutions arrive with `bound` already set. An
+    /// `EXISTS` pattern receives its input's solutions, and an `OPTIONAL` pattern its left side's,
+    /// so each is ordered from the variables they bind: a pattern that began with a scan sharing
+    /// none of them would read that whole scan again for every solution
+    fn reorder_logical_bound(
+        &self,
+        plan: LogicalOperator,
+        bound: &HashSet<String>,
+    ) -> LogicalOperator {
         match plan {
-            LogicalOperator::Join { left, right } => {
+            LogicalOperator::Join { .. } => {
                 let mut operands = Vec::new();
-                Self::flatten_join(plan, &mut operands);
+                Self::flatten_join(&plan, &mut operands);
                 if operands
                     .iter()
                     .any(|operand| matches!(operand, LogicalOperator::Path { .. }))
                 {
-                    return self.order_path_group(operands);
+                    return self.order_path_group(operands, bound);
                 }
-                if self.homogeneous_scan_scope(plan).is_some() {
+                if self.homogeneous_scan_scope(&plan).is_some() {
                     let mut patterns = Vec::new();
-                    Self::flatten_scan_group(plan, &mut patterns);
+                    Self::flatten_scan_group(&plan, &mut patterns);
                     if patterns.len() > 1 {
-                        return Self::rebuild_left_deep(self.greedy_order_scans(patterns));
+                        return Self::rebuild_left_deep(self.greedy_order_scans(patterns, bound));
                     }
                 }
-                LogicalOperator::join(self.reorder_logical(left), self.reorder_logical(right))
+                let LogicalOperator::Join { left, right } = plan else {
+                    unreachable!("matched as a join above")
+                };
+                LogicalOperator::join(
+                    self.reorder_logical_bound(*left, bound),
+                    self.reorder_logical_bound(*right, bound),
+                )
             }
-            other => other
-                .clone()
-                .map_children(|child| self.reorder_logical(&child)),
+            LogicalOperator::ExistsMark {
+                input,
+                pattern,
+                variable,
+            } => {
+                let input = self.reorder_logical_bound(*input, bound);
+                let mut inner = bound.clone();
+                inner.extend(super::rewrite::certain_variables(&input));
+                let pattern = self.reorder_logical_bound(*pattern, &inner);
+                LogicalOperator::exists_mark(input, pattern, variable)
+            }
+            LogicalOperator::LeftJoin {
+                left,
+                right,
+                condition,
+            } => {
+                let left = self.reorder_logical_bound(*left, bound);
+                let mut inner = bound.clone();
+                inner.extend(super::rewrite::certain_variables(&left));
+                let right = self.reorder_logical_bound(*right, &inner);
+                LogicalOperator::left_join(left, right, condition)
+            }
+            other => other.map_children(|child| self.reorder_logical_bound(child, bound)),
         }
     }
 
@@ -198,11 +277,16 @@ impl Streamertail {
     /// `VALUES`, come first; then, greedily, the scan or path that is cheapest given what is
     /// bound so far, preferring those that share a variable with it, so a path is walked from
     /// the ends the scans before it bind rather than from every node
-    fn order_path_group(&self, operands: Vec<&LogicalOperator>) -> LogicalOperator {
+    fn order_path_group(
+        &self,
+        operands: Vec<&LogicalOperator>,
+        bound: &HashSet<String>,
+    ) -> LogicalOperator {
         use super::rewrite::{certain_variables, possible_variables};
         let estimator = self.cost_estimator();
         let mut plan = LogicalOperator::unit();
-        let mut bound: HashSet<String> = HashSet::new();
+        let outer = bound;
+        let mut bound: HashSet<String> = outer.clone();
         let mut walkable: Vec<LogicalOperator> = Vec::new();
         for operand in operands {
             match operand {
@@ -210,7 +294,7 @@ impl Streamertail {
                     walkable.push(operand.clone())
                 }
                 other => {
-                    let other = self.reorder_logical(other);
+                    let other = self.reorder_logical_bound(other.clone(), outer);
                     bound.extend(certain_variables(&other));
                     plan = super::utils::append_join(plan, other);
                 }
@@ -277,10 +361,15 @@ impl Streamertail {
     }
 
     /// Orders scans so the cheapest anchored pattern runs first and every later pattern joins
-    /// through a variable the prefix already binds
-    fn greedy_order_scans(&self, patterns: Vec<QuadPattern>) -> Vec<QuadPattern> {
+    /// through a variable the prefix already binds. With `bound` empty the first scan is the
+    /// cheapest on its own; otherwise it is the cheapest of those reading a variable in `bound`,
+    /// with those values already in place
+    fn greedy_order_scans(
+        &self,
+        patterns: Vec<QuadPattern>,
+        bound: &HashSet<String>,
+    ) -> Vec<QuadPattern> {
         let cost_estimator = self.cost_estimator();
-        let empty = HashSet::new();
 
         let variables: Vec<HashSet<String>> = patterns
             .iter()
@@ -301,23 +390,10 @@ impl Streamertail {
             .collect();
 
         let mut remaining: Vec<usize> = (0..patterns.len()).collect();
-        let mut bound: HashSet<String> = HashSet::new();
+        let mut bound: HashSet<String> = bound.clone();
         let mut order: Vec<usize> = Vec::with_capacity(patterns.len());
 
-        let seed = *remaining
-            .iter()
-            .min_by_key(|&&index| {
-                (
-                    cost_estimator.estimate_bound_scan_cardinality(&patterns[index], &empty),
-                    std::cmp::Reverse(constants[index]),
-                    index,
-                )
-            })
-            .expect("scan group is never empty");
-        remaining.retain(|&index| index != seed);
-        bound.extend(variables[seed].iter().cloned());
-        order.push(seed);
-
+        // With nothing bound no scan is connected, so the first step takes the cheapest of all
         while !remaining.is_empty() {
             let connected: Vec<usize> = remaining
                 .iter()
@@ -384,6 +460,9 @@ impl Streamertail {
 
     /// Detects if a join tree is a star query pattern
     fn is_star_query(&self, plan: &LogicalOperator) -> Option<Vec<(String, Vec<TriplePattern>)>> {
+        if !Self::may_hold_a_star(plan) {
+            return None;
+        }
         let mut patterns = Vec::new();
         if !self.collect_patterns(plan, &mut patterns) {
             return None;
@@ -442,6 +521,34 @@ impl Streamertail {
     }
 
     /// Collects only one uninterrupted join group, stopping at any other operator
+    /// Whether `plan` is a join of three or more default-graph scans, three of them on one subject
+    /// variable, which a star join needs; checked without copying the patterns
+    fn may_hold_a_star(plan: &LogicalOperator) -> bool {
+        fn subjects<'p>(plan: &'p LogicalOperator, out: &mut Vec<Option<&'p str>>) -> bool {
+            match plan {
+                LogicalOperator::Scan { pattern } if pattern.graph == GraphTerm::Default => {
+                    out.push(match &pattern.subject {
+                        Term::Variable(name) => Some(name.as_str()),
+                        _ => None,
+                    });
+                    true
+                }
+                LogicalOperator::Join { left, right } => subjects(left, out) && subjects(right, out),
+                _ => false,
+            }
+        }
+        let mut found = Vec::new();
+        subjects(plan, &mut found)
+            && found.len() >= 3
+            && found.iter().flatten().any(|subject| {
+                found
+                    .iter()
+                    .filter(|other| **other == Some(*subject))
+                    .count()
+                    >= 3
+            })
+    }
+
     fn collect_patterns(&self, plan: &LogicalOperator, patterns: &mut Vec<TriplePattern>) -> bool {
         match plan {
             LogicalOperator::Scan { pattern } => {
@@ -542,25 +649,16 @@ impl Streamertail {
                 ));
             }
             LogicalOperator::Join { left, right } => {
-                let best_left_plan = self.find_best_plan_recursive(left);
-                let best_right_plan = self.find_best_plan_recursive(right);
-
-                if Self::accepts_bindings(&best_right_plan) {
-                    candidates.push(PhysicalOperator::bind_join(
-                        best_left_plan.clone(),
-                        best_right_plan.clone(),
-                    ));
+                let left = self.find_best_plan_recursive(left);
+                let right = self.find_best_plan_recursive(right);
+                let hole = PhysicalOperator::unit;
+                let mut shapes = Vec::with_capacity(3);
+                if Self::accepts_bindings(&right) {
+                    shapes.push(PhysicalOperator::bind_join(hole(), hole()));
                 }
-
-                candidates.push(PhysicalOperator::hash_join(
-                    best_left_plan.clone(),
-                    best_right_plan.clone(),
-                ));
-
-                candidates.push(PhysicalOperator::nested_loop_join(
-                    best_left_plan,
-                    best_right_plan,
-                ));
+                shapes.push(PhysicalOperator::hash_join(hole(), hole()));
+                shapes.push(PhysicalOperator::nested_loop_join(hole(), hole()));
+                return self.cheapest(shapes, vec![left, right]);
             }
             LogicalOperator::LeftJoin {
                 left,
@@ -569,18 +667,21 @@ impl Streamertail {
             } => {
                 let left = self.find_best_plan_recursive(left);
                 let right = self.find_best_plan_recursive(right);
+                let hole = PhysicalOperator::unit;
+                let mut shapes = Vec::with_capacity(2);
                 if Self::accepts_bindings(&right) {
-                    candidates.push(PhysicalOperator::bind_left_join(
-                        left.clone(),
-                        right.clone(),
+                    shapes.push(PhysicalOperator::bind_left_join(
+                        hole(),
+                        hole(),
                         condition.clone(),
                     ));
                 }
-                candidates.push(PhysicalOperator::hash_left_join(
-                    left,
-                    right,
+                shapes.push(PhysicalOperator::hash_left_join(
+                    hole(),
+                    hole(),
                     condition.clone(),
                 ));
+                return self.cheapest(shapes, vec![left, right]);
             }
             LogicalOperator::Minus { left, right } => {
                 let left = self.find_best_plan_recursive(left);
@@ -594,20 +695,23 @@ impl Streamertail {
             } => {
                 let input = self.find_best_plan_recursive(input);
                 let pattern = self.find_best_plan_recursive(pattern);
+                let hole = PhysicalOperator::unit;
+                let mut shapes = Vec::with_capacity(2);
                 if Self::accepts_bindings(&pattern) {
-                    candidates.push(PhysicalOperator::exists_mark(
-                        input.clone(),
-                        pattern.clone(),
+                    shapes.push(PhysicalOperator::exists_mark(
+                        hole(),
+                        hole(),
                         variable.clone(),
                         true,
                     ));
                 }
-                candidates.push(PhysicalOperator::exists_mark(
-                    input,
-                    pattern,
+                shapes.push(PhysicalOperator::exists_mark(
+                    hole(),
+                    hole(),
                     variable.clone(),
                     false,
                 ));
+                return self.cheapest(shapes, vec![input, pattern]);
             }
             LogicalOperator::Buffer { content, origin } => {
                 let best_buffer = PhysicalOperator::InMemoryBuffer {
@@ -701,6 +805,9 @@ impl Streamertail {
             }
         }
 
+        if candidates.len() == 1 {
+            return candidates.pop().expect("one candidate");
+        }
         let cost_estimator = self.cost_estimator();
         candidates
             .into_iter()
@@ -1402,7 +1509,7 @@ mod tests {
             let mut patterns = chain_links(4);
             patterns.insert(anchor_at, anchor.clone());
 
-            let ordered = optimizer.greedy_order_scans(patterns);
+            let ordered = optimizer.greedy_order_scans(patterns, &HashSet::new());
 
             assert_eq!(
                 ordered[0], anchor,
@@ -1429,7 +1536,10 @@ mod tests {
         let optimizer = Streamertail::with_cached_stats(Arc::new(DatabaseStats::new()));
         let patterns = chain_links(4);
 
-        assert_eq!(optimizer.greedy_order_scans(patterns.clone()), patterns);
+        assert_eq!(
+            optimizer.greedy_order_scans(patterns.clone(), &HashSet::new()),
+            patterns
+        );
     }
 
     #[test]
@@ -1445,7 +1555,7 @@ mod tests {
         );
 
         assert_eq!(
-            format!("{:?}", optimizer.reorder_logical(&plan)),
+            format!("{:?}", optimizer.reorder_logical(plan.clone())),
             format!("{:?}", plan),
             "scans in different graph scopes are not one reorderable group"
         );
@@ -1487,6 +1597,117 @@ mod tests {
             !centers.iter().any(|center| center == "?sensor"),
             "?sensor is a path endpoint, not a star center: {:?}",
             centers
+        );
+    }
+
+    /// `?x0` from the input, and the pattern `{ ?s a :Anchor . ?x0 :next ?s }` of
+    /// `FILTER NOT EXISTS`, the shape of the Train Benchmark's SwitchMonitored query
+    fn exists_parts() -> (QuadPattern, QuadPattern, QuadPattern) {
+        let input = quad(var("?x0"), constant(TYPE), constant(ANCHOR));
+        let anchor = quad(var("?s"), constant(TYPE), constant(ANCHOR));
+        let link = quad(var("?x0"), constant(NEXT), var("?s"));
+        (input, anchor, link)
+    }
+
+    fn scan_order(plan: &LogicalOperator) -> Vec<QuadPattern> {
+        let mut patterns = Vec::new();
+        Streamertail::flatten_scan_group(plan, &mut patterns);
+        patterns
+    }
+
+    #[test]
+    fn exists_pattern_is_ordered_from_the_variables_its_input_binds() {
+        let optimizer = Streamertail::with_cached_stats(chain_stats());
+        let (input, anchor, link) = exists_parts();
+        let pattern = LogicalOperator::join(
+            LogicalOperator::quad_scan(anchor.clone()),
+            LogicalOperator::quad_scan(link.clone()),
+        );
+
+        // On its own the pattern starts from the rare type, as a whole query would
+        assert_eq!(scan_order(&optimizer.reorder_logical(pattern.clone()))[0], anchor);
+
+        // Fed the input's solutions, it starts from the scan that looks up their ?x0; starting
+        // from the type would read every anchor again for each solution
+        let plan = LogicalOperator::exists_mark(
+            LogicalOperator::quad_scan(input),
+            pattern,
+            " exists0".to_string(),
+        );
+        match optimizer.reorder_logical(plan.clone()) {
+            LogicalOperator::ExistsMark { pattern, .. } => {
+                assert_eq!(scan_order(&pattern), vec![link, anchor]);
+            }
+            other => panic!("the mark must stay a mark: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn exists_fed_into_a_pattern_that_cannot_use_its_bindings_costs_a_scan_per_solution() {
+        let optimizer = Streamertail::with_cached_stats(chain_stats());
+        let estimator = optimizer.cost_estimator();
+        let (input, anchor, link) = exists_parts();
+        let input = PhysicalOperator::quad_table_scan(input);
+        let scan = |pattern: &QuadPattern| PhysicalOperator::quad_table_scan(pattern.clone());
+        let looks_up = PhysicalOperator::bind_join(scan(&link), scan(&anchor));
+        let reads_whole = PhysicalOperator::bind_join(scan(&anchor), scan(&link));
+        let tagged = |pattern: &PhysicalOperator| {
+            estimator.estimate_cost(&PhysicalOperator::exists_mark(
+                input.clone(),
+                pattern.clone(),
+                " exists0".to_string(),
+                false,
+            ))
+        };
+
+        let solutions = estimator.estimate_output_cardinality(&input);
+        assert!(tagged(&reads_whole) > tagged(&looks_up));
+        assert!(
+            tagged(&reads_whole) >= solutions.saturating_mul(estimator.estimate_cost(&reads_whole))
+        );
+    }
+
+    #[test]
+    fn optional_pattern_is_ordered_from_the_variables_its_left_side_binds() {
+        let optimizer = Streamertail::with_cached_stats(chain_stats());
+        let (left, anchor, link) = exists_parts();
+        let right = LogicalOperator::join(
+            LogicalOperator::quad_scan(anchor.clone()),
+            LogicalOperator::quad_scan(link.clone()),
+        );
+        let plan = LogicalOperator::left_join(LogicalOperator::quad_scan(left), right, None);
+
+        // Each left solution is fed into the optional pattern, so it starts from the scan that
+        // looks up their ?x0 rather than from the rare type, as it would on its own
+        match optimizer.reorder_logical(plan.clone()) {
+            LogicalOperator::LeftJoin { right, .. } => {
+                assert_eq!(scan_order(&right), vec![link, anchor]);
+            }
+            other => panic!("the left join must stay a left join: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn optional_fed_into_a_pattern_that_cannot_use_its_bindings_costs_a_scan_per_solution() {
+        let optimizer = Streamertail::with_cached_stats(chain_stats());
+        let estimator = optimizer.cost_estimator();
+        let (left, anchor, link) = exists_parts();
+        let left = PhysicalOperator::quad_table_scan(left);
+        let scan = |pattern: &QuadPattern| PhysicalOperator::quad_table_scan(pattern.clone());
+        let looks_up = PhysicalOperator::bind_join(scan(&link), scan(&anchor));
+        let reads_whole = PhysicalOperator::bind_join(scan(&anchor), scan(&link));
+        let fed = |right: &PhysicalOperator| {
+            estimator.estimate_cost(&PhysicalOperator::bind_left_join(
+                left.clone(),
+                right.clone(),
+                None,
+            ))
+        };
+
+        let solutions = estimator.estimate_output_cardinality(&left);
+        assert!(fed(&reads_whole) > fed(&looks_up));
+        assert!(
+            fed(&reads_whole) >= solutions.saturating_mul(estimator.estimate_cost(&reads_whole))
         );
     }
 }

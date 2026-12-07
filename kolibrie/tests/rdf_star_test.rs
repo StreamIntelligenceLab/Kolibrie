@@ -417,7 +417,7 @@ fn test_insert_quoted_triple() {
         &mut db,
         r#"INSERT { << <http://example.org/alice> <http://example.org/knows> <http://example.org/bob> >> <http://example.org/source> <http://example.org/doc1> . }"#,
     );
-    assert_eq!(result, "Update Successful");
+    assert!(result.starts_with("Update Successful"), "{result}");
 
     assert!(!default_is_empty(&db), "Triple should have been inserted");
 
@@ -436,7 +436,7 @@ fn test_insert_normal_triple() {
         &mut db,
         r#"INSERT { <http://example.org/alice> <http://example.org/knows> <http://example.org/bob> . }"#,
     );
-    assert_eq!(result, "Update Successful");
+    assert!(result.starts_with("Update Successful"), "{result}");
     assert_eq!(default_len(&db), 1, "Should have inserted one triple");
 }
 
@@ -453,7 +453,7 @@ fn test_delete_basic() {
         &mut db,
         r#"DELETE { <http://example.org/alice> <http://example.org/knows> <http://example.org/bob> . }"#,
     );
-    assert_eq!(result, "Update Successful");
+    assert!(result.starts_with("Update Successful"), "{result}");
     assert_eq!(default_len(&db), 1, "Should have 1 triple after delete");
 }
 
@@ -469,7 +469,7 @@ fn test_delete_quoted_triple() {
         &mut db,
         r#"DELETE { << <http://example.org/alice> <http://example.org/knows> <http://example.org/bob> >> <http://example.org/source> <http://example.org/doc1> . }"#,
     );
-    assert_eq!(result, "Update Successful");
+    assert!(result.starts_with("Update Successful"), "{result}");
     assert_eq!(default_len(&db), 0, "Should have 0 triples after delete");
 }
 
@@ -587,7 +587,7 @@ fn test_handle_update_insert() {
         &mut db,
         r#"INSERT { <http://example.org/a> <http://example.org/b> <http://example.org/c> . }"#,
     );
-    assert_eq!(result, "Update Successful");
+    assert!(result.starts_with("Update Successful"), "{result}");
     assert_eq!(default_len(&db), 1);
 }
 
@@ -604,7 +604,7 @@ fn test_handle_update_delete() {
         &mut db,
         r#"DELETE { <http://example.org/a> <http://example.org/b> <http://example.org/c> . }"#,
     );
-    assert_eq!(result, "Update Successful");
+    assert!(result.starts_with("Update Successful"), "{result}");
     assert_eq!(default_len(&db), 0);
 }
 
@@ -615,7 +615,7 @@ fn test_handle_update_insert_quoted_triple() {
         &mut db,
         r#"INSERT { << <http://example.org/a> <http://example.org/b> <http://example.org/c> >> <http://example.org/src> <http://example.org/d> . }"#,
     );
-    assert_eq!(result, "Update Successful");
+    assert!(result.starts_with("Update Successful"), "{result}");
     assert_eq!(default_len(&db), 1);
     let qt_store = db.quoted_triples();
     assert!(!qt_store.is_empty(), "QuotedTripleStore should have entry");

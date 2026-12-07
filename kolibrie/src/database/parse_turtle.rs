@@ -40,11 +40,20 @@ impl KolibrieDB {
     /// Returns [`N3Error::Syntax`] for malformed text and [`N3Error::Unsupported`] for N3 that
     /// Turtle cannot write, such as variables or formulas; nothing is added then
     pub fn try_parse_turtle(&mut self, turtle_data: &str) -> Result<usize, N3Error> {
+        self.try_parse_turtle_with_base(turtle_data, None)
+    }
+
+    /// [`Self::try_parse_turtle`], resolving relative IRIs against `base`
+    pub(crate) fn try_parse_turtle_with_base(
+        &mut self,
+        turtle_data: &str,
+        base: Option<&str>,
+    ) -> Result<usize, N3Error> {
         let mut known = String::new();
         for (prefix, iri) in &self.prefixes {
             known.push_str(&format!("@prefix {prefix}: <{iri}> .\n"));
         }
-        let document = n3::parse_rdf_star(&format!("{known}{turtle_data}"), None)?;
+        let document = n3::parse_rdf_star(&format!("{known}{turtle_data}"), base)?;
         let mut writer = Writer {
             terms: self.dictionary.write(),
             quoted: &self.quoted_triple_store,

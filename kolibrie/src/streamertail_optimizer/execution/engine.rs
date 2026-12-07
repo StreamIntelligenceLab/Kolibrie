@@ -13,6 +13,7 @@
 use super::super::operators::PhysicalOperator;
 use super::exec_stats::exec_count;
 use super::join_table::{key_hash, JoinTable};
+use super::parallel::{self, MIN_ROWS_PER_TASK};
 
 use crate::database::KolibrieDB;
 use rayon::prelude::*;
@@ -1065,6 +1066,21 @@ impl ExecutionEngine {
         Self::execute_with_ids_and_dataset(operator, database, &dataset)
     }
 
+    /// [`Self::execute_with_ids_and_dataset`] for a plan estimated to cost `estimated_cost`. A
+    /// large plan runs inside rayon's pool, so its independent parts run at the same time; a
+    /// small one runs on the calling thread and never waits on the pool
+    pub fn execute_planned(
+        operator: &PhysicalOperator,
+        database: &mut KolibrieDB,
+        dataset: &DatasetView,
+        estimated_cost: u64,
+    ) -> Bindings {
+        let large = estimated_cost >= parallel::PARALLEL_PLAN_COST;
+        parallel::run(large, || {
+            Self::execute_with_ids_and_dataset(operator, database, dataset)
+        })
+    }
+
     /// Executes a plan against an explicit SPARQL dataset
     pub fn execute_with_ids_and_dataset(
         operator: &PhysicalOperator,
@@ -1133,18 +1149,15 @@ impl ExecutionEngine {
                 super::paths::path_scan(database, pattern, context, incoming)
             }
             PhysicalOperator::Union { branches } => {
-                // The branches run in parallel and are concatenated in order
-                let outputs: Vec<Bindings> = branches
-                    .par_iter()
-                    .map(|branch| {
-                        Self::execute_with_ids_and_input(
-                            branch,
-                            database,
-                            context,
-                            incoming.clone(),
-                        )
-                    })
-                    .collect();
+                // The branches run in parallel inside the pool and are concatenated in order
+                let branch = |branch: &PhysicalOperator| {
+                    Self::execute_with_ids_and_input(branch, database, context, incoming.clone())
+                };
+                let outputs: Vec<Bindings> = if parallel::in_pool() {
+                    branches.par_iter().map(branch).collect()
+                } else {
+                    branches.iter().map(branch).collect()
+                };
                 let mut results = Bindings::empty();
                 for output in outputs {
                     results.append(output);
@@ -1906,6 +1919,7 @@ impl ExecutionEngine {
         let cells: Vec<Vec<u32>> = input
             .cells()
             .par_iter()
+            .with_min_len(MIN_ROWS_PER_TASK)
             .map(|row| columns.iter().map(|&column| row[column]).collect())
             .collect();
         Bindings::from_parts(kept_schema, cells)
@@ -1981,7 +1995,7 @@ impl ExecutionEngine {
         output
     }
 
-    /// The two sides of a join that evaluates its right side on its own, run in parallel
+    /// The two sides of a join that evaluates its right side on its own, in parallel inside the pool
     fn both_sides(
         left: &PhysicalOperator,
         right: &PhysicalOperator,
@@ -1989,7 +2003,7 @@ impl ExecutionEngine {
         context: &ExecutionContext,
         incoming: Bindings,
     ) -> (Bindings, Bindings) {
-        rayon::join(
+        parallel::fork(
             || Self::execute_with_ids_and_input(left, database, context, incoming),
             || Self::execute_with_ids_and_context(right, database, context),
         )
@@ -2009,7 +2023,10 @@ impl ExecutionEngine {
 
         let threads = rayon::current_num_threads();
         let chunk_size = (left_results.len() / threads.max(1)).max(BIND_JOIN_MIN_CHUNK);
-        if chunk_size >= left_results.len() {
+        // Outside the pool, a few hundred probes cost less than the pool's round trip
+        if chunk_size >= left_results.len()
+            || (!parallel::in_pool() && left_results.len() < MIN_ROWS_PER_TASK)
+        {
             return Self::execute_with_ids_and_input(right, database, context, left_results);
         }
 
@@ -2039,9 +2056,13 @@ impl ExecutionEngine {
         }
 
         let layout = &JoinLayout::new(left.schema(), right.schema());
+        // Each left row meets every right row, so a task takes enough left rows to make up a
+        // task's worth of pairs
+        let per_task = (MIN_ROWS_PER_TASK / right.len().max(1)).max(1);
         let rows: Vec<Vec<u32>> = left
             .cells()
             .par_iter()
+            .with_min_len(per_task)
             .flat_map_iter(|left_row| {
                 right
                     .cells()
@@ -2071,6 +2092,7 @@ impl ExecutionEngine {
         let rows: Vec<Vec<u32>> = left
             .cells()
             .par_iter()
+            .with_min_len(MIN_ROWS_PER_TASK)
             .flat_map_iter(|left_row| {
                 let (probed, residual) = layout.candidates(left_row, table, every);
                 probed
@@ -2166,6 +2188,7 @@ impl ExecutionEngine {
         tagged_schema.push(TAG.to_string());
         let tagged: Vec<Vec<u32>> = cells
             .par_iter()
+            .with_min_len(MIN_ROWS_PER_TASK)
             .enumerate()
             .map(|(position, row)| {
                 let mut row = Vec::with_capacity(row.len() + 4);
@@ -2279,6 +2302,7 @@ impl ExecutionEngine {
         let kept: Vec<Vec<u32>> = left
             .cells()
             .par_iter()
+            .with_min_len(MIN_ROWS_PER_TASK)
             .filter(|row| !removes(row))
             .cloned()
             .collect();
@@ -2305,6 +2329,7 @@ impl ExecutionEngine {
         tagged_schema.push(TAG.to_string());
         let tagged: Vec<Vec<u32>> = cells
             .par_iter()
+            .with_min_len(MIN_ROWS_PER_TASK)
             .enumerate()
             .map(|(position, row)| {
                 let mut row = row.clone();
@@ -2362,6 +2387,7 @@ impl ExecutionEngine {
         let holds: Vec<bool> = input
             .cells()
             .par_iter()
+            .with_min_len(MIN_ROWS_PER_TASK)
             .map(|row| match key_hash(row, &layout.left_key) {
                 Some(hash) => table
                     .probe(hash)

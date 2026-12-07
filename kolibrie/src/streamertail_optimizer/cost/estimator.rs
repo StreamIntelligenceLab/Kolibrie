@@ -50,6 +50,109 @@ pub fn collect_pattern_variables(pattern: &QuadPattern, out: &mut HashSet<String
     }
 }
 
+/// What the cost model concludes about a subtree: what running it costs, the solutions it gives,
+/// and what a join estimate above it reads of its scans. Each subtree's is computed once, from
+/// its children's, so estimating a plan takes one pass over it
+#[derive(Debug, Clone)]
+pub struct Estimate<'p> {
+    /// What running the subtree costs
+    pub cost: u64,
+    /// Solutions the subtree gives
+    pub rows: u64,
+    /// Each variable the subtree's scans read, with the fewest distinct values any of those
+    /// scans gives it, when the statistics say
+    domains: Vec<(&'p str, Option<u64>)>,
+    /// The variables of the first scan the subtree runs, when it runs one
+    leading: Option<Vec<&'p str>>,
+    /// Index scans one pass through the subtree performs
+    probe_width: u64,
+}
+
+impl<'p> Estimate<'p> {
+    /// A subtree that reads no scan
+    fn leaf(cost: u64, rows: u64) -> Self {
+        Self {
+            cost,
+            rows,
+            domains: Vec::new(),
+            leading: None,
+            probe_width: 0,
+        }
+    }
+
+    /// The domain recorded for `variable`, if the subtree's scans read it
+    fn domain(&self, variable: &str) -> Option<Option<u64>> {
+        self.domains
+            .iter()
+            .find(|(name, _)| *name == variable)
+            .map(|(_, domain)| *domain)
+    }
+
+    fn reads(&self, variable: &str) -> bool {
+        self.domains.iter().any(|(name, _)| *name == variable)
+    }
+
+    /// Whether the two subtrees' scans read a variable in common, so joining them is more than a
+    /// cross product
+    fn shares_a_variable(&self, other: &Self) -> bool {
+        self.domains.iter().any(|(name, _)| other.reads(name))
+    }
+
+    /// Whether the first scan `right` runs reads a variable this subtree binds, so this
+    /// subtree's solutions fed into `right` turn that scan into lookups. A `right` without scans
+    /// reads nothing whole
+    fn feeds(&self, right: &Self) -> bool {
+        right
+            .leading
+            .as_ref()
+            .is_none_or(|variables| variables.iter().any(|variable| self.reads(variable)))
+    }
+}
+
+/// Records `domain` for `variable`, keeping the smallest a variable is known to have
+fn add_domain<'p>(domains: &mut Vec<(&'p str, Option<u64>)>, variable: &'p str, domain: Option<u64>) {
+    match domains.iter_mut().find(|(name, _)| *name == variable) {
+        Some((_, known)) => {
+            *known = match (*known, domain) {
+                (Some(known), Some(domain)) => Some(known.min(domain)),
+                (known, domain) => known.or(domain),
+            }
+        }
+        None => domains.push((variable, domain)),
+    }
+}
+
+/// The variables a term reads, including inside a quoted triple, each once
+fn term_variables<'p>(term: &'p Term, out: &mut Vec<&'p str>) {
+    match term {
+        Term::Variable(name) => push_unique(out, normalize_variable(name)),
+        Term::QuotedTriple(inner) => {
+            term_variables(&inner.0, out);
+            term_variables(&inner.1, out);
+            term_variables(&inner.2, out);
+        }
+        Term::Constant(_) => {}
+    }
+}
+
+fn push_unique<'p>(out: &mut Vec<&'p str>, variable: &'p str) {
+    if !out.contains(&variable) {
+        out.push(variable);
+    }
+}
+
+/// The id of a constant term
+fn constant(term: &Term) -> Option<u32> {
+    match term {
+        Term::Constant(id) => Some(*id),
+        _ => None,
+    }
+}
+
+/// The default graph, for star join arms, which always read it
+static DEFAULT_GRAPH: GraphTerm = GraphTerm::Default;
+
+/// Cost estimation constants for different operators
 /// Cost estimation constants for different operators
 #[derive(Debug)]
 pub struct CostConstants;
@@ -103,204 +206,484 @@ impl<'a> CostEstimator<'a> {
 
     /// Estimates the cost of executing a physical operator
     pub fn estimate_cost(&self, plan: &PhysicalOperator) -> u64 {
+        self.estimate(plan).cost
+    }
+
+    /// What the cost model concludes about a plan, in one pass over it
+    pub fn estimate<'p>(&self, plan: &'p PhysicalOperator) -> Estimate<'p> {
+        self.estimate_in(plan, None)
+    }
+
+    /// [`Self::estimate`] with the scans' default graph replaced by `scope`, as inside a `GRAPH`
+    fn estimate_in<'p>(&self, plan: &'p PhysicalOperator, scope: Option<GraphId>) -> Estimate<'p> {
+        if let PhysicalOperator::Graph { input, graph } = plan {
+            return self.graph_estimate(input, graph);
+        }
+        let children: Vec<Estimate<'p>> = plan
+            .children()
+            .into_iter()
+            .map(|child| self.estimate_in(child, scope))
+            .collect();
+        self.estimate_over(plan, &children, scope)
+    }
+
+    /// A `GRAPH` over `input`. Its cost is its input's as written; its solutions are those its
+    /// input gives inside each graph it ranges over
+    fn graph_estimate<'p>(&self, input: &'p PhysicalOperator, graph: &GraphTerm) -> Estimate<'p> {
+        let mut estimate = self.estimate_in(input, None);
+        match graph {
+            GraphTerm::Default => {}
+            GraphTerm::Named(graph) if self.fixed_graph_is_visible(*graph) => {
+                estimate.rows = self.estimate_in(input, Some(GraphId::Named(*graph))).rows;
+            }
+            GraphTerm::Named(_) => {
+                estimate.cost = 0;
+                estimate.rows = 0;
+            }
+            GraphTerm::Variable(_) => {
+                let graphs = self.visible_named_graphs();
+                estimate.cost = estimate.cost.saturating_mul(graphs.len() as u64);
+                estimate.rows = graphs
+                    .into_iter()
+                    .map(|graph| self.estimate_in(input, Some(graph)).rows)
+                    .fold(0u64, u64::saturating_add);
+            }
+        }
+        estimate
+    }
+
+    /// The estimate of `plan` from its children's, `children` in the order
+    /// [`PhysicalOperator::children`] gives them. Only `plan`'s own operator is read, not the
+    /// subtrees below it, so the planner can price several operators over the same inputs
+    /// without estimating those inputs again
+    pub fn estimate_over<'p>(
+        &self,
+        plan: &'p PhysicalOperator,
+        children: &[Estimate<'p>],
+        scope: Option<GraphId>,
+    ) -> Estimate<'p> {
+        use CostConstants as C;
+        let total = |field: fn(&Estimate<'p>) -> u64| {
+            children.iter().map(field).fold(0u64, u64::saturating_add)
+        };
+        // What an operator that reads no scan of its own keeps of its input's: only the cost
+        // and the solutions change
+        let through = |cost: u64, rows: u64| Estimate {
+            cost,
+            rows,
+            ..children[0].clone()
+        };
+        // What an operator that hides its input's scans from join estimates above it keeps
+        let opaque = |cost: u64, rows: u64| Estimate {
+            cost,
+            rows,
+            domains: Vec::new(),
+            leading: None,
+            probe_width: total(|child| child.probe_width),
+        };
         match plan {
-            PhysicalOperator::Unit => 0,
+            PhysicalOperator::Unit => Estimate::leaf(0, 1),
             PhysicalOperator::TableScan { pattern } | PhysicalOperator::IndexScan { pattern } => {
-                CostConstants::COST_PER_SCAN_PROBE.saturating_add(
-                    self.estimate_quad_cardinality(pattern)
-                        .saturating_mul(CostConstants::COST_PER_ROW_INDEX_SCAN),
-                )
+                let rows = match scope {
+                    Some(GraphId::Named(graph))
+                        if matches!(pattern.graph, GraphTerm::Default | GraphTerm::Variable(_)) =>
+                    {
+                        let mut scoped = pattern.clone();
+                        scoped.graph = GraphTerm::Named(graph);
+                        self.estimate_quad_cardinality(&scoped)
+                    }
+                    _ => self.estimate_quad_cardinality(pattern),
+                };
+                let (domains, leading) = self.scan_domains(
+                    &pattern.subject,
+                    Some(&pattern.predicate),
+                    constant(&pattern.predicate),
+                    &pattern.object,
+                    &pattern.graph,
+                );
+                Estimate {
+                    cost: C::COST_PER_SCAN_PROBE
+                        .saturating_add(rows.saturating_mul(C::COST_PER_ROW_INDEX_SCAN)),
+                    rows,
+                    domains,
+                    leading: Some(leading),
+                    probe_width: 1,
+                }
             }
             PhysicalOperator::PathScan { pattern } => {
                 // A walk visits each node it reaches and looks up its next steps
-                CostConstants::COST_PER_SCAN_PROBE.saturating_add(
-                    self.estimate_path_cardinality(pattern, &HashSet::new())
-                        .saturating_mul(2 * CostConstants::COST_PER_ROW_INDEX_SCAN),
-                )
-            }
-            PhysicalOperator::Union { branches } => branches
-                .iter()
-                .map(|branch| self.estimate_cost(branch))
-                .fold(0u64, u64::saturating_add),
-            PhysicalOperator::Graph { input, graph } => match graph {
-                GraphTerm::Default => self.estimate_cost(input),
-                GraphTerm::Named(graph) if self.fixed_graph_is_visible(*graph) => {
-                    self.estimate_cost(input)
+                let rows = self.estimate_path_cardinality(pattern, &HashSet::new());
+                // A path that repeats no one predicate reads a predicate variable nothing shares
+                let (domains, leading) = self.scan_domains(
+                    &pattern.subject,
+                    None,
+                    Self::path_predicate(&pattern.path),
+                    &pattern.object,
+                    &pattern.graph,
+                );
+                Estimate {
+                    cost: C::COST_PER_SCAN_PROBE
+                        .saturating_add(rows.saturating_mul(2 * C::COST_PER_ROW_INDEX_SCAN)),
+                    rows,
+                    domains,
+                    leading: Some(leading),
+                    probe_width: 4,
                 }
-                GraphTerm::Named(_) => 0,
-                GraphTerm::Variable(_) => self
-                    .estimate_cost(input)
-                    .saturating_mul(self.visible_named_graphs().len() as u64),
-            },
-            PhysicalOperator::Filter { input, condition } => {
-                let _ = condition;
-                let input_cost = self.estimate_cost(input);
-                let input_cardinality = self.estimate_output_cardinality(input);
-
-                input_cost.saturating_add(
-                    input_cardinality.saturating_mul(CostConstants::COST_PER_FILTER),
-                )
             }
-            PhysicalOperator::BindJoin { left, right }
-            | PhysicalOperator::BindLeftJoin { left, right, .. } => {
-                let left_cost = self.estimate_cost(left);
-                let left_cardinality = self.estimate_output_cardinality(left);
-                let output = self.estimate_output_cardinality(plan);
-
-                let mut per_left_row = if self.shares_a_variable(left, right) {
-                    CostConstants::COST_PER_PROBE.saturating_mul(Self::probe_width(right).max(1))
+            PhysicalOperator::Union { .. } => opaque(
+                total(|child| child.cost),
+                total(|child| child.rows),
+            ),
+            // Estimated by `graph_estimate`, which scopes its input; given its input's estimate
+            // here, it passes it on
+            PhysicalOperator::Graph { .. } => children[0].clone(),
+            PhysicalOperator::Filter { condition, .. } => {
+                let input = &children[0];
+                let rows = if input.rows == 0 {
+                    0
                 } else {
-                    self.estimate_cost(right).max(CostConstants::COST_PER_PROBE)
+                    ((input.rows as f64 * self.estimate_selectivity(condition)) as u64).max(1)
                 };
-                if matches!(plan, PhysicalOperator::BindLeftJoin { .. }) {
-                    // Each left solution is tagged, and its matches gathered back by the tag
-                    per_left_row =
-                        per_left_row.saturating_add(2 * CostConstants::COST_PER_ROW_JOIN);
-                }
-
-                left_cost
-                    .saturating_add(left_cardinality.saturating_mul(per_left_row))
-                    .saturating_add(output.saturating_mul(CostConstants::COST_PER_ROW_JOIN))
+                through(
+                    input
+                        .cost
+                        .saturating_add(input.rows.saturating_mul(C::COST_PER_FILTER)),
+                    rows,
+                )
             }
-            PhysicalOperator::ExistsMark {
-                input,
-                pattern,
-                hashed,
-                ..
-            } => {
-                let input_cardinality = self.estimate_output_cardinality(input);
+            PhysicalOperator::HashMinus { .. } => {
+                let (left, right) = (&children[0], &children[1]);
+                // At most the input, and a MINUS rarely removes everything
+                let rows = left.rows;
+                let cost = left
+                    .cost
+                    .saturating_add(right.cost)
+                    .saturating_add(
+                        left.rows
+                            .saturating_add(right.rows)
+                            .saturating_mul(C::COST_PER_ROW_JOIN),
+                    )
+                    .saturating_add(rows.saturating_mul(C::COST_PER_ROW_JOIN));
+                Estimate {
+                    probe_width: total(|child| child.probe_width),
+                    ..through(cost, rows)
+                }
+            }
+            PhysicalOperator::ExistsMark { hashed, .. } => {
+                let (input, pattern) = (&children[0], &children[1]);
                 let marking = if *hashed {
                     // The pattern once on its own, then one hash probe per solution
-                    self.estimate_cost(pattern).saturating_add(
-                        input_cardinality
-                            .saturating_add(self.estimate_output_cardinality(pattern))
-                            .saturating_mul(CostConstants::COST_PER_ROW_JOIN),
+                    pattern.cost.saturating_add(
+                        input
+                            .rows
+                            .saturating_add(pattern.rows)
+                            .saturating_mul(C::COST_PER_ROW_JOIN),
                     )
                 } else {
                     // Every solution tagged, copied into the pattern's index probes and carried
-                    // back out, which outweighs the probes themselves
-                    input_cardinality.saturating_mul(
-                        CostConstants::COST_PER_PROBE
-                            .saturating_mul(Self::probe_width(pattern).max(1))
-                            .saturating_add(2 * CostConstants::COST_PER_ROW_JOIN),
-                    )
+                    // back out, which outweighs the probes themselves. The probes are lookups only
+                    // when the pattern's first scan reads a variable the solutions bind; otherwise
+                    // that scan is read whole once per solution
+                    let per_solution = if input.feeds(pattern) {
+                        C::COST_PER_PROBE.saturating_mul(pattern.probe_width.max(1))
+                    } else {
+                        pattern.cost.max(C::COST_PER_PROBE)
+                    };
+                    input
+                        .rows
+                        .saturating_mul(per_solution.saturating_add(2 * C::COST_PER_ROW_JOIN))
                 };
-                self.estimate_cost(input).saturating_add(marking)
+                // A mark keeps every solution
+                Estimate {
+                    probe_width: total(|child| child.probe_width),
+                    ..through(input.cost.saturating_add(marking), input.rows)
+                }
             }
-            PhysicalOperator::HashJoin { left, right }
-            | PhysicalOperator::HashLeftJoin { left, right, .. }
-            | PhysicalOperator::HashMinus { left, right } => {
-                let left_cost = self.estimate_cost(left);
-                let right_cost = self.estimate_cost(right);
-                let left_cardinality = self.estimate_output_cardinality(left);
-                let right_cardinality = self.estimate_output_cardinality(right);
-                let output = self.estimate_output_cardinality(plan);
-
-                left_cost
-                    .saturating_add(right_cost)
-                    .saturating_add(
-                        left_cardinality
-                            .saturating_add(right_cardinality)
-                            .saturating_mul(CostConstants::COST_PER_ROW_JOIN),
-                    )
-                    .saturating_add(output.saturating_mul(CostConstants::COST_PER_ROW_JOIN))
+            PhysicalOperator::BindJoin { .. }
+            | PhysicalOperator::BindLeftJoin { .. }
+            | PhysicalOperator::HashJoin { .. }
+            | PhysicalOperator::HashLeftJoin { .. }
+            | PhysicalOperator::NestedLoopJoin { .. } => {
+                let (left, right) = (&children[0], &children[1]);
+                let optional = matches!(
+                    plan,
+                    PhysicalOperator::BindLeftJoin { .. } | PhysicalOperator::HashLeftJoin { .. }
+                );
+                let mut rows = Self::join_rows(left, right);
+                if optional {
+                    // Every left solution survives, matched or not
+                    rows = rows.max(left.rows);
+                }
+                let cost = match plan {
+                    PhysicalOperator::BindJoin { .. } | PhysicalOperator::BindLeftJoin { .. } => {
+                        // An optional pattern's first scan reads whole, once per left solution,
+                        // unless it reads a variable the left side binds; a join's operands are
+                        // ordered so it does
+                        let probes = if optional {
+                            left.feeds(right)
+                        } else {
+                            left.shares_a_variable(right)
+                        };
+                        let mut per_left_row = if probes {
+                            C::COST_PER_PROBE.saturating_mul(right.probe_width.max(1))
+                        } else {
+                            right.cost.max(C::COST_PER_PROBE)
+                        };
+                        if optional {
+                            // Each left solution is tagged, and its matches gathered back by the tag
+                            per_left_row = per_left_row.saturating_add(2 * C::COST_PER_ROW_JOIN);
+                        }
+                        left.cost
+                            .saturating_add(left.rows.saturating_mul(per_left_row))
+                            .saturating_add(rows.saturating_mul(C::COST_PER_ROW_JOIN))
+                    }
+                    PhysicalOperator::NestedLoopJoin { .. } => left
+                        .cost
+                        .saturating_add(right.cost)
+                        .saturating_add(
+                            left.rows
+                                .saturating_mul(right.rows)
+                                .saturating_mul(C::COST_PER_ROW_NESTED_LOOP),
+                        ),
+                    _ => left
+                        .cost
+                        .saturating_add(right.cost)
+                        .saturating_add(
+                            left.rows
+                                .saturating_add(right.rows)
+                                .saturating_mul(C::COST_PER_ROW_JOIN),
+                        )
+                        .saturating_add(rows.saturating_mul(C::COST_PER_ROW_JOIN)),
+                };
+                let mut domains = left.domains.clone();
+                for &(variable, domain) in &right.domains {
+                    add_domain(&mut domains, variable, domain);
+                }
+                Estimate {
+                    cost,
+                    rows,
+                    domains,
+                    leading: left.leading.clone().or_else(|| right.leading.clone()),
+                    probe_width: total(|child| child.probe_width),
+                }
             }
-            PhysicalOperator::NestedLoopJoin { left, right } => {
-                let left_cost = self.estimate_cost(left);
-                let right_cost = self.estimate_cost(right);
-                let left_cardinality = self.estimate_output_cardinality(left);
-                let right_cardinality = self.estimate_output_cardinality(right);
-
-                left_cost.saturating_add(right_cost).saturating_add(
-                    left_cardinality
-                        .saturating_mul(right_cardinality)
-                        .saturating_mul(CostConstants::COST_PER_ROW_NESTED_LOOP),
+            PhysicalOperator::Projection { .. } => {
+                let input = &children[0];
+                through(
+                    input.cost.saturating_add(C::COST_PER_PROJECTION),
+                    input.rows,
                 )
             }
-            PhysicalOperator::Projection { input, .. } => {
-                self.estimate_cost(input) + CostConstants::COST_PER_PROJECTION
-            }
             PhysicalOperator::StarJoin { patterns, .. } => {
-                let mut costs: Vec<u64> = patterns
+                let mut cardinalities: Vec<u64> = patterns
                     .iter()
                     .map(|pattern| self.estimate_star_pattern_cardinality(pattern))
                     .collect();
-
-                if costs.is_empty() {
-                    return 0;
+                cardinalities.sort();
+                let (cost, rows) = match cardinalities.first() {
+                    None => (0, 0),
+                    Some(&smallest) => {
+                        let base_cost = smallest * C::COST_PER_ROW_INDEX_SCAN;
+                        let filter_cost = cardinalities.iter().skip(1).sum::<u64>()
+                            * C::COST_PER_ROW_INDEX_SCAN
+                            / 10;
+                        let rows = patterns
+                            .iter()
+                            .map(|pattern| self.estimate_cardinality(pattern))
+                            .min()
+                            .unwrap_or(0);
+                        let filter_factor = 0.5_f64.powi((patterns.len() - 1) as i32);
+                        (
+                            base_cost + filter_cost,
+                            ((rows as f64 * filter_factor) as u64).max(1),
+                        )
+                    }
+                };
+                let mut domains = Vec::new();
+                let mut leading = None;
+                for (subject, predicate, object) in patterns {
+                    let (scan, variables) = self.scan_domains(
+                        subject,
+                        Some(predicate),
+                        constant(predicate),
+                        object,
+                        &DEFAULT_GRAPH,
+                    );
+                    for (variable, domain) in scan {
+                        add_domain(&mut domains, variable, domain);
+                    }
+                    leading.get_or_insert(variables);
                 }
-
-                costs.sort();
-
-                let base_cost = costs[0] * CostConstants::COST_PER_ROW_INDEX_SCAN;
-                let filter_cost =
-                    costs.iter().skip(1).sum::<u64>() * CostConstants::COST_PER_ROW_INDEX_SCAN / 10;
-
-                base_cost + filter_cost
+                Estimate {
+                    cost,
+                    rows,
+                    domains,
+                    leading,
+                    probe_width: patterns.len() as u64,
+                }
             }
-            PhysicalOperator::InMemoryBuffer { content, .. } => {
-                (content.len() as u64).saturating_mul(CostConstants::TUPLE_COST)
-            }
+            PhysicalOperator::InMemoryBuffer { content, .. } => Estimate::leaf(
+                (content.len() as u64).saturating_mul(C::TUPLE_COST),
+                content.len() as u64,
+            ),
             PhysicalOperator::HashGroup {
-                input, aggregates, ..
+                keys, aggregates, ..
             } => {
-                let input_cardinality = self.estimate_output_cardinality(input);
-                let per_row = CostConstants::COST_PER_ROW_JOIN
-                    .saturating_add(aggregates.len() as u64 * CostConstants::COST_PER_FILTER);
-                self.estimate_cost(input)
-                    .saturating_add(input_cardinality.saturating_mul(per_row))
-            }
-            PhysicalOperator::Sort { input, keys, .. } => {
-                let n = self.estimate_output_cardinality(input).max(1);
-                let comparisons = n.saturating_mul(u64::from(n.ilog2().max(1)));
-                self.estimate_cost(input).saturating_add(
-                    comparisons.saturating_mul(keys.len() as u64 * CostConstants::COST_PER_FILTER),
+                let input = &children[0];
+                let per_row = C::COST_PER_ROW_JOIN
+                    .saturating_add(aggregates.len() as u64 * C::COST_PER_FILTER);
+                // Without key statistics, assume a group gathers ten solutions
+                let rows = if keys.is_empty() {
+                    1
+                } else {
+                    (input.rows / 10).max(1)
+                };
+                opaque(
+                    input
+                        .cost
+                        .saturating_add(input.rows.saturating_mul(per_row)),
+                    rows,
                 )
             }
-            PhysicalOperator::HashDistinct { input } => {
-                let n = self.estimate_output_cardinality(input);
-                self.estimate_cost(input)
-                    .saturating_add(n.saturating_mul(CostConstants::COST_PER_ROW_JOIN))
+            PhysicalOperator::Sort { keys, .. } => {
+                let input = &children[0];
+                let n = input.rows.max(1);
+                let comparisons = n.saturating_mul(u64::from(n.ilog2().max(1)));
+                opaque(
+                    input.cost.saturating_add(
+                        comparisons.saturating_mul(keys.len() as u64 * C::COST_PER_FILTER),
+                    ),
+                    input.rows,
+                )
             }
-            PhysicalOperator::Slice { input, .. } => self.estimate_cost(input),
+            PhysicalOperator::HashDistinct { .. } => {
+                let input = &children[0];
+                opaque(
+                    input
+                        .cost
+                        .saturating_add(input.rows.saturating_mul(C::COST_PER_ROW_JOIN)),
+                    input.rows,
+                )
+            }
+            PhysicalOperator::Slice { offset, limit, .. } => {
+                let input = &children[0];
+                let remaining = input.rows.saturating_sub(*offset as u64);
+                opaque(
+                    input.cost,
+                    limit.map_or(remaining, |limit| remaining.min(limit as u64)),
+                )
+            }
             PhysicalOperator::Bind {
-                input,
                 function_name,
                 arguments,
                 ..
             } => {
-                let input_cost = self.estimate_cost(input);
-                let input_cardinality = self.estimate_output_cardinality(input);
-
+                let input = &children[0];
                 let function_cost = match function_name.as_str() {
-                    "CONCAT" => arguments.len() as u64 * CostConstants::COST_PER_PROJECTION,
-                    _ => CostConstants::COST_PER_PROJECTION * 2,
+                    "CONCAT" => arguments.len() as u64 * C::COST_PER_PROJECTION,
+                    _ => C::COST_PER_PROJECTION * 2,
                 };
-
-                input_cost + (input_cardinality * function_cost)
+                opaque(
+                    input
+                        .cost
+                        .saturating_add(input.rows.saturating_mul(function_cost)),
+                    input.rows,
+                )
             }
-            PhysicalOperator::Extend { input, .. } => {
-                let input_cost = self.estimate_cost(input);
-                let input_cardinality = self.estimate_output_cardinality(input);
-                input_cost + input_cardinality * CostConstants::COST_PER_PROJECTION * 2
+            PhysicalOperator::Extend { .. } => {
+                let input = &children[0];
+                opaque(
+                    input
+                        .cost
+                        .saturating_add(input.rows.saturating_mul(C::COST_PER_PROJECTION * 2)),
+                    input.rows,
+                )
             }
-            PhysicalOperator::Values { values, .. } => {
-                (values.len() as u64) * CostConstants::TUPLE_COST
-            }
+            PhysicalOperator::Values { values, .. } => Estimate::leaf(
+                (values.len() as u64).saturating_mul(C::TUPLE_COST),
+                values.len() as u64,
+            ),
             PhysicalOperator::MLPredict {
-                input,
-                input_variables,
-                ..
+                input_variables, ..
             } => {
-                let input_cost = self.estimate_cost(input);
-                let cardinality = self.estimate_output_cardinality(input);
-
+                let input = &children[0];
                 let python_overhead = 1000;
                 let per_row_cost = 100 * input_variables.len() as u64;
-
-                input_cost + python_overhead + (cardinality * per_row_cost)
+                opaque(
+                    input
+                        .cost
+                        .saturating_add(python_overhead)
+                        .saturating_add(input.rows.saturating_mul(per_row_cost)),
+                    input.rows,
+                )
             }
         }
+    }
+
+    /// Estimates surviving rows of a join as the cross product divided by the domain size of
+    /// each shared variable, as [`Self::estimate_join_cardinality_from_patterns`] does
+    fn join_rows(left: &Estimate<'_>, right: &Estimate<'_>) -> u64 {
+        if left.rows == 0 || right.rows == 0 {
+            return 0;
+        }
+        let cross = left.rows.saturating_mul(right.rows);
+        // A variable's domain is capped by the row count of the side it is read on
+        let capped = |domain: Option<u64>, rows: u64| domain.map(|d| d.clamp(1, rows.max(1)));
+        let mut shared = false;
+        let mut divisor: u64 = 1;
+        for &(variable, left_domain) in &left.domains {
+            let Some(right_domain) = right.domain(variable) else {
+                continue;
+            };
+            shared = true;
+            let domain = match (capped(left_domain, left.rows), capped(right_domain, right.rows)) {
+                (Some(left), Some(right)) => Some(left.max(right)),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            };
+            if let Some(domain) = domain {
+                divisor = divisor.saturating_mul(domain.max(1));
+            }
+        }
+        if !shared {
+            return cross.max(1);
+        }
+        if divisor <= 1 {
+            return left.rows.max(right.rows);
+        }
+        (cross / divisor).max(1)
+    }
+
+    /// The variables a scan reads, each with the distinct values the statistics give it where
+    /// the scan reads it, and the same variables in the order the scan names them.
+    /// `predicate` is `None` for a path that repeats no one predicate, read through a variable
+    /// nothing shares; `predicate_id` is the predicate when it is a constant
+    fn scan_domains<'p>(
+        &self,
+        subject: &'p Term,
+        predicate: Option<&'p Term>,
+        predicate_id: Option<u32>,
+        object: &'p Term,
+        graph: &'p GraphTerm,
+    ) -> (Vec<(&'p str, Option<u64>)>, Vec<&'p str>) {
+        let mut variables = Vec::new();
+        term_variables(subject, &mut variables);
+        if let Some(predicate) = predicate {
+            term_variables(predicate, &mut variables);
+        }
+        term_variables(object, &mut variables);
+        if let GraphTerm::Variable(name) = graph {
+            push_unique(&mut variables, normalize_variable(name));
+        }
+        let domains = variables
+            .iter()
+            .map(|&variable| {
+                let domain =
+                    self.position_domain(subject, predicate, predicate_id, object, graph, variable);
+                (variable, domain)
+            })
+            .collect();
+        (domains, variables)
     }
 
     /// Estimates the cardinality of a triple pattern
@@ -620,27 +1003,44 @@ impl<'a> CostEstimator<'a> {
 
     /// Distinct values a variable takes at its position in one pattern
     fn distinct_estimate_for_var(&self, pattern: &QuadPattern, variable: &str) -> Option<u64> {
-        let predicate = match &pattern.predicate {
-            Term::Constant(predicate) => Some(*predicate),
-            _ => None,
-        };
+        self.position_domain(
+            &pattern.subject,
+            Some(&pattern.predicate),
+            constant(&pattern.predicate),
+            &pattern.object,
+            &pattern.graph,
+            variable,
+        )
+    }
 
-        if Self::term_is_variable(&pattern.subject, variable) {
-            return Some(match predicate {
+    /// Distinct values a variable takes where a scan reads it: as subject or object, those of
+    /// the predicate when it is a constant; as predicate, the predicates; as graph, the named
+    /// graphs. `None` when the scan reads it only inside a quoted triple
+    fn position_domain(
+        &self,
+        subject: &Term,
+        predicate: Option<&Term>,
+        predicate_id: Option<u32>,
+        object: &Term,
+        graph: &GraphTerm,
+        variable: &str,
+    ) -> Option<u64> {
+        if Self::term_is_variable(subject, variable) {
+            return Some(match predicate_id {
                 Some(predicate) => self.stats.get_predicate_distinct_subjects(predicate),
                 None => self.stats.distinct_subjects,
             });
         }
-        if Self::term_is_variable(&pattern.object, variable) {
-            return Some(match predicate {
+        if Self::term_is_variable(object, variable) {
+            return Some(match predicate_id {
                 Some(predicate) => self.stats.get_predicate_distinct_objects(predicate),
                 None => self.stats.distinct_objects,
             });
         }
-        if Self::term_is_variable(&pattern.predicate, variable) {
+        if predicate.is_some_and(|predicate| Self::term_is_variable(predicate, variable)) {
             return Some(self.stats.distinct_predicates());
         }
-        if let GraphTerm::Variable(graph) = &pattern.graph {
+        if let GraphTerm::Variable(graph) = graph {
             if normalize_variable(graph) == variable {
                 return Some(self.stats.named_graph_count);
             }
@@ -662,147 +1062,7 @@ impl<'a> CostEstimator<'a> {
 
     /// Estimates the output cardinality of a physical operator
     pub fn estimate_output_cardinality(&self, plan: &PhysicalOperator) -> u64 {
-        self.estimate_output_cardinality_in_context(plan, None)
-    }
-
-    fn estimate_output_cardinality_in_context(
-        &self,
-        plan: &PhysicalOperator,
-        active_graph: Option<GraphId>,
-    ) -> u64 {
-        match plan {
-            PhysicalOperator::Unit => 1,
-            PhysicalOperator::TableScan { pattern } | PhysicalOperator::IndexScan { pattern } => {
-                if let Some(GraphId::Named(graph)) = active_graph {
-                    let mut scoped = pattern.clone();
-                    if matches!(scoped.graph, GraphTerm::Default | GraphTerm::Variable(_)) {
-                        scoped.graph = GraphTerm::Named(graph);
-                    }
-                    self.estimate_quad_cardinality(&scoped)
-                } else {
-                    self.estimate_quad_cardinality(pattern)
-                }
-            }
-            PhysicalOperator::PathScan { pattern } => {
-                self.estimate_path_cardinality(pattern, &HashSet::new())
-            }
-            PhysicalOperator::Union { branches } => branches
-                .iter()
-                .map(|branch| self.estimate_output_cardinality_in_context(branch, active_graph))
-                .sum(),
-            PhysicalOperator::Graph { input, graph } => match graph {
-                GraphTerm::Default => self.estimate_output_cardinality_in_context(input, None),
-                GraphTerm::Named(graph) if self.fixed_graph_is_visible(*graph) => {
-                    self.estimate_output_cardinality_in_context(input, Some(GraphId::Named(*graph)))
-                }
-                GraphTerm::Named(_) => 0,
-                GraphTerm::Variable(_) => self
-                    .visible_named_graphs()
-                    .into_iter()
-                    .map(|graph| self.estimate_output_cardinality_in_context(input, Some(graph)))
-                    .sum(),
-            },
-            PhysicalOperator::Filter { input, condition } => {
-                let input_cardinality =
-                    self.estimate_output_cardinality_in_context(input, active_graph);
-                if input_cardinality == 0 {
-                    return 0;
-                }
-                let selectivity = self.estimate_selectivity(condition);
-                ((input_cardinality as f64 * selectivity) as u64).max(1)
-            }
-            PhysicalOperator::HashMinus { left: input, .. }
-            | PhysicalOperator::ExistsMark { input, .. } => {
-                // At most the input, and a MINUS rarely removes everything; a mark keeps all
-                self.estimate_output_cardinality_in_context(input, active_graph)
-            }
-            PhysicalOperator::HashLeftJoin { left, right, .. }
-            | PhysicalOperator::BindLeftJoin { left, right, .. } => {
-                // Every left solution survives, matched or not
-                let left_cardinality =
-                    self.estimate_output_cardinality_in_context(left, active_graph);
-                let right_cardinality =
-                    self.estimate_output_cardinality_in_context(right, active_graph);
-                let mut left_patterns = Vec::new();
-                let mut right_patterns = Vec::new();
-                Self::collect_scan_patterns(left, &mut left_patterns);
-                Self::collect_scan_patterns(right, &mut right_patterns);
-                self.estimate_join_cardinality_from_patterns(
-                    left_cardinality,
-                    right_cardinality,
-                    &left_patterns,
-                    &right_patterns,
-                )
-                .max(left_cardinality)
-            }
-            PhysicalOperator::BindJoin { left, right }
-            | PhysicalOperator::HashJoin { left, right }
-            | PhysicalOperator::NestedLoopJoin { left, right } => {
-                let left_cardinality =
-                    self.estimate_output_cardinality_in_context(left, active_graph);
-                let right_cardinality =
-                    self.estimate_output_cardinality_in_context(right, active_graph);
-                let mut left_patterns = Vec::new();
-                let mut right_patterns = Vec::new();
-                Self::collect_scan_patterns(left, &mut left_patterns);
-                Self::collect_scan_patterns(right, &mut right_patterns);
-                self.estimate_join_cardinality_from_patterns(
-                    left_cardinality,
-                    right_cardinality,
-                    &left_patterns,
-                    &right_patterns,
-                )
-            }
-            PhysicalOperator::Projection { input, .. } => {
-                self.estimate_output_cardinality_in_context(input, active_graph)
-            }
-            PhysicalOperator::StarJoin { patterns, .. } => {
-                let mut cardinalities: Vec<u64> = patterns
-                    .iter()
-                    .map(|p| self.estimate_cardinality(p))
-                    .collect();
-
-                if cardinalities.is_empty() {
-                    return 0;
-                }
-
-                cardinalities.sort();
-
-                let base = cardinalities[0];
-
-                let filter_factor = 0.5_f64.powi((patterns.len() - 1) as i32);
-
-                ((base as f64 * filter_factor) as u64).max(1)
-            }
-            PhysicalOperator::InMemoryBuffer { content, .. } => content.len() as u64,
-            PhysicalOperator::HashGroup { input, keys, .. } => {
-                if keys.is_empty() {
-                    return 1;
-                }
-                // Without key statistics, assume a group gathers ten solutions
-                (self.estimate_output_cardinality_in_context(input, active_graph) / 10).max(1)
-            }
-            PhysicalOperator::Sort { input, .. } | PhysicalOperator::HashDistinct { input } => {
-                self.estimate_output_cardinality_in_context(input, active_graph)
-            }
-            PhysicalOperator::Slice {
-                input,
-                offset,
-                limit,
-            } => {
-                let remaining = self
-                    .estimate_output_cardinality_in_context(input, active_graph)
-                    .saturating_sub(*offset as u64);
-                limit.map_or(remaining, |limit| remaining.min(limit as u64))
-            }
-            PhysicalOperator::Bind { input, .. } | PhysicalOperator::Extend { input, .. } => {
-                self.estimate_output_cardinality_in_context(input, active_graph)
-            }
-            PhysicalOperator::Values { values, .. } => values.len() as u64,
-            PhysicalOperator::MLPredict { input, .. } => {
-                self.estimate_output_cardinality_in_context(input, active_graph)
-            }
-        }
+        self.estimate(plan).rows
     }
 
     /// Cardinality of one arm of a star join
@@ -813,21 +1073,6 @@ impl<'a> CostEstimator<'a> {
             object: pattern.2.clone(),
             graph: GraphTerm::Default,
         })
-    }
-
-    /// Number of index scans one pass through a plan performs
-    fn probe_width(plan: &PhysicalOperator) -> u64 {
-        match plan {
-            PhysicalOperator::TableScan { .. } | PhysicalOperator::IndexScan { .. } => 1,
-            // A walk from a bound end looks up several steps
-            PhysicalOperator::PathScan { .. } => 4,
-            PhysicalOperator::StarJoin { patterns, .. } => patterns.len() as u64,
-            _ => plan
-                .children()
-                .into_iter()
-                .map(Self::probe_width)
-                .fold(0u64, u64::saturating_add),
-        }
     }
 
     /// The pairs a path pattern yields, given the variables already bound
@@ -913,20 +1158,6 @@ impl<'a> CostEstimator<'a> {
         }
     }
 
-    /// Whether two plans can join on anything, or only form a cross product
-    fn shares_a_variable(&self, left: &PhysicalOperator, right: &PhysicalOperator) -> bool {
-        fn variables_of(plan: &PhysicalOperator) -> HashSet<String> {
-            let mut patterns = Vec::new();
-            CostEstimator::collect_scan_patterns(plan, &mut patterns);
-            let mut variables = HashSet::new();
-            for pattern in &patterns {
-                collect_pattern_variables(pattern, &mut variables);
-            }
-            variables
-        }
-
-        !variables_of(left).is_disjoint(&variables_of(right))
-    }
 }
 
 #[cfg(test)]

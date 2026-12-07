@@ -17,6 +17,7 @@
 //! may be walked zero times is every subject and object of the graph.
 
 use super::engine::ExecutionContext;
+use super::parallel::MIN_ROWS_PER_TASK;
 use crate::database::KolibrieDB;
 use crate::streamertail_optimizer::types::{PathExpr, PathPattern};
 use rayon::prelude::*;
@@ -175,6 +176,7 @@ pub(super) fn path_scan(
 
     let cells: Vec<Vec<u32>> = rows
         .par_iter()
+        .with_min_len(MIN_ROWS_PER_TASK)
         .flat_map_iter(|(row, row_scopes)| {
             let mut out = Vec::new();
             for &scope in row_scopes {

@@ -17,7 +17,7 @@
 //! repeat it.
 
 use super::ast::Expr;
-use super::eval::{ebv, evaluate, Context, Host, Solution, Value};
+use super::eval::{evaluate, truth, Context, Error, Host, Operand, Solution, Value};
 use super::fast::{Fast, FastRow};
 use super::node::Node;
 use crate::dictionary::Dictionary;
@@ -26,6 +26,7 @@ use crate::terms::UNBOUND;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 /// Reads the term a dictionary id stands for
 pub trait TermDecoder: Sync {
@@ -56,10 +57,11 @@ impl TermDecoder for Dictionary {
     }
 }
 
-/// One thread's decoded terms, so a term repeated across rows is decoded once
+/// One thread's decoded terms, so a term repeated across rows is decoded once; expressions share
+/// the cached terms rather than copying them
 pub struct TermCache<'d> {
     decoder: &'d dyn TermDecoder,
-    decoded: RefCell<HashMap<u32, Option<Node>>>,
+    decoded: RefCell<crate::id_hash::TermMap<Option<Rc<Node>>>>,
 }
 
 impl std::fmt::Debug for TermCache<'_> {
@@ -75,27 +77,28 @@ impl<'d> TermCache<'d> {
     pub fn new(decoder: &'d dyn TermDecoder) -> Self {
         Self {
             decoder,
-            decoded: RefCell::new(HashMap::new()),
+            decoded: RefCell::new(crate::id_hash::TermMap::default()),
         }
     }
 
     /// The term `id` stands for
     pub fn node(&self, id: u32) -> Option<Node> {
+        self.shared(id).map(|node| (*node).clone())
+    }
+
+    /// The term `id` stands for, shared with the cache
+    pub fn shared(&self, id: u32) -> Option<Rc<Node>> {
         if let Some(node) = self.decoded.borrow().get(&id) {
             return node.clone();
         }
-        let node = self.decoder.node(id);
+        let node = self.decoder.node(id).map(Rc::new);
         self.decoded.borrow_mut().insert(id, node.clone());
         node
     }
 
     /// Runs `f` on the term `id` stands for, lent rather than cloned
     pub fn with_node<R>(&self, id: u32, f: impl FnOnce(Option<&Node>) -> R) -> R {
-        if !self.decoded.borrow().contains_key(&id) {
-            let node = self.decoder.node(id);
-            self.decoded.borrow_mut().insert(id, node);
-        }
-        f(self.decoded.borrow().get(&id).and_then(Option::as_ref))
+        f(self.shared(id).as_deref())
     }
 
     /// The canonical spelling of `id`, where the decoder holds one
@@ -207,6 +210,30 @@ impl RowExpression {
         seed: impl FnOnce() -> u64,
         host: &dyn Host,
     ) -> Value {
+        self.with_context(seed, host, |cx| evaluate(&self.expr, solution, cx))
+    }
+
+    /// The expression's effective boolean value over a solution read by name, as a `FILTER`
+    /// reads it; `seed` is as for [`RowExpression::evaluate_solution`]
+    ///
+    /// # Errors
+    /// [`Error`] where the expression is an error or has no effective boolean value
+    pub fn test_solution(
+        &self,
+        solution: &dyn Solution,
+        seed: impl FnOnce() -> u64,
+        host: &dyn Host,
+    ) -> Result<bool, Error> {
+        self.with_context(seed, host, |cx| truth(&self.expr, solution, cx))
+    }
+
+    /// Runs `f` with an evaluation context for one solution
+    fn with_context<R>(
+        &self,
+        seed: impl FnOnce() -> u64,
+        host: &dyn Host,
+        f: impl FnOnce(&mut Context<'_>) -> R,
+    ) -> R {
         // Hex only, so the blank-node labels BNODE() makes from it are valid in every syntax
         let nonce = if self.makes_fresh {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -224,7 +251,7 @@ impl RowExpression {
             bnodes: HashMap::new(),
             host,
         };
-        evaluate(&self.expr, solution, &mut cx)
+        f(&mut cx)
     }
 
     /// Whether the row satisfies the expression as a `FILTER`: its effective boolean value is
@@ -246,9 +273,12 @@ impl RowExpression {
                 return value == Ok(true);
             }
         }
-        self.evaluate(row, columns, terms, host)
-            .and_then(|value| ebv(&value))
-            == Ok(true)
+        let solution = RowSolution {
+            row,
+            columns,
+            terms,
+        };
+        self.test_solution(&solution, || row_seed(row), host) == Ok(true)
     }
 }
 
@@ -272,18 +302,34 @@ struct RowSolution<'r> {
     terms: &'r TermCache<'r>,
 }
 
-impl Solution for RowSolution<'_> {
-    fn term(&self, name: &str) -> Option<Node> {
+impl RowSolution<'_> {
+    /// The id the variable is bound to in this row
+    fn id(&self, name: &str) -> Option<u32> {
         let (_, column) = self
             .columns
             .0
             .iter()
             .find(|(variable, _)| variable == name)?;
         let id = *self.row.get((*column)?)?;
-        if id == UNBOUND {
-            return None;
-        }
-        self.terms.node(id)
+        (id != UNBOUND).then_some(id)
+    }
+}
+
+impl Solution for RowSolution<'_> {
+    fn term(&self, name: &str) -> Option<Node> {
+        self.terms.node(self.id(name)?)
+    }
+
+    fn operand(&self, name: &str) -> Option<Operand<'_>> {
+        self.terms.shared(self.id(name)?).map(Operand::Shared)
+    }
+
+    fn is_bound(&self, name: &str) -> bool {
+        // Bound to an id the store cannot decode is unbound, as `term` reads it; a spelling is
+        // read without decoding, and only a term without one (a quoted triple) is decoded
+        self.id(name).is_some_and(|id| {
+            self.terms.spelling(id).is_some() || self.terms.with_node(id, |node| node.is_some())
+        })
     }
 }
 

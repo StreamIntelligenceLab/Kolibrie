@@ -45,11 +45,16 @@ const RDF_REST: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>";
 const RDF_NIL: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>";
 const RDF_TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
 
+/// Why `SERVICE` without `SILENT` is refused
+pub(crate) const SERVICE_REFUSED: &str =
+    "SERVICE needs network access, which Kolibrie does not perform; SERVICE SILENT gives one empty solution";
+
 /// Translates the graph patterns of one query, with its prologue and its instant
 pub struct Translator<'q, 'd> {
     prefixes: Cow<'q, HashMap<String, String>>,
     base: Option<&'q str>,
-    now: String,
+    /// The query's instant, which `NOW()` gives; taken when an expression first needs it
+    now: std::cell::OnceCell<String>,
     database: &'d mut KolibrieDB,
     /// `EXISTS` marks made so far, which name their columns
     marks: usize,
@@ -87,11 +92,16 @@ impl<'q, 'd> Translator<'q, 'd> {
         Self {
             prefixes,
             base,
-            now: query_instant(),
+            now: std::cell::OnceCell::new(),
             database,
             marks: 0,
             steps: 0,
         }
+    }
+
+    /// The query's instant: the same for every expression of the query
+    fn now(&self) -> String {
+        self.now.get_or_init(query_instant).clone()
     }
 
     /// The prefixes, with relative namespaces resolved
@@ -140,10 +150,10 @@ impl<'q, 'd> Translator<'q, 'd> {
                 Ok(LogicalOperator::minus(LogicalOperator::unit(), right))
             }
             GroupGraphPattern::Path(triple) => self.path_triple(triple, graph),
-            GroupGraphPattern::Service { .. } => Err(format!(
-                "{} is parsed but not yet executed",
-                crate::streamertail_optimizer::utils::pattern_feature_name(pattern)
-            )),
+            // Kolibrie does not access the network, so no endpoint can be reached; SILENT makes
+            // that failure the one solution binding nothing (Federated Query §4)
+            GroupGraphPattern::Service { silent: true, .. } => Ok(LogicalOperator::unit()),
+            GroupGraphPattern::Service { .. } => Err(SERVICE_REFUSED.to_string()),
         }
     }
 
@@ -614,7 +624,7 @@ impl<'q, 'd> Translator<'q, 'd> {
 
     /// An evaluator expression ready for rows, with the query's base and instant
     fn prepare(&self, expr: Expr) -> RowExpression {
-        RowExpression::new(expr, self.base.map(str::to_string), self.now.clone())
+        RowExpression::new(expr, self.base.map(str::to_string), self.now())
     }
 
     fn prologue(&self) -> Prologue<'_> {
@@ -739,7 +749,7 @@ impl<'q, 'd> Translator<'q, 'd> {
         Ok(RowExpression::new(
             compiled.expr,
             self.base.map(str::to_string),
-            self.now.clone(),
+            self.now(),
         ))
     }
 
@@ -943,7 +953,7 @@ fn is_collection(node: &str) -> bool {
 
 /// The triples of a basic graph pattern with each blank node a variable and each collection
 /// its cells
-fn expand_blank_nodes(triples: &[LexicalTriplePattern<'_>]) -> Vec<(String, String, String)> {
+pub(crate) fn expand_blank_nodes(triples: &[LexicalTriplePattern<'_>]) -> Vec<(String, String, String)> {
     let mut expanded = Vec::with_capacity(triples.len());
     let mut collections_done: HashSet<usize> = HashSet::new();
     for &(subject, predicate, object) in triples {

@@ -12,22 +12,22 @@ use crate::database::KolibrieDB;
 use crate::error_handler::format_parse_error;
 use crate::parser::{parse_combined_query, parse_combined_query_with_options};
 pub use crate::query_error::QueryError;
+pub use crate::results::QueryResults;
 use crate::streamertail_optimizer::algebra::translate::{projected_variables, Translator};
 use crate::streamertail_optimizer::{
-    build_logical_plan_from_group, compile_graph_term, compile_term, DatasetView, ExecutionEngine,
+    DatasetView, ExecutionEngine,
     Streamertail,
 };
 use rayon::prelude::*;
-use shared::dataset_index::{GraphId, GraphTerm, Quad};
+use shared::dataset_index::{GraphId, GraphTerm};
 use shared::id_hash::TermMap;
 use shared::query::{
-    CombinedQuery, DeleteClause, FilterExpression, GroupGraphPattern, InsertClause,
-    LexicalQuadPattern, SelectQuery, SparqlOperation, UpdateOperation,
+    CombinedQuery, FilterExpression, GroupGraphPattern, SelectQuery, SparqlOperation,
+    UpdateOperation,
 };
 use shared::quoted_triple_store::is_quoted_triple_id;
-use shared::terms::{BindingRef, Bindings, Term, UNBOUND};
-use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use shared::terms::{Bindings, Term, UNBOUND};
+use std::collections::HashMap;
 
 /// Rows the decoder hands to projection: a schema once, and values per row
 struct StringTable {
@@ -209,8 +209,67 @@ impl<'a> Solution<'a> {
 }
 
 /// Runs a SPARQL request and returns its solution rows
+///
+/// A `SELECT` answers with its solutions and an Update with none. `ASK`, `CONSTRUCT` and
+/// `DESCRIBE` answer with a boolean or a graph, which this does not return: run them with
+/// [`execute_query_results`].
 pub fn execute(sparql: &str, database: &mut KolibrieDB) -> Result<Solutions, QueryError> {
+    execute_request(sparql, database, RequestKind::Any).and_then(only_solutions)
+}
+
+/// Runs a SPARQL request and returns its answer in the form the query asks for: solutions for
+/// `SELECT` (and none for an Update), a boolean for `ASK`, a graph for `CONSTRUCT` and
+/// `DESCRIBE`
+///
+/// ```
+/// use kolibrie::database::KolibrieDB;
+/// use kolibrie::execute_query::execute_query_results;
+///
+/// let mut database = KolibrieDB::new();
+/// database.add_triple_parts("urn:a", "urn:p", "urn:b");
+/// let graph = execute_query_results(
+///     "CONSTRUCT { ?o <urn:q> ?s } WHERE { ?s <urn:p> ?o }",
+///     &mut database,
+/// )
+/// .unwrap();
+/// assert_eq!(graph.graph().unwrap()[0].to_ntriples(), "<urn:b> <urn:q> <urn:a> .\n");
+/// ```
+pub fn execute_query_results(
+    sparql: &str,
+    database: &mut KolibrieDB,
+) -> Result<QueryResults, QueryError> {
     execute_request(sparql, database, RequestKind::Any)
+}
+
+/// [`execute_query_results`] for a query only, refusing an Update
+pub(crate) fn execute_query_request(
+    sparql: &str,
+    database: &mut KolibrieDB,
+) -> Result<QueryResults, QueryError> {
+    execute_request(sparql, database, RequestKind::QueryOnly)
+}
+
+/// [`execute_query_results`] with temporary host-selected ML authority
+pub fn execute_query_results_with_ml_context(
+    sparql: &str,
+    database: &mut KolibrieDB,
+    context: &crate::ml_policy::MlExecutionContext,
+) -> Result<QueryResults, QueryError> {
+    with_ml_context(database, context, |database| {
+        execute_request(sparql, database, RequestKind::Any)
+    })
+}
+
+/// The solutions of a `SELECT` or an Update; the other forms name the call that returns them
+fn only_solutions(results: QueryResults) -> Result<Solutions, QueryError> {
+    let form = match results {
+        QueryResults::Solutions(solutions) => return Ok(solutions),
+        QueryResults::Boolean(_) => "ASK answers with a boolean",
+        QueryResults::Graph(_) => "CONSTRUCT and DESCRIBE answer with a graph",
+    };
+    Err(QueryError::Unsupported(format!(
+        "{form}, which this call does not return: use execute_query_results"
+    )))
 }
 
 /// Runs a training-data `SELECT` and returns its rows keyed by variable name
@@ -274,7 +333,9 @@ pub fn execute_sparql_with_ml_context(
     context: &crate::ml_policy::MlExecutionContext,
 ) -> Result<Vec<Vec<String>>, QueryError> {
     with_ml_context(database, context, |database| {
-        execute_request(sparql, database, RequestKind::Any).map(Vec::from)
+        execute_request(sparql, database, RequestKind::Any)
+            .and_then(only_solutions)
+            .map(Vec::from)
     })
 }
 
@@ -333,10 +394,13 @@ pub fn execute_sparql_query(
     sparql: &str,
     database: &mut KolibrieDB,
 ) -> Result<Vec<Vec<String>>, QueryError> {
-    execute_request(sparql, database, RequestKind::QueryOnly).map(Solutions::into_rows)
+    execute_request(sparql, database, RequestKind::QueryOnly)
+        .and_then(only_solutions)
+        .map(Solutions::into_rows)
 }
 
-/// Execute one of the six supported standard SPARQL Update forms
+/// Executes a SPARQL 1.1 Update request: every operation is applied, or, when one fails,
+/// none is
 pub fn execute_sparql_update(
     sparql: &str,
     database: &mut KolibrieDB,
@@ -365,7 +429,7 @@ fn execute_request(
     sparql: &str,
     database: &mut KolibrieDB,
     kind: RequestKind,
-) -> Result<Solutions, QueryError> {
+) -> Result<QueryResults, QueryError> {
     let combined = parse_request(sparql, kind == RequestKind::Any).map_err(QueryError::Parse)?;
     combined.single_rule().map_err(QueryError::Unsupported)?;
     let predicts = predict_inputs(&combined);
@@ -381,9 +445,10 @@ fn execute_request(
         #[cfg(feature = "ml")]
         if database.ml_context.require_local().is_ok() {
             crate::ml_runtime_for_build().execute_program(database, sparql)?;
-            return Ok(Solutions::default());
+            return Ok(Solutions::default().into());
         }
         return execute_approved_prediction(predict, &combined.prefixes, database)
+            .map(QueryResults::from)
             .map_err(QueryError::Execution);
     }
     if kind == RequestKind::QueryOnly
@@ -402,29 +467,46 @@ fn execute_request(
 
     let prefixes = prepare_extensions(&combined, database).map_err(QueryError::Execution)?;
 
-    match combined.sparql.as_ref() {
-        Some(SparqlOperation::Select(query)) => {
-            database
-                .maintain_entailment()
-                .map_err(|error| QueryError::Execution(error.to_string()))?;
-            execute_select(query, &prefixes, combined.base, database).map_err(QueryError::Execution)
-        }
+    let base = combined.base;
+    let prologue = crate::update::Prologue {
+        prefixes: &prefixes,
+        base,
+    };
+    let query = match combined.sparql.as_ref() {
         Some(SparqlOperation::Update(update)) => {
-            execute_update_operation(update, &prefixes, database).map_err(QueryError::Execution)?;
-            Ok(Solutions::default())
+            crate::update::execute(std::slice::from_ref(update), prologue, database)
+                .map_err(QueryError::Execution)?;
+            return Ok(Solutions::default().into());
         }
         Some(SparqlOperation::UpdateSequence(operations)) => {
-            execute_update_sequence(operations, &prefixes, database)
+            crate::update::execute(operations, prologue, database)
                 .map_err(QueryError::Execution)?;
-            Ok(Solutions::default())
+            return Ok(Solutions::default().into());
         }
-        Some(
-            SparqlOperation::Construct { .. }
-            | SparqlOperation::Ask(_)
-            | SparqlOperation::Describe { .. },
-        ) => unreachable!("check_supported refuses CONSTRUCT, ASK and DESCRIBE"),
-        None => Ok(Solutions::default()),
+        None => return Ok(Solutions::default().into()),
+        Some(query) => query,
+    };
+    database
+        .maintain_entailment()
+        .map_err(|error| QueryError::Execution(error.to_string()))?;
+    match query {
+        SparqlOperation::Select(query) => {
+            execute_select(query, &prefixes, base, database).map(QueryResults::Solutions)
+        }
+        SparqlOperation::Ask(query) => {
+            execute_ask(query, &prefixes, base, database).map(QueryResults::Boolean)
+        }
+        SparqlOperation::Construct { template, query } => {
+            execute_construct(template, query, &prefixes, base, database).map(QueryResults::Graph)
+        }
+        SparqlOperation::Describe { targets, query } => {
+            execute_describe(targets, query, &prefixes, base, database).map(QueryResults::Graph)
+        }
+        SparqlOperation::Update(_) | SparqlOperation::UpdateSequence(_) => {
+            unreachable!("updates answered above")
+        }
     }
+    .map_err(QueryError::Execution)
 }
 
 fn execute_update_request(
@@ -438,12 +520,16 @@ fn execute_update_request(
         check_supported(operation, database)?;
     }
     let prefixes = prepare_extensions(&combined, database)?;
+    let prologue = crate::update::Prologue {
+        prefixes: &prefixes,
+        base: combined.base,
+    };
     match combined.sparql.as_ref() {
         Some(SparqlOperation::Update(update)) => {
-            execute_update_operation(update, &prefixes, database)
+            crate::update::execute(std::slice::from_ref(update), prologue, database)
         }
         Some(SparqlOperation::UpdateSequence(operations)) => {
-            execute_update_sequence(operations, &prefixes, database)
+            crate::update::execute(operations, prologue, database)
         }
         Some(SparqlOperation::Select(_)) => {
             Err("expected a SPARQL Update operation, found SELECT".to_string())
@@ -584,6 +670,127 @@ fn execute_select(
     base: Option<&str>,
     database: &mut KolibrieDB,
 ) -> Result<Solutions, String> {
+    let (bindings, _) = evaluate(query, prefixes, base, database, |plan| plan)?;
+    let table = decode_bindings(bindings, database);
+    Ok(shape(table, projected_variables(query)))
+}
+
+/// `ASK`: whether the query has a solution, computing no more than the first
+fn execute_ask(
+    query: &SelectQuery<'_>,
+    prefixes: &HashMap<String, String>,
+    base: Option<&str>,
+    database: &mut KolibrieDB,
+) -> Result<bool, String> {
+    let (bindings, _) = evaluate(query, prefixes, base, database, |plan| {
+        crate::streamertail_optimizer::LogicalOperator::slice(plan, 0, Some(1))
+    })?;
+    Ok(!bindings.is_empty())
+}
+
+/// `CONSTRUCT`: the template instantiated with each solution, each triple once (§16.2)
+fn execute_construct(
+    template: &[shared::query::LexicalTriplePattern<'_>],
+    query: &SelectQuery<'_>,
+    prefixes: &HashMap<String, String>,
+    base: Option<&str>,
+    database: &mut KolibrieDB,
+) -> Result<Vec<shared::rdf_term::TermTriple>, String> {
+    let (solutions, _) = evaluate(&every_variable(query), prefixes, base, database, |p| p)?;
+    let template = crate::template::Template::compile(
+        template,
+        &mut Translator::new(prefixes, base, database),
+        solutions.schema(),
+    )?;
+    let triples = template.instantiate(&solutions);
+    Ok(crate::template::spell_graph(triples, database))
+}
+
+/// `DESCRIBE`: the Concise Bounded Description of each resource named or bound to a target in
+/// the query's default graph — every triple with the resource as subject, and, through each
+/// blank node object, that blank node's description in turn (§16.4 leaves the description to
+/// the service)
+fn execute_describe(
+    targets: &[&str],
+    query: &SelectQuery<'_>,
+    prefixes: &HashMap<String, String>,
+    base: Option<&str>,
+    database: &mut KolibrieDB,
+) -> Result<Vec<shared::rdf_term::TermTriple>, String> {
+    use crate::template::Node;
+
+    let query = every_variable(query);
+    let (solutions, dataset) = evaluate(&query, prefixes, base, database, |p| p)?;
+    let mut resources: Vec<u32> = Vec::new();
+    let mut columns: Vec<usize> = Vec::new();
+    for &target in targets {
+        if target == "*" {
+            for variable in projected_variables(&query) {
+                columns.extend(solutions.column(&variable));
+            }
+        } else if is_variable(target) {
+            columns.extend(solutions.column(normalize_variable(target)));
+        } else if let Term::Constant(id) = Translator::new(prefixes, base, database).term(target) {
+            resources.push(id);
+        }
+    }
+    for row in solutions.cells() {
+        resources.extend(columns.iter().map(|&column| row[column]));
+    }
+
+    let dictionary = database.dictionary.read();
+    let is_blank = |id: u32| {
+        !is_quoted_triple_id(id) && dictionary.decode(id).is_some_and(|v| v.starts_with("_:"))
+    };
+    let mut described: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<u32> =
+        resources.into_iter().filter(|&id| id != UNBOUND).collect();
+    let mut triples: Vec<[Node; 3]> = Vec::new();
+    let mut seen: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
+    while let Some(resource) = queue.pop_front() {
+        if !described.insert(resource) {
+            continue;
+        }
+        for &graph in &dataset.default_graphs {
+            database
+                .dataset_index
+                .for_each_match(graph, Some(resource), None, None, |triple| {
+                    if !seen.insert((triple.subject, triple.predicate, triple.object)) {
+                        return;
+                    }
+                    if is_blank(triple.object) {
+                        queue.push_back(triple.object);
+                    }
+                    triples.push([
+                        Node::Id(triple.subject),
+                        Node::Id(triple.predicate),
+                        Node::Id(triple.object),
+                    ]);
+                });
+        }
+    }
+    drop(dictionary);
+    Ok(crate::template::spell_graph(triples, database))
+}
+
+/// The query with `SELECT *`, so its solutions keep every variable a template or target reads
+fn every_variable<'a>(query: &SelectQuery<'a>) -> SelectQuery<'a> {
+    let mut query = query.clone();
+    query.variables = vec![("*", "*", None)];
+    query
+}
+
+/// The solutions of a query's pattern and modifiers, with the dataset they were computed over;
+/// `wrap` adds operators above the query's own
+fn evaluate(
+    query: &SelectQuery<'_>,
+    prefixes: &HashMap<String, String>,
+    base: Option<&str>,
+    database: &mut KolibrieDB,
+    wrap: impl FnOnce(
+        crate::streamertail_optimizer::LogicalOperator,
+    ) -> crate::streamertail_optimizer::LogicalOperator,
+) -> Result<(Bindings, DatasetView), String> {
     let mut lexical_patterns = Vec::new();
     collect_triple_patterns(&query.pattern, &mut lexical_patterns);
     crate::ml_runtime_for_build().materialize_for_patterns(
@@ -595,12 +802,11 @@ fn execute_select(
     let dataset = build_dataset_view(query, prefixes, base, database)?;
     let logical_plan =
         Translator::new(prefixes, base, database).select(query, &GraphTerm::Default)?;
-    let bindings = optimize_and_execute(logical_plan, &dataset, database);
-    let table = decode_bindings(bindings, database);
-    Ok(shape(table, projected_variables(query)))
+    let bindings = optimize_and_execute(wrap(logical_plan), &dataset, database);
+    Ok((bindings, dataset))
 }
 
-fn optimize_and_execute(
+pub(crate) fn optimize_and_execute(
     logical_plan: crate::streamertail_optimizer::LogicalOperator,
     dataset: &DatasetView,
     database: &mut KolibrieDB,
@@ -611,8 +817,9 @@ fn optimize_and_execute(
         std::sync::Arc::new(crate::stats::DatabaseStats::new())
     };
     let mut optimizer = Streamertail::with_cached_stats_and_dataset(stats, dataset.clone());
-    let physical_plan = optimizer.find_best_plan(&logical_plan);
-    ExecutionEngine::execute_with_ids_and_dataset(&physical_plan, database, dataset)
+    let physical_plan = optimizer.plan_once(logical_plan);
+    let cost = optimizer.estimated_cost(&physical_plan);
+    ExecutionEngine::execute_planned(&physical_plan, database, dataset, cost)
 }
 
 fn build_dataset_view(
@@ -786,7 +993,7 @@ fn predict_input_columns(predict: &shared::query::MLPredictClause<'_>) -> Vec<St
         .collect()
 }
 
-fn collect_triple_patterns<'a>(
+pub(crate) fn collect_triple_patterns<'a>(
     pattern: &'a GroupGraphPattern<'a>,
     output: &mut Vec<(&'a str, &'a str, &'a str)>,
 ) {
@@ -823,9 +1030,9 @@ fn not_yet_executed(feature: &str) -> String {
 fn check_supported(operation: &SparqlOperation<'_>, database: &KolibrieDB) -> Result<(), String> {
     match operation {
         SparqlOperation::Select(query) => check_select_supported(query, database),
-        SparqlOperation::Construct { .. } => Err(not_yet_executed("CONSTRUCT")),
-        SparqlOperation::Ask(_) => Err(not_yet_executed("ASK")),
-        SparqlOperation::Describe { .. } => Err(not_yet_executed("DESCRIBE")),
+        SparqlOperation::Ask(query)
+        | SparqlOperation::Construct { query, .. }
+        | SparqlOperation::Describe { query, .. } => check_select_supported(query, database),
         SparqlOperation::Update(operation) => check_update_supported(operation, database),
         SparqlOperation::UpdateSequence(operations) => operations
             .iter()
@@ -916,20 +1123,11 @@ fn check_pattern_supported(
             check_marked_expression(&tree, database)
         }
         GroupGraphPattern::SubQuery(subquery) => check_select_supported(&subquery.query, database),
-        other => Err(not_yet_executed(
-            crate::streamertail_optimizer::utils::pattern_feature_name(other),
-        )),
+        GroupGraphPattern::Service { silent: true, .. } => Ok(()),
+        GroupGraphPattern::Service { .. } => Err(
+            crate::streamertail_optimizer::algebra::translate::SERVICE_REFUSED.to_string(),
+        ),
     }
-}
-
-fn check_template_term_supported(term: &str) -> Result<(), String> {
-    if term.starts_with('[') {
-        return Err(not_yet_executed("A blank node written as [ ]"));
-    }
-    if term.starts_with('(') {
-        return Err(not_yet_executed("An RDF collection written as ( )"));
-    }
-    Ok(())
 }
 
 fn check_filter_supported(filter: &FilterExpression<'_>) -> Result<(), String> {
@@ -970,441 +1168,27 @@ fn check_expression_supported(tree: &shared::query::Expression<'_>) -> Result<()
     }
 }
 
-fn check_quads_supported(quads: &[LexicalQuadPattern<'_>]) -> Result<(), String> {
-    quads.iter().try_for_each(|quad| {
-        check_template_term_supported(quad.triple.0)?;
-        check_template_term_supported(quad.triple.1)?;
-        check_template_term_supported(quad.triple.2)
-    })
-}
-
 fn check_update_supported(
     operation: &UpdateOperation<'_>,
     database: &KolibrieDB,
 ) -> Result<(), String> {
     match operation {
-        UpdateOperation::InsertData(insert) => check_quads_supported(&insert.quads),
-        UpdateOperation::DeleteData(delete) => check_quads_supported(&delete.quads),
-        UpdateOperation::InsertWhere {
-            insert,
-            where_pattern,
-        } => {
-            check_quads_supported(&insert.quads)?;
+        UpdateOperation::InsertWhere { where_pattern, .. }
+        | UpdateOperation::DeleteWhere { where_pattern, .. }
+        | UpdateOperation::DeleteWhereShorthand { where_pattern, .. }
+        | UpdateOperation::DeleteInsertWhere { where_pattern, .. }
+        | UpdateOperation::Modify { where_pattern, .. } => {
             check_pattern_supported(where_pattern, database)
         }
-        UpdateOperation::DeleteWhere {
-            delete,
-            where_pattern,
-        }
-        | UpdateOperation::DeleteWhereShorthand {
-            delete,
-            where_pattern,
-        } => {
-            check_quads_supported(&delete.quads)?;
-            check_pattern_supported(where_pattern, database)
-        }
-        UpdateOperation::DeleteInsertWhere {
-            delete,
-            insert,
-            where_pattern,
-        } => {
-            check_quads_supported(&delete.quads)?;
-            check_quads_supported(&insert.quads)?;
-            check_pattern_supported(where_pattern, database)
-        }
-        UpdateOperation::Modify { .. } => Err(not_yet_executed("WITH or USING")),
-        UpdateOperation::Load { .. } => Err(not_yet_executed("LOAD")),
-        UpdateOperation::Clear { .. } => Err(not_yet_executed("CLEAR")),
-        UpdateOperation::Drop { .. } => Err(not_yet_executed("DROP")),
-        UpdateOperation::Create { .. } => Err(not_yet_executed("CREATE")),
-        UpdateOperation::Add { .. } => Err(not_yet_executed("ADD")),
-        UpdateOperation::Move { .. } => Err(not_yet_executed("MOVE")),
-        UpdateOperation::Copy { .. } => Err(not_yet_executed("COPY")),
-    }
-}
-
-fn execute_update_operation(
-    operation: &UpdateOperation<'_>,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-) -> Result<UpdateSummary, String> {
-    let summary = match operation {
-        UpdateOperation::InsertData(insert) => {
-            let insertions = instantiate_data(&insert.quads, prefixes, database, true)?;
-            apply_mutations(BTreeSet::new(), insertions, database)
-        }
-        UpdateOperation::DeleteData(delete) => {
-            let deletions = instantiate_data(&delete.quads, prefixes, database, false)?;
-            apply_mutations(deletions, BTreeSet::new(), database)
-        }
-        UpdateOperation::InsertWhere {
-            insert,
-            where_pattern,
-        } => execute_modify(None, Some(insert), where_pattern, prefixes, database)?,
-        UpdateOperation::DeleteWhere {
-            delete,
-            where_pattern,
-        }
-        | UpdateOperation::DeleteWhereShorthand {
-            delete,
-            where_pattern,
-        } => execute_modify(Some(delete), None, where_pattern, prefixes, database)?,
-        UpdateOperation::DeleteInsertWhere {
-            delete,
-            insert,
-            where_pattern,
-        } => execute_modify(
-            Some(delete),
-            Some(insert),
-            where_pattern,
-            prefixes,
-            database,
-        )?,
-        UpdateOperation::Modify { .. }
+        UpdateOperation::InsertData(_)
+        | UpdateOperation::DeleteData(_)
         | UpdateOperation::Load { .. }
         | UpdateOperation::Clear { .. }
         | UpdateOperation::Drop { .. }
         | UpdateOperation::Create { .. }
         | UpdateOperation::Add { .. }
         | UpdateOperation::Move { .. }
-        | UpdateOperation::Copy { .. } => {
-            check_update_supported(operation, database)?;
-            unreachable!("check_update_supported refuses every management operation")
-        }
-    };
-    Ok(summary)
-}
-
-/// Applies each operation of an update request in order, summing what they changed
-fn execute_update_sequence(
-    operations: &[UpdateOperation<'_>],
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-) -> Result<UpdateSummary, String> {
-    let mut total = UpdateSummary::default();
-    for operation in operations {
-        let summary = execute_update_operation(operation, prefixes, database)?;
-        total.inserted_quads += summary.inserted_quads;
-        total.deleted_quads += summary.deleted_quads;
-    }
-    Ok(total)
-}
-
-fn execute_modify(
-    delete: Option<&DeleteClause<'_>>,
-    insert: Option<&InsertClause<'_>>,
-    where_pattern: &GroupGraphPattern<'_>,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-) -> Result<UpdateSummary, String> {
-    let mut lexical_patterns = Vec::new();
-    collect_triple_patterns(where_pattern, &mut lexical_patterns);
-    crate::ml_runtime_for_build().materialize_for_patterns(
-        database,
-        &lexical_patterns,
-        prefixes,
-    )?;
-
-    let logical_plan = build_logical_plan_from_group(where_pattern, prefixes, database)?;
-    let dataset = DatasetView::from_database(database);
-
-    let bindings = optimize_and_execute(logical_plan, &dataset, database);
-    let deletions = match delete {
-        Some(delete) => instantiate_templates(&delete.quads, &bindings, prefixes, database, false)?,
-        None => BTreeSet::new(),
-    };
-    let insertions = match insert {
-        Some(insert) => instantiate_templates(&insert.quads, &bindings, prefixes, database, true)?,
-        None => BTreeSet::new(),
-    };
-
-    Ok(apply_mutations(deletions, insertions, database))
-}
-
-fn instantiate_data(
-    quads: &[LexicalQuadPattern<'_>],
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-    insert: bool,
-) -> Result<BTreeSet<Quad>, String> {
-    instantiate_templates(quads, &Bindings::unit(), prefixes, database, insert)
-}
-
-fn instantiate_templates(
-    templates: &[LexicalQuadPattern<'_>],
-    bindings: &Bindings,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-    insert: bool,
-) -> Result<BTreeSet<Quad>, String> {
-    let mut quads = BTreeSet::new();
-    for binding in bindings {
-        let mut blank_nodes = HashMap::new();
-        for template in templates {
-            if let Some(quad) = instantiate_quad(
-                template,
-                binding,
-                prefixes,
-                database,
-                insert,
-                &mut blank_nodes,
-            )? {
-                quads.insert(quad);
-            }
-        }
-    }
-    Ok(quads)
-}
-
-fn instantiate_quad(
-    template: &LexicalQuadPattern<'_>,
-    binding: BindingRef<'_>,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-    insert: bool,
-    blank_nodes: &mut HashMap<String, u32>,
-) -> Result<Option<Quad>, String> {
-    let Some(subject) = instantiate_term(
-        template.triple.0,
-        binding,
-        prefixes,
-        database,
-        insert,
-        blank_nodes,
-    )?
-    else {
-        return Ok(None);
-    };
-    if (is_variable(template.triple.0) || is_quoted_triple_id(subject))
-        && !is_legal_subject(subject, database)
-    {
-        return Ok(None);
-    }
-    let Some(predicate) = instantiate_term(
-        template.triple.1,
-        binding,
-        prefixes,
-        database,
-        insert,
-        blank_nodes,
-    )?
-    else {
-        return Ok(None);
-    };
-    if is_variable(template.triple.1) && !is_legal_predicate(predicate, database) {
-        return Ok(None);
-    }
-    let Some(object) = instantiate_term(
-        template.triple.2,
-        binding,
-        prefixes,
-        database,
-        insert,
-        blank_nodes,
-    )?
-    else {
-        return Ok(None);
-    };
-    if is_quoted_triple_id(object) && !is_legal_object(object, database) {
-        return Ok(None);
-    }
-    let graph = match template.graph {
-        Some(graph_name) => {
-            let Some(graph) = instantiate_graph(graph_name, binding, prefixes, database)? else {
-                return Ok(None);
-            };
-            if is_variable(graph_name) {
-                let GraphId::Named(graph_id) = graph else {
-                    return Ok(None);
-                };
-                if !is_legal_graph_name(graph_id, database) {
-                    return Ok(None);
-                }
-            }
-            graph
-        }
-        None => GraphId::Default,
-    };
-    Ok(Some(Quad {
-        subject,
-        predicate,
-        object,
-        graph,
-    }))
-}
-
-fn instantiate_graph(
-    graph: &str,
-    binding: BindingRef<'_>,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-) -> Result<Option<GraphId>, String> {
-    if is_variable(graph) {
-        return Ok(binding.get(normalize_variable(graph)).map(GraphId::Named));
-    }
-    match compile_graph_term(graph, prefixes, database)? {
-        GraphTerm::Named(graph) => Ok(Some(GraphId::Named(graph))),
-        GraphTerm::Variable(_) => unreachable!("variables handled above"),
-        GraphTerm::Default => Err("update GRAPH name must be an IRI".to_string()),
-    }
-}
-
-fn is_legal_subject(id: u32, database: &KolibrieDB) -> bool {
-    if is_quoted_triple_id(id) {
-        return is_legal_quoted_triple(id, database);
-    }
-    let Some(value) = database.decode_any(id) else {
-        return false;
-    };
-    value.starts_with("_:")
-        || is_probable_absolute_iri(&value)
-        || database.dataset_index.graph_exists(GraphId::Named(id))
-        || !database
-            .dataset_index
-            .query_quads(Some(id), None, None, None)
-            .is_empty()
-}
-
-fn is_legal_predicate(id: u32, database: &KolibrieDB) -> bool {
-    if is_quoted_triple_id(id) {
-        return false;
-    }
-    let Some(value) = database.decode_any(id) else {
-        return false;
-    };
-    !value.starts_with("_:")
-        && (is_probable_absolute_iri(&value)
-            || database.dataset_index.graph_exists(GraphId::Named(id))
-            || !database
-                .dataset_index
-                .query_quads(None, Some(id), None, None)
-                .is_empty())
-}
-
-fn is_legal_object(id: u32, database: &KolibrieDB) -> bool {
-    !is_quoted_triple_id(id) || is_legal_quoted_triple(id, database)
-}
-
-fn is_legal_graph_name(id: u32, database: &KolibrieDB) -> bool {
-    if is_quoted_triple_id(id) {
-        return false;
-    }
-    let Some(value) = database.decode_any(id) else {
-        return false;
-    };
-    !value.starts_with("_:")
-        && (is_probable_absolute_iri(&value)
-            || database.dataset_index.graph_exists(GraphId::Named(id)))
-}
-
-fn is_legal_quoted_triple(id: u32, database: &KolibrieDB) -> bool {
-    let components = database.quoted_triple_store.read().unwrap().decode(id);
-    let Some((subject, predicate, object)) = components else {
-        return false;
-    };
-    is_legal_subject(subject, database)
-        && is_legal_predicate(predicate, database)
-        && is_legal_object(object, database)
-}
-
-fn is_probable_absolute_iri(value: &str) -> bool {
-    let Some((scheme, _)) = value.split_once(':') else {
-        return false;
-    };
-    let mut characters = scheme.chars();
-    characters
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic())
-        && characters.all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
-        })
-}
-
-fn instantiate_term(
-    term: &str,
-    binding: BindingRef<'_>,
-    prefixes: &HashMap<String, String>,
-    database: &mut KolibrieDB,
-    insert: bool,
-    blank_nodes: &mut HashMap<String, u32>,
-) -> Result<Option<u32>, String> {
-    let term = term.trim();
-    if is_variable(term) {
-        return Ok(binding.get(normalize_variable(term)));
-    }
-    if term.starts_with("_:") {
-        if !insert {
-            return Err("blank nodes are not allowed in DELETE templates".to_string());
-        }
-        if let Some(id) = blank_nodes.get(term) {
-            return Ok(Some(*id));
-        }
-        let id = allocate_blank_node(term, database);
-        blank_nodes.insert(term.to_string(), id);
-        return Ok(Some(id));
-    }
-    if term.starts_with("<<") && term.ends_with(">>") {
-        let (subject, predicate, object) =
-            KolibrieDB::split_quoted_triple_content(term[2..term.len() - 2].trim());
-        let Some(subject) =
-            instantiate_term(&subject, binding, prefixes, database, insert, blank_nodes)?
-        else {
-            return Ok(None);
-        };
-        let Some(predicate) =
-            instantiate_term(&predicate, binding, prefixes, database, insert, blank_nodes)?
-        else {
-            return Ok(None);
-        };
-        let Some(object) =
-            instantiate_term(&object, binding, prefixes, database, insert, blank_nodes)?
-        else {
-            return Ok(None);
-        };
-        let id = database
-            .quoted_triple_store
-            .write()
-            .unwrap()
-            .encode(subject, predicate, object);
-        return Ok(Some(id));
-    }
-
-    match compile_term(term, prefixes, database) {
-        Term::Constant(id) => Ok(Some(id)),
-        Term::Variable(_) => Ok(None),
-        Term::QuotedTriple(_) => Err("unresolved variable in quoted update triple".to_string()),
-    }
-}
-
-fn allocate_blank_node(label: &str, database: &mut KolibrieDB) -> u32 {
-    static NEXT_UPDATE_BLANK: AtomicU64 = AtomicU64::new(1);
-    loop {
-        let allocation = NEXT_UPDATE_BLANK.fetch_add(1, AtomicOrdering::Relaxed);
-        let lexical = format!("_:kolibrie-update-{allocation}-{}", &label[2..]);
-        let mut dictionary = database.dictionary.write();
-        if dictionary.string_to_id.contains_key(&lexical) {
-            continue;
-        }
-        return dictionary.encode(&lexical);
-    }
-}
-
-fn apply_mutations(
-    deletions: BTreeSet<Quad>,
-    insertions: BTreeSet<Quad>,
-    database: &mut KolibrieDB,
-) -> UpdateSummary {
-    let deleted_quads = deletions
-        .iter()
-        .filter(|quad| database.dataset_index.delete_quad(quad))
-        .count();
-    let inserted_quads = insertions
-        .iter()
-        .filter(|quad| database.dataset_index.insert_quad(quad))
-        .count();
-    UpdateSummary {
-        inserted_quads,
-        deleted_quads,
+        | UpdateOperation::Copy { .. } => Ok(()),
     }
 }
 
