@@ -327,6 +327,21 @@ fn trig_roundtrip_preserves_every_graph() {
 }
 
 #[test]
+fn trig_writes_quoted_triples_it_can_read_back() {
+    let mut db = KolibrieDB::new();
+    db.try_parse_trig("@prefix : <http://example.org/> .\n:g { :r :says << :a :b \"c\" >> }")
+        .expect("parses");
+    let written = db.generate_trig();
+    assert!(
+        written.contains("<< <http://example.org/a> <http://example.org/b> \"c\" >>"),
+        "{written}"
+    );
+    let mut reread = KolibrieDB::new();
+    reread.try_parse_trig(&written).expect("rereads");
+    assert_eq!(reread.generate_trig(), written);
+}
+
+#[test]
 fn trig_writes_a_string_with_a_colon_as_a_literal() {
     let mut db = KolibrieDB::new();
     db.try_parse_trig("<http://example.org/g> { <http://example.org/s> <http://example.org/p> \"Interview: who pays\" }")
@@ -336,4 +351,43 @@ fn trig_writes_a_string_with_a_colon_as_a_literal() {
     let mut reread = KolibrieDB::new();
     reread.try_parse_trig(&written).expect("rereads");
     assert_eq!(reread.generate_trig(), written);
+}
+
+#[test]
+fn nquads_write_quoted_triples_they_can_read_back() {
+    let mut db = KolibrieDB::new();
+    db.try_parse_trig(
+        "@prefix : <http://example.org/> .\n:g { :r :says << :a :b \"c d\" >> }\n:x :says << _:q :b :c >> .",
+    )
+    .expect("parses");
+    let written = db.generate_nquads();
+    assert!(
+        written.contains(
+            "<< <http://example.org/a> <http://example.org/b> \"c d\" >> <http://example.org/g> ."
+        ),
+        "{written}"
+    );
+    let mut reread = KolibrieDB::new();
+    reread.parse_nquads_and_add(&written);
+    assert_eq!(reread.quad_count(), 2);
+    assert_eq!(reread.named_graphs().len(), 1);
+    assert_eq!(
+        reread.generate_nquads().replace(char::is_numeric, ""),
+        written.replace(char::is_numeric, ""),
+        "blank node labels aside, the quads are the same"
+    );
+}
+
+#[test]
+fn skolemising_reaches_blank_nodes_inside_quoted_triples() {
+    let mut db = KolibrieDB::new();
+    db.try_parse_trig("@prefix : <http://example.org/> .\n:x :says << _:q :b :c >> .")
+        .expect("parses");
+    for written in [
+        db.generate_nquads_skolemised("http://sk/"),
+        db.generate_ntriples_skolemised("http://sk/"),
+    ] {
+        assert!(!written.contains("_:"), "{written}");
+        assert!(written.contains("<< <http://sk/"), "{written}");
+    }
 }
