@@ -14,6 +14,7 @@ Added
 - The Python `KolibrieDB` reads named graphs: `parse_trig` loads TriG and raises `ValueError` for malformed text, `load_nquads` loads N-Quads, `load_file` takes `.trig` and `.nq` files, and `to_trig` writes every graph as TriG
 Fixed
 - `KolibrieDB::generate_turtle`, `generate_ntriples` and `generate_nquads` write the terms inside a quoted triple in N-Triples syntax, so their output can be read back, and the skolemised variants also replace blank nodes inside quoted triples
+- A syntax error from `KolibrieDB::try_parse_turtle` or `try_parse_trig` gives its byte offset in the text passed in; it counted the prefixes the store already knew as well
 - A plain string holding a colon and a space, such as `"Note: see below"`, is no longer taken for an IRI when written out, matched by N3 or SPARQL 1.2 RL rules, or classified by the Python `term_kind`
 
 0.3.3

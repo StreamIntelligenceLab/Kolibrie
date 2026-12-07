@@ -391,3 +391,21 @@ fn skolemising_reaches_blank_nodes_inside_quoted_triples() {
         assert!(written.contains("<< <http://sk/"), "{written}");
     }
 }
+
+#[test]
+fn a_syntax_error_points_into_the_text_given() {
+    let mut db = KolibrieDB::new();
+    db.try_parse_trig("@prefix ex: <http://example.org/> .\nex:a ex:b ex:c .")
+        .expect("parses");
+    let text = "<http://example.org/s> <http://example.org/p> .";
+    let at = text.rfind('.').expect("a dot");
+    for error in [
+        db.try_parse_trig(text).expect_err("malformed"),
+        db.try_parse_turtle(text).expect_err("malformed"),
+    ] {
+        match error {
+            kolibrie::prelude::N3Error::Syntax { offset, .. } => assert_eq!(offset, Some(at)),
+            other => panic!("expected a syntax error, got {other}"),
+        }
+    }
+}

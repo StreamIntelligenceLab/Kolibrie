@@ -41,11 +41,7 @@ impl KolibrieDB {
     /// Returns [`N3Error::Syntax`] for malformed text and [`N3Error::Unsupported`] for N3 that
     /// Turtle cannot write, such as variables or formulas; nothing is added then
     pub fn try_parse_turtle(&mut self, turtle_data: &str) -> Result<usize, N3Error> {
-        let mut known = String::new();
-        for (prefix, iri) in &self.prefixes {
-            known.push_str(&format!("@prefix {prefix}: <{iri}> .\n"));
-        }
-        let document = n3::parse_rdf_star(&format!("{known}{turtle_data}"), None)?;
+        let document = self.with_known_prefixes(turtle_data, n3::parse_rdf_star)?;
         let mut writer = Writer {
             terms: self.dictionary.write(),
             quoted: &self.quoted_triple_store,
@@ -83,11 +79,7 @@ impl KolibrieDB {
     /// # Errors
     /// As [`KolibrieDB::try_parse_turtle`]; nothing is added then
     pub fn try_parse_trig(&mut self, trig_data: &str) -> Result<usize, N3Error> {
-        let mut known = String::new();
-        for (prefix, iri) in &self.prefixes {
-            known.push_str(&format!("@prefix {prefix}: <{iri}> .\n"));
-        }
-        let dataset = n3::parse_trig_dataset(&format!("{known}{trig_data}"), None)?;
+        let dataset = self.with_known_prefixes(trig_data, n3::parse_trig_dataset)?;
         let mut writer = Writer {
             terms: self.dictionary.write(),
             quoted: &self.quoted_triple_store,
@@ -121,6 +113,28 @@ impl KolibrieDB {
             }
         }
         Ok(count)
+    }
+}
+
+impl KolibrieDB {
+    /// Parses `text` with `parse` after declaring every prefix the store knows, so the text
+    /// need not declare them; a syntax error's offset counts from the start of `text`
+    fn with_known_prefixes<T>(
+        &self,
+        text: &str,
+        parse: impl FnOnce(&str, Option<&str>) -> Result<T, N3Error>,
+    ) -> Result<T, N3Error> {
+        let mut known = String::new();
+        for (prefix, iri) in &self.prefixes {
+            known.push_str(&format!("@prefix {prefix}: <{iri}> .\n"));
+        }
+        parse(&format!("{known}{text}"), None).map_err(|error| match error {
+            N3Error::Syntax {
+                message,
+                offset: Some(offset),
+            } => N3Error::at(message, offset.saturating_sub(known.len())),
+            other => other,
+        })
     }
 }
 
