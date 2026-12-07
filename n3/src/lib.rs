@@ -33,7 +33,9 @@ pub mod time;
 
 pub use dred::N3DredReasoner;
 pub use error::N3Error;
-pub use parser::{parse_document, parse_message_log, parse_rdf_star, parse_trig};
+pub use parser::{
+    parse_document, parse_message_log, parse_rdf_star, parse_trig, parse_trig_dataset,
+};
 pub use reasoner::N3Reasoner;
 
 /// Parses one input with the reader it calls for: an RDF Message Log when the text is one,

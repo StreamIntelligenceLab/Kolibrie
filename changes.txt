@@ -10,6 +10,7 @@ Added
 - `/rsp/register` and `/rsp-query` take `cross_window_reasoning` (`incremental`, `naive` or `dred`) and `window_reasoning` (`from_scratch`, `dred` or `expiration_time`)
 - The Python `KolibrieDB` has `set_entailment(rules, language="srl", strategy="spec")` for SPARQL 1.2 RL or N3 rules, with `maintain_entailment`, `clear_entailment` and `has_entailment`
 - `RSPBuilder::reclaim_stream_terms` frees stream terms from the dictionary once no window can still hold them, so a long-running stream of fresh terms keeps memory bounded and no longer exhausts the term id space; it is off unless asked for and cannot yet be combined with cross-window reasoning, incremental window reasoning or hybrid probabilistic results
+- `KolibrieDB::parse_trig` and `try_parse_trig` load TriG into the default and named graphs, and `generate_trig` writes every graph as TriG; `n3::parse_trig_dataset` reads TriG as a dataset rather than as N3 formulas
 Fixed
 - A plain string holding a colon and a space, such as `"Note: see below"`, is no longer taken for an IRI when written out, matched by N3 or SPARQL 1.2 RL rules, or classified by the Python `term_kind`
 

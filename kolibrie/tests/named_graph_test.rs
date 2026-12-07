@@ -218,3 +218,122 @@ fn nquads_roundtrip_preserves_named_graph() {
     );
     assert!(db.generate_nquads().contains("<http://example.org/g>"));
 }
+
+const TRIG: &str = r#"
+@prefix : <http://example.org/> .
+:s :p "default" .
+:g1 { :s :p "one" }
+GRAPH :g2 { :s :p "two" ; :q ( 1 2 ) . _:b :p "shared" }
+{ :t :p "also default" }
+:g3 { }
+"#;
+
+fn graph_rows(db: &mut KolibrieDB) -> Vec<Vec<String>> {
+    let mut rows = execute(
+        r#"
+        SELECT ?g ?o
+        WHERE {
+            GRAPH ?g {
+                <http://example.org/s> <http://example.org/p> ?o .
+            }
+        }
+        "#,
+        db,
+    )
+    .expect("query should run")
+    .into_rows();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn trig_loads_each_block_into_its_graph() {
+    let mut db = KolibrieDB::new();
+    let added = db.try_parse_trig(TRIG).expect("parses");
+    // two default, one in g1, two in g2 plus four list cells, one shared
+    assert_eq!(added, 10);
+    assert_eq!(db.default_triple_count(), 2);
+
+    assert_eq!(
+        graph_rows(&mut db),
+        vec![
+            vec!["http://example.org/g1".to_string(), "one".to_string()],
+            vec!["http://example.org/g2".to_string(), "two".to_string()],
+        ]
+    );
+    // the empty block still creates its graph
+    assert_eq!(db.named_graphs().len(), 3);
+
+    let list = execute(
+        r#"
+        PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+        SELECT ?first
+        WHERE {
+            GRAPH <http://example.org/g2> {
+                <http://example.org/s> <http://example.org/q> ?list .
+                ?list rdf:first ?first .
+            }
+        }
+        "#,
+        &mut db,
+    )
+    .expect("query should run")
+    .into_rows();
+    assert_eq!(
+        list.len(),
+        1,
+        "a collection's cells go to the graph it is in"
+    );
+}
+
+#[test]
+fn trig_graph_of_one_triple_is_not_a_quoted_triple() {
+    let mut db = KolibrieDB::new();
+    db.try_parse_trig(
+        "<http://example.org/g> { <http://example.org/s> <http://example.org/p> \"v\" }",
+    )
+    .expect("parses");
+    assert_eq!(db.default_triple_count(), 0);
+    assert_eq!(
+        graph_rows(&mut db),
+        vec![vec!["http://example.org/g".to_string(), "v".to_string()]]
+    );
+}
+
+#[test]
+fn malformed_trig_adds_nothing() {
+    let mut db = KolibrieDB::new();
+    assert!(db
+        .try_parse_trig("<http://example.org/g> { <http://example.org/s> <http://example.org/p> \"v\" } <oops> {")
+        .is_err());
+    assert_eq!(db.quad_count(), 0);
+    assert!(db.named_graphs().is_empty());
+}
+
+#[test]
+fn trig_roundtrip_preserves_every_graph() {
+    let mut db = KolibrieDB::new();
+    db.try_parse_trig(TRIG).expect("parses");
+    let written = db.generate_trig();
+
+    let mut reread = KolibrieDB::new();
+    reread
+        .try_parse_trig(&written)
+        .unwrap_or_else(|error| panic!("rereads {written}: {error}"));
+    assert_eq!(reread.quad_count(), db.quad_count());
+    assert_eq!(reread.default_triple_count(), db.default_triple_count());
+    assert_eq!(reread.named_graphs().len(), 3);
+    assert_eq!(graph_rows(&mut reread), graph_rows(&mut db));
+}
+
+#[test]
+fn trig_writes_a_string_with_a_colon_as_a_literal() {
+    let mut db = KolibrieDB::new();
+    db.try_parse_trig("<http://example.org/g> { <http://example.org/s> <http://example.org/p> \"Interview: who pays\" }")
+        .expect("parses");
+    let written = db.generate_trig();
+    assert!(written.contains("\"Interview: who pays\""), "{written}");
+    let mut reread = KolibrieDB::new();
+    reread.try_parse_trig(&written).expect("rereads");
+    assert_eq!(reread.generate_trig(), written);
+}

@@ -8,7 +8,7 @@
  * you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Writing the store out as RDF/XML, N-Triples, N-Quads and Turtle
+//! Writing the store out as RDF/XML, N-Triples, N-Quads, Turtle and TriG
 
 use super::KolibrieDB;
 use shared::dataset_index::GraphId;
@@ -130,24 +130,58 @@ impl KolibrieDB {
 
     /// Serializes all triples as Turtle-star format with prefix declarations
     pub fn generate_turtle(&self) -> String {
-        let mut output = String::new();
+        let mut output = self.prefix_header();
+        self.write_turtle_triples(GraphId::Default, "", &mut output);
+        output
+    }
 
+    /// Serialises every graph as TriG: the default graph's triples at the top level and each
+    /// named graph, empty ones included, in its own `<g> { … }` block
+    pub fn generate_trig(&self) -> String {
+        let mut output = self.prefix_header();
+        self.write_turtle_triples(GraphId::Default, "", &mut output);
+        for graph in self.dataset_index.named_graphs() {
+            let GraphId::Named(name) = graph else {
+                continue;
+            };
+            let name = self.decode_any(name).unwrap_or_default();
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&rdf_term::to_ntriples_term(&name));
+            output.push_str(" {\n");
+            self.write_turtle_triples(graph, "    ", &mut output);
+            output.push_str("}\n");
+        }
+        output
+    }
+
+    /// The store's prefixes as `@prefix` lines, followed by a blank line when there are any
+    fn prefix_header(&self) -> String {
+        let mut output = String::new();
         for (prefix, uri) in &self.prefixes {
             output.push_str(&format!("@prefix {}: <{}> .\n", prefix, uri));
         }
         if !self.prefixes.is_empty() {
             output.push('\n');
         }
+        output
+    }
 
+    /// Writes one graph's triples as Turtle, grouped by subject and predicate, each line
+    /// starting with `indent`
+    fn write_turtle_triples(&self, graph: GraphId, indent: &str, output: &mut String) {
         let mut subjects: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
-        for triple in self.query_default_triples(None, None, None) {
-            let s = self.decode_any(triple.subject).unwrap_or_default();
-            let p = self.decode_any(triple.predicate).unwrap_or_default();
-            let o = self.decode_any(triple.object).unwrap_or_default();
-            subjects.entry(s).or_default().entry(p).or_default().push(o);
-        }
+        self.dataset_index
+            .for_each_quad_in_graph(graph, |subject, predicate, object| {
+                let s = self.decode_any(subject).unwrap_or_default();
+                let p = self.decode_any(predicate).unwrap_or_default();
+                let o = self.decode_any(object).unwrap_or_default();
+                subjects.entry(s).or_default().entry(p).or_default().push(o);
+            });
 
         for (subject, predicates) in &subjects {
+            output.push_str(indent);
             output.push_str(&rdf_term::to_ntriples_term(subject));
 
             let pred_count = predicates.len();
@@ -155,7 +189,9 @@ impl KolibrieDB {
                 if i == 0 {
                     output.push(' ');
                 } else {
-                    output.push_str(" ;\n    ");
+                    output.push_str(" ;\n");
+                    output.push_str(indent);
+                    output.push_str("    ");
                 }
                 output.push_str(&rdf_term::to_ntriples_term(predicate));
 
@@ -172,6 +208,5 @@ impl KolibrieDB {
                 }
             }
         }
-        output
     }
 }

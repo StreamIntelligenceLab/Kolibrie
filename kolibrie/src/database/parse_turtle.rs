@@ -8,11 +8,12 @@
  * you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Reading Turtle and Turtle-star
+//! Reading Turtle, Turtle-star and TriG
 
 use super::KolibrieDB;
 use n3::syntax::{Node, Statement};
 use n3::N3Error;
+use shared::dataset_index::{GraphId, Quad};
 use shared::quoted_triple_store::QuotedTripleStore;
 use shared::rdf_term;
 use shared::term_encoder::TermsMut;
@@ -52,11 +53,7 @@ impl KolibrieDB {
             lists: 0,
             triples: Vec::new(),
         };
-        for statement in &document.statements {
-            let triple = writer.triple(statement, false)?;
-            writer.triples.push(triple);
-        }
-        let triples = std::mem::take(&mut writer.triples);
+        let triples = writer.graph(&document.statements)?;
         drop(writer);
         for (prefix, iri) in document.prefixes {
             self.prefixes.insert(prefix, iri);
@@ -64,6 +61,64 @@ impl KolibrieDB {
         let count = triples.len();
         for triple in triples {
             self.add_triple(triple);
+        }
+        Ok(count)
+    }
+}
+
+impl KolibrieDB {
+    /// Parses TriG and adds its triples to the graphs it names, reporting a malformed document
+    /// on standard error and adding nothing from it
+    pub fn parse_trig(&mut self, trig_data: &str) {
+        if let Err(error) = self.try_parse_trig(trig_data) {
+            eprintln!("KOLIBRIE_OPERATION_FAILED: {error}");
+        }
+    }
+
+    /// Parses TriG, adding top-level triples and `{ … }` blocks to the default graph and
+    /// `g { … }` or `GRAPH g { … }` to the named graph `g`, which is created even when empty;
+    /// returns how many triples it added. Terms read as in [`KolibrieDB::try_parse_turtle`],
+    /// and a blank node label means the same node in every graph of the document
+    ///
+    /// # Errors
+    /// As [`KolibrieDB::try_parse_turtle`]; nothing is added then
+    pub fn try_parse_trig(&mut self, trig_data: &str) -> Result<usize, N3Error> {
+        let mut known = String::new();
+        for (prefix, iri) in &self.prefixes {
+            known.push_str(&format!("@prefix {prefix}: <{iri}> .\n"));
+        }
+        let dataset = n3::parse_trig_dataset(&format!("{known}{trig_data}"), None)?;
+        let mut writer = Writer {
+            terms: self.dictionary.write(),
+            quoted: &self.quoted_triple_store,
+            scope: rdf_term::next_document_scope(),
+            lists: 0,
+            triples: Vec::new(),
+        };
+        let mut graphs = Vec::with_capacity(dataset.named.len() + 1);
+        graphs.push((GraphId::Default, writer.graph(&dataset.default)?));
+        for (name, statements) in &dataset.named {
+            let name = writer.term(name, false)?;
+            graphs.push((GraphId::Named(name), writer.graph(statements)?));
+        }
+        drop(writer);
+        for (prefix, iri) in dataset.prefixes {
+            self.prefixes.insert(prefix, iri);
+        }
+        let mut count = 0;
+        for (graph, triples) in graphs {
+            if graph != GraphId::Default {
+                self.create_graph(graph);
+            }
+            count += triples.len();
+            for triple in triples {
+                self.add_quad(Quad {
+                    subject: triple.subject,
+                    predicate: triple.predicate,
+                    object: triple.object,
+                    graph,
+                });
+            }
         }
         Ok(count)
     }
@@ -79,6 +134,15 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// One graph's statements as ids, with the triples its collections spell out
+    fn graph(&mut self, statements: &[Statement]) -> Result<Vec<Triple>, N3Error> {
+        for statement in statements {
+            let triple = self.triple(statement, false)?;
+            self.triples.push(triple);
+        }
+        Ok(std::mem::take(&mut self.triples))
+    }
+
     /// `statement` as ids; `quoted` inside `<< … >>`, where a collection has nowhere to go
     fn triple(&mut self, statement: &Statement, quoted: bool) -> Result<Triple, N3Error> {
         Ok(Triple {

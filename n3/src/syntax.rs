@@ -81,6 +81,17 @@ pub struct Document {
     pub prefixes: Vec<(String, String)>,
 }
 
+/// A TriG document read as an RDF dataset
+#[derive(Debug, Clone, Default)]
+pub struct Dataset {
+    /// The default graph's statements
+    pub default: Vec<Statement>,
+    /// Each named graph block with its statements, in document order; a name may recur
+    pub named: Vec<(Node, Vec<Statement>)>,
+    /// Prefix declarations in the order they were read
+    pub prefixes: Vec<(String, String)>,
+}
+
 impl Node {
     /// An IRI node
     pub fn iri(iri: impl Into<String>) -> Self {
