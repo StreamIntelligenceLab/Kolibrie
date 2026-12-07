@@ -46,6 +46,8 @@ struct Reading {
     trig: bool,
     /// `<< s p o >>` as the quoted triple, as RDF-star reads it, instead of an RDF 1.2 reifier
     quoted_triples: bool,
+    /// Graph blocks as an RDF dataset's graphs rather than as `log:nameOf` formulas
+    dataset: bool,
     /// SPARQL's triple syntax, as SPARQL 1.2 RL writes it: no predefined prefixes or formulas,
     /// lists as `rdf:first`/`rdf:rest` triples, `~` reifiers and property paths
     sparql: bool,
@@ -62,6 +64,31 @@ pub fn parse_trig(text: &str, base: Option<&str>) -> Result<Document, N3Error> {
         ..Reading::default()
     };
     parse_with(text, base, reading, "")
+}
+
+/// Parses TriG as an RDF dataset: top-level statements and `{ … }` blocks go to the default
+/// graph, and `g { … }` or `GRAPH g { … }` to the named graph `g`. Unlike [`parse_trig`],
+/// which reads a graph as a formula for the N3 reasoner, blank node labels here are shared by
+/// the whole document, as TriG scopes them, and `<< s p o >>` is the quoted triple itself, as
+/// RDF-star reads it
+///
+/// # Errors
+/// As [`parse_document`]
+pub fn parse_trig_dataset(text: &str, base: Option<&str>) -> Result<Dataset, N3Error> {
+    let reading = Reading {
+        trig: true,
+        quoted_triples: true,
+        dataset: true,
+        ..Reading::default()
+    };
+    let tokens = tokenize_with(text, Mode::N3)?;
+    let mut parser = Parser::new(tokens, base, reading);
+    parser.parse()?;
+    Ok(Dataset {
+        default: parser.document.statements,
+        named: parser.named,
+        prefixes: parser.document.prefixes,
+    })
 }
 
 /// Whether text is an RDF Message Log: a `VERSION "…-messages"` directive or a `MESSAGE` line
@@ -249,6 +276,9 @@ const WELL_KNOWN_PREFIXES: [(&str, &str); 10] = [
 
 struct Parser {
     trig: bool,
+    dataset: bool,
+    /// The named graphs a dataset reading has read, in document order
+    named: Vec<(Node, Vec<Statement>)>,
     quoted_triples: bool,
     sparql: bool,
     /// Whether a SPARQL verb may be a property path, as only in a rule body
@@ -304,6 +334,8 @@ impl Parser {
         };
         Parser {
             trig: reading.trig,
+            dataset: reading.dataset,
+            named: Vec::new(),
             quoted_triples: reading.quoted_triples,
             sparql: reading.sparql,
             paths: false,
@@ -378,6 +410,11 @@ impl Parser {
     /// tokens start none of them
     fn parse_graph_block(&mut self) -> Result<bool, N3Error> {
         let next = self.tokens.get(self.pos + 1).map(|t| t.kind.clone());
+        if *self.peek() == TokenKind::LBrace && self.dataset {
+            let statements = self.parse_graph_body()?;
+            self.document.statements.extend(statements);
+            return Ok(true);
+        }
         if *self.peek() == TokenKind::LBrace {
             let mut out = Vec::new();
             let Node::Formula(statements) = self.parse_term(&mut out)? else {
@@ -401,6 +438,23 @@ impl Parser {
         }
         let mut out = Vec::new();
         let label = self.parse_term(&mut out)?;
+        if self.dataset {
+            if !matches!(label, Node::Iri(_) | Node::Blank(_)) || !out.is_empty() {
+                return Err(N3Error::at(
+                    "a graph name must be an IRI or a blank node",
+                    self.offset(),
+                ));
+            }
+            if *self.peek() != TokenKind::LBrace {
+                return Err(N3Error::at(
+                    "expected '{' after a graph name",
+                    self.offset(),
+                ));
+            }
+            let statements = self.parse_graph_body()?;
+            self.named.push((label, statements));
+            return Ok(true);
+        }
         let graph = self.parse_term(&mut out)?;
         if !matches!(graph, Node::Formula(_)) {
             return Err(N3Error::at(
@@ -809,6 +863,31 @@ impl Parser {
                 format!("expected a term, found {other:?}"),
                 offset,
             )),
+        }
+    }
+
+    /// A dataset graph's `{ … }`: its triples, with blank node labels in the document's scope
+    /// rather than a formula's own; the last triple's `.` is optional
+    fn parse_graph_body(&mut self) -> Result<Vec<Statement>, N3Error> {
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut statements = Vec::new();
+        loop {
+            match self.peek() {
+                TokenKind::RBrace => {
+                    self.advance();
+                    return Ok(statements);
+                }
+                TokenKind::Eof => return Err(N3Error::at("unterminated graph", self.offset())),
+                TokenKind::Dot => {
+                    self.advance();
+                }
+                _ => {
+                    self.parse_triples(&mut statements)?;
+                    if !matches!(self.peek(), TokenKind::Dot | TokenKind::RBrace) {
+                        return Err(N3Error::at("expected '.' or '}' in a graph", self.offset()));
+                    }
+                }
+            }
         }
     }
 

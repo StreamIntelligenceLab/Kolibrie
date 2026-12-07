@@ -1,4 +1,4 @@
-"""Reading and writing RDF: N-Triples, Turtle, RDF/XML"""
+"""Reading and writing RDF: N-Triples, Turtle, RDF/XML, and named graphs in TriG and N-Quads"""
 
 import pathlib
 import tempfile
@@ -105,6 +105,56 @@ def writing_it_back():
     print(f"  to_nquads() lines: {len(database.to_nquads().strip().splitlines())}")
 
 
+TRIG = """@prefix ex: <http://example.org/> .
+ex:alice ex:name "Alice" .
+ex:g1 { ex:alice ex:knows ex:bob }
+GRAPH ex:g2 { ex:alice ex:knows ex:carol . ex:carol ex:note "Note: met twice" }
+"""
+
+GRAPH_QUERY = "SELECT ?g ?o WHERE { GRAPH ?g { <http://example.org/alice> ?p ?o } }"
+
+
+def named_graphs():
+    heading("Named graphs, in TriG and N-Quads")
+    database = kolibrie.KolibrieDB()
+    assert database.parse_trig(TRIG) == 4
+    rows = sorted(database.exec_query(GRAPH_QUERY))
+    for graph, obj in rows:
+        print(f"  {graph:24} {obj}")
+    assert rows == [
+        ["http://example.org/g1", "http://example.org/bob"],
+        ["http://example.org/g2", "http://example.org/carol"],
+    ]
+    # the default graph holds only what sits outside every block
+    assert database.exec_query("SELECT ?o WHERE { ?s ?p ?o }") == [["Alice"]]
+
+    try:
+        database.parse_trig("ex:g { ex:a ex:b ")
+    except ValueError as error:
+        print(f"  malformed TriG raises ValueError: {error}")
+    else:
+        raise AssertionError("malformed TriG was accepted")
+
+    trig = database.to_trig()
+    assert '"Note: met twice"' in trig, trig
+    again = kolibrie.KolibrieDB()
+    again.parse_trig(trig)
+    assert sorted(again.exec_query(GRAPH_QUERY)) == rows
+
+    as_nquads = kolibrie.KolibrieDB()
+    as_nquads.load_nquads(database.to_nquads())
+    assert sorted(as_nquads.exec_query(GRAPH_QUERY)) == rows
+
+    with tempfile.TemporaryDirectory() as directory:
+        for name, text in [("data.trig", trig), ("data.nq", database.to_nquads())]:
+            path = pathlib.Path(directory) / name
+            path.write_text(text)
+            from_file = kolibrie.KolibrieDB()
+            from_file.load_file(path)
+            assert sorted(from_file.exec_query(GRAPH_QUERY)) == rows, name
+    print("  to_trig(), to_nquads() and load_file() keep every graph")
+
+
 def building_a_graph_by_hand():
     heading("Building a graph without parsing anything")
     database = kolibrie.KolibrieDB()
@@ -123,5 +173,6 @@ if __name__ == "__main__":
     from_turtle()
     every_reader_agrees()
     writing_it_back()
+    named_graphs()
     building_a_graph_by_hand()
     print("\nall assertions held")

@@ -103,11 +103,17 @@ pub fn kind_of(spelling: &str) -> TermKind {
     }
 }
 
-/// Whether a bare spelling looks like an IRI rather than a plain literal
+/// Whether a bare spelling looks like an IRI rather than a plain literal: a scheme and a colon,
+/// and none of the characters an IRI cannot hold, so `Note: see below` is a literal
 fn looks_like_iri(spelling: &str) -> bool {
     let Some(colon) = spelling.find(':') else {
         return false;
     };
+    if spelling.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\')
+    }) {
+        return false;
+    }
     let scheme = &spelling[..colon];
     !scheme.is_empty()
         && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -484,6 +490,8 @@ mod tests {
         assert_eq!(kind_of("\"hello\"@en"), TermKind::Literal);
         assert_eq!(kind_of("25"), TermKind::Literal);
         assert_eq!(kind_of("hello world"), TermKind::Literal);
+        assert_eq!(kind_of("Interview: who pays"), TermKind::Literal);
+        assert_eq!(kind_of("note:<b>"), TermKind::Literal);
     }
 
     #[test]

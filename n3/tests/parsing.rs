@@ -308,3 +308,40 @@ fn a_statement_comes_before_those_its_bracketed_object_implies() {
     assert_eq!(second.subject, first.subject);
     assert_eq!(second.object, third.subject);
 }
+
+#[test]
+fn trig_dataset_keeps_graphs_apart_from_formulas() {
+    let dataset = n3::parse_trig_dataset(
+        &format!(
+            "{PREFIX}:a :p :b .\n:g {{ :c :p :d }}\nGRAPH :h {{ :e :p _:x . _:x :p :f . }}\n\
+             {{ :x :p :y }}\n_:x {{ }}"
+        ),
+        None,
+    )
+    .expect("parses");
+    assert_eq!(
+        dataset.default,
+        vec![
+            Statement::new(iri("a"), iri("p"), iri("b")),
+            Statement::new(iri("x"), iri("p"), iri("y")),
+        ]
+    );
+    let names: Vec<&Node> = dataset.named.iter().map(|(name, _)| name).collect();
+    assert_eq!(names[..2], [&iri("g"), &iri("h")]);
+    // a graph of one triple is that triple, not a quoted formula
+    assert_eq!(
+        dataset.named[0].1,
+        vec![Statement::new(iri("c"), iri("p"), iri("d"))]
+    );
+    // a blank node label is one node across the document, graph names included
+    let shared = &dataset.named[1].1[0].object;
+    assert!(matches!(shared, Node::Blank(_)));
+    assert_eq!(&dataset.named[1].1[1].subject, shared);
+    assert_eq!(&dataset.named[2].0, shared);
+    assert!(dataset.named[2].1.is_empty());
+}
+
+#[test]
+fn trig_dataset_rejects_a_literal_graph_name() {
+    assert!(n3::parse_trig_dataset("GRAPH \"g\" { <a> <b> <c> }", None).is_err());
+}

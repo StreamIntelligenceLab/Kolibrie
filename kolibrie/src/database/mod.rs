@@ -14,8 +14,9 @@
 //! - `prefixes`: prefix bindings and resolving abbreviated terms
 //! - `dataset`: adding, removing, counting and merging triples and quads
 //! - `planning_stats`: statistics the planner costs with, and when they are rebuilt
-//! - `serialize`: writing RDF/XML, N-Triples, N-Quads and Turtle
-//! - `parse_rdf_xml`, `parse_turtle`, `parse_n3`, `parse_ntriples`: reading those formats
+//! - `serialize`: writing RDF/XML, N-Triples, N-Quads, Turtle and TriG
+//! - `parse_rdf_xml`, `parse_turtle`, `parse_n3`, `parse_ntriples`: reading those formats,
+//!   TriG and N-Quads included
 //! - `entailment`: adding what N3 rules entail, so queries see it
 //! - `extensions`: user-defined functions, rule names, ML and probabilistic state
 
