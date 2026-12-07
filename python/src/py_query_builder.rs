@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 enum LoadFormat {
     Turtle,
     NTriples,
+    NQuads,
+    TriG,
     RdfXml,
 }
 
@@ -33,7 +35,7 @@ fn normalize_load_format(path: &str, format: Option<&str>) -> PyResult<LoadForma
             .map(|extension| extension.to_ascii_lowercase())
             .ok_or_else(|| {
                 PyValueError::new_err(
-                    "Could not infer RDF format from path; pass format='turtle', 'ntriples', or 'rdfxml'",
+                    "Could not infer RDF format from path; pass format='turtle', 'ntriples', 'nquads', 'trig', or 'rdfxml'",
                 )
             })?
     };
@@ -41,11 +43,19 @@ fn normalize_load_format(path: &str, format: Option<&str>) -> PyResult<LoadForma
     match normalized.as_str() {
         "ttl" | "turtle" => Ok(LoadFormat::Turtle),
         "nt" | "ntriples" | "n-triples" => Ok(LoadFormat::NTriples),
+        "nq" | "nquads" | "n-quads" => Ok(LoadFormat::NQuads),
+        "trig" => Ok(LoadFormat::TriG),
         "rdf" | "xml" | "rdfxml" | "rdf+xml" => Ok(LoadFormat::RdfXml),
         other => Err(PyValueError::new_err(format!(
-            "Unsupported RDF format '{other}'; expected turtle, ntriples, or rdfxml"
+            "Unsupported RDF format '{other}'; expected turtle, ntriples, nquads, trig, or rdfxml"
         ))),
     }
+}
+
+/// The text of the file at `path`, raising `OSError` when it cannot be read
+fn read_text(path: &str) -> PyResult<String> {
+    std::fs::read_to_string(path)
+        .map_err(|err| PyOSError::new_err(format!("Failed to read '{path}': {err}")))
 }
 
 /// Locks a mutex, turning a poisoned lock into a Python exception
@@ -91,6 +101,20 @@ impl PyKolibrieDB {
         Ok(())
     }
 
+    /// Load TriG from a string, each graph block into its graph, and return how many triples
+    /// it held; raises `ValueError` for malformed TriG and adds nothing from it
+    fn parse_trig(&self, trig: &str) -> PyResult<usize> {
+        locked(&self.db, "database")?
+            .try_parse_trig(trig)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Load N-Quads from a string, each quad into its graph
+    fn load_nquads(&self, nquads: &str) -> PyResult<()> {
+        locked(&self.db, "database")?.parse_nquads_and_add(nquads);
+        Ok(())
+    }
+
     /// Load N-Triples from a string
     fn load_ntriples(&self, ntriples: &str) -> PyResult<()> {
         let mut db = locked(&self.db, "database")?;
@@ -108,6 +132,12 @@ impl PyKolibrieDB {
     fn to_nquads(&self) -> PyResult<String> {
         let db = locked(&self.db, "database")?;
         Ok(db.generate_nquads())
+    }
+
+    /// Serialise every graph as TriG, named graphs in their own blocks
+    fn to_trig(&self) -> PyResult<String> {
+        let db = locked(&self.db, "database")?;
+        Ok(db.generate_trig())
     }
 
     /// Serialise as N-Triples, replacing blank nodes with Skolem IRIs under `base`
@@ -138,16 +168,21 @@ impl PyKolibrieDB {
 
         match load_format {
             LoadFormat::Turtle => {
-                let data = std::fs::read_to_string(&path_str).map_err(|err| {
-                    PyOSError::new_err(format!("Failed to read '{path_str}': {err}"))
-                })?;
+                let data = read_text(&path_str)?;
                 db.parse_turtle(&data);
             }
             LoadFormat::NTriples => {
-                let data = std::fs::read_to_string(&path_str).map_err(|err| {
-                    PyOSError::new_err(format!("Failed to read '{path_str}': {err}"))
-                })?;
+                let data = read_text(&path_str)?;
                 db.parse_ntriples_and_add(&data);
+            }
+            LoadFormat::NQuads => {
+                let data = read_text(&path_str)?;
+                db.parse_nquads_and_add(&data);
+            }
+            LoadFormat::TriG => {
+                let data = read_text(&path_str)?;
+                db.try_parse_trig(&data)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?;
             }
             LoadFormat::RdfXml => {
                 std::fs::File::open(&path_str).map_err(|err| {
