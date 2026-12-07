@@ -11,7 +11,7 @@
 //! The common path: load a store, parse a query, run it
 
 /// The RDF store
-pub use crate::database::KolibrieDB;
+pub use crate::database::{KolibrieDB, ReasoningScope};
 
 /// Parses a combined SPARQL/RSP-QL query, including rule and prefix sections
 pub use crate::parser::parse_combined_query;

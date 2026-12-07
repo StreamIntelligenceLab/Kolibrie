@@ -161,6 +161,17 @@ fn graphs() -> KolibrieDB {
     database
 }
 
+/// Runs `set` reading the graphs `read` and adding to `write`, `None` being the default graph
+fn run_in(
+    database: &mut KolibrieDB,
+    set: &n3::srl::RuleSet,
+    read: &[Option<&str>],
+    write: Option<&str>,
+) -> Result<usize, N3Error> {
+    let scope = database.reasoning_scope(read, Some(write))?;
+    database.materialize_srl_rules_in(set, n3::srl::Stratification::Spec, &scope)
+}
+
 fn rules(text: &str) -> n3::srl::RuleSet {
     n3::srl::parse_ruleset(&format!("{PREFIX}{text}"), None).expect("the rules should parse")
 }
@@ -182,13 +193,13 @@ fn quads(database: &mut KolibrieDB) -> Vec<Vec<String>> {
 fn rules_on_a_named_graph_read_and_extend_only_that_graph() {
     let mut database = graphs();
     let before = quads(&mut database);
-    let added = database
-        .materialize_srl_rules_in_graph(
-            &rules(SUBCLASS_RULES),
-            n3::srl::Stratification::Spec,
-            "http://example.org/g1",
-        )
-        .expect("the rule set should run");
+    let added = run_in(
+        &mut database,
+        &rules(SUBCLASS_RULES),
+        &[Some("http://example.org/g1")],
+        Some("http://example.org/g1"),
+    )
+    .expect("the rule set should run");
     assert_eq!(added, 5, "two DATA triples and three derived types");
 
     assert_eq!(
@@ -215,13 +226,13 @@ fn rules_on_a_named_graph_read_and_extend_only_that_graph() {
 #[test]
 fn rules_on_a_named_graph_match_its_triple_terms() {
     let mut database = graphs();
-    database
-        .materialize_srl_rules_in_graph(
-            &rules("RULE { ?x ex:claimedAge ?a } WHERE { ?x ex:claims <<( ?x ex:age ?a )>> }"),
-            n3::srl::Stratification::Spec,
-            "<http://example.org/g1>",
-        )
-        .expect("the rule set should run");
+    run_in(
+        &mut database,
+        &rules("RULE { ?x ex:claimedAge ?a } WHERE { ?x ex:claims <<( ?x ex:age ?a )>> }"),
+        &[Some("<http://example.org/g1>")],
+        Some("<http://example.org/g1>"),
+    )
+    .expect("the rule set should run");
     assert_eq!(
         select(
             &mut database,
@@ -244,10 +255,11 @@ fn rules_on_a_named_graph_match_its_triple_terms() {
 fn a_failing_rule_set_leaves_the_named_graph_unchanged() {
     let mut database = graphs();
     let before = quads(&mut database);
-    let result = database.materialize_srl_rules_in_graph(
+    let result = run_in(
+        &mut database,
         &rules("RULE { ?s ex:p \"ABC\" } WHERE { ?s ex:age ?a NOT { ?s ex:p \"ABC\" } }"),
-        n3::srl::Stratification::Spec,
-        "http://example.org/g1",
+        &[Some("http://example.org/g1")],
+        Some("http://example.org/g1"),
     );
     assert!(
         matches!(result, Err(N3Error::Unstratifiable(_))),
@@ -257,19 +269,98 @@ fn a_failing_rule_set_leaves_the_named_graph_unchanged() {
 }
 
 #[test]
-fn rules_on_an_unknown_graph_are_refused() {
+fn a_graph_the_store_does_not_have_reads_as_empty() {
     let mut database = graphs();
     let before = quads(&mut database);
-    for name in ["http://example.org/nowhere", "http://example.org/alice"] {
-        let result = database.materialize_srl_rules_in_graph(
-            &rules(SUBCLASS_RULES),
-            n3::srl::Stratification::Spec,
-            name,
-        );
-        assert!(
-            matches!(&result, Err(N3Error::Unsupported(message)) if message.contains(name)),
-            "{result:?}"
-        );
-    }
-    assert_eq!(quads(&mut database), before);
+    let added = run_in(
+        &mut database,
+        &rules(SUBCLASS_RULES),
+        &[Some("http://example.org/nowhere")],
+        Some("http://example.org/inferred"),
+    )
+    .expect("the rule set should run");
+    assert_eq!(added, 2, "only the DATA triples");
+    let after = quads(&mut database);
+    assert!(before.iter().all(|row| after.contains(row)));
+    assert!(after
+        .iter()
+        .filter(|row| !before.contains(row))
+        .all(|row| row[0] == "http://example.org/inferred"));
+}
+
+#[test]
+fn rules_read_several_graphs_into_another() {
+    let mut database = graphs();
+    let before = quads(&mut database);
+    let added = run_in(
+        &mut database,
+        &rules(SUBCLASS_RULES),
+        &[Some("http://example.org/g1"), Some("http://example.org/g2")],
+        Some("http://example.org/inferred"),
+    )
+    .expect("the rule set should run");
+    assert_eq!(
+        added, 6,
+        "two DATA triples and the types of alice, bob, carol and erin"
+    );
+    assert_eq!(
+        select(
+            &mut database,
+            "SELECT ?x WHERE { GRAPH ex:inferred { ?x a ex:Person } }"
+        ),
+        ["alice", "bob", "carol", "erin"]
+            .iter()
+            .map(|name| vec![format!("http://example.org/{name}")])
+            .collect::<Vec<_>>()
+    );
+    let after = quads(&mut database);
+    assert!(
+        before.iter().all(|row| after.contains(row)),
+        "nothing read changes"
+    );
+    assert!(after
+        .iter()
+        .filter(|row| !before.contains(row))
+        .all(|row| row[0] == "http://example.org/inferred"));
+}
+
+#[test]
+fn rules_reading_their_output_graph_see_the_other_graphs_too() {
+    let mut database = graphs();
+    let added = run_in(
+        &mut database,
+        &rules("RULE { ?x a ex:Person } WHERE { ?x a ex:Student }"),
+        &[Some("http://example.org/g2"), None],
+        Some("http://example.org/g2"),
+    )
+    .expect("the rule set should run");
+    assert_eq!(added, 2, "erin from g2 and dave from the default graph");
+    assert_eq!(
+        select(
+            &mut database,
+            "SELECT ?x WHERE { GRAPH ex:g2 { ?x a ex:Person } }"
+        ),
+        vec![
+            vec!["http://example.org/dave".to_string()],
+            vec!["http://example.org/erin".to_string()],
+        ]
+    );
+    assert_eq!(
+        select(&mut database, "SELECT ?x WHERE { ?x a ex:Student }"),
+        vec![vec!["http://example.org/dave".to_string()]],
+        "the default graph's triples are read, not moved"
+    );
+}
+
+#[test]
+fn an_inference_another_read_graph_holds_is_not_added() {
+    let mut database = graphs();
+    let added = run_in(
+        &mut database,
+        &rules("RULE { ?x a ex:Student } WHERE { ?x ex:age 31 }"),
+        &[Some("http://example.org/g1")],
+        Some("http://example.org/inferred"),
+    )
+    .expect("the rule set should run");
+    assert_eq!(added, 0, "carol is a student in g1 already");
 }

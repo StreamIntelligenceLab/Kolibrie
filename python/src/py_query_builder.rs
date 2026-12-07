@@ -58,6 +58,23 @@ fn read_text(path: &str) -> PyResult<String> {
         .map_err(|err| PyOSError::new_err(format!("Failed to read '{path}': {err}")))
 }
 
+/// The scope `graphs` and `into` name, the default graph alone when `graphs` is left out
+fn scope(
+    db: &KolibrieDB,
+    graphs: Option<Vec<String>>,
+    into: Option<&str>,
+) -> PyResult<kolibrie_core::database::ReasoningScope> {
+    let Some(graphs) = graphs else {
+        if into.is_some() {
+            return Err(PyValueError::new_err("into needs graphs to read"));
+        }
+        return Ok(kolibrie_core::database::ReasoningScope::default_graph());
+    };
+    let names: Vec<&str> = graphs.iter().map(String::as_str).collect();
+    db.reasoning_scope_named(&names, into)
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 /// Locks a mutex, turning a poisoned lock into a Python exception
 fn locked<'a, T>(mutex: &'a Mutex<T>, what: &str) -> PyResult<MutexGuard<'a, T>> {
     mutex
@@ -224,15 +241,16 @@ impl PyKolibrieDB {
     }
 
     /// Adds what a SPARQL 1.2 RL rule set infers to the default graph and returns how many
-    /// triples were new; `strategy` is `"spec"` (the default) or `"chains"`. With `graph`, the
-    /// IRI of a named graph, the rules read only that graph and add what they infer to it;
-    /// raises `ValueError` when the store has no such graph
-    #[pyo3(signature = (rule_set, strategy = "spec", graph = None))]
+    /// triples were new; `strategy` is `"spec"` (the default) or `"chains"`. With `graphs`, a
+    /// list of graph IRIs, `"DEFAULT"` naming the default graph, the rules read those graphs
+    /// together and add what they infer to `into`, the first of them unless given
+    #[pyo3(signature = (rule_set, strategy = "spec", graphs = None, into = None))]
     fn materialize_srl(
         &self,
         rule_set: &str,
         strategy: &str,
-        graph: Option<&str>,
+        graphs: Option<Vec<String>>,
+        into: Option<&str>,
     ) -> PyResult<usize> {
         let stratification = match strategy {
             "spec" => n3::srl::Stratification::Spec,
@@ -246,18 +264,25 @@ impl PyKolibrieDB {
         let set = n3::srl::parse_ruleset(rule_set, None)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let mut db = locked(&self.db, "database")?;
-        match graph {
-            Some(graph) => db.materialize_srl_rules_in_graph(&set, stratification, graph),
-            None => db.materialize_srl_rules(&set, stratification),
-        }
-        .map_err(|error| PyValueError::new_err(error.to_string()))
+        let scope = scope(&db, graphs, into)?;
+        db.materialize_srl_rules_in(&set, stratification, &scope)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     /// Keeps what a rule set entails in the default graph up to date as triples are added and
     /// removed, maintained before the next query; `language` is `"srl"` (SPARQL 1.2 RL, the
-    /// default) or `"n3"`, and `strategy` stratifies SPARQL 1.2 RL as `"spec"` or `"chains"`
-    #[pyo3(signature = (rules, language = "srl", strategy = "spec"))]
-    fn set_entailment(&self, rules: &str, language: &str, strategy: &str) -> PyResult<()> {
+    /// default) or `"n3"`, and `strategy` stratifies SPARQL 1.2 RL as `"spec"` or `"chains"`.
+    /// `graphs` and `into` choose the graphs read and the graph entailed triples are kept in,
+    /// as for `materialize_srl`
+    #[pyo3(signature = (rules, language = "srl", strategy = "spec", graphs = None, into = None))]
+    fn set_entailment(
+        &self,
+        rules: &str,
+        language: &str,
+        strategy: &str,
+        graphs: Option<Vec<String>>,
+        into: Option<&str>,
+    ) -> PyResult<()> {
         let entailment = match language {
             "srl" => {
                 let stratification = match strategy {
@@ -284,7 +309,8 @@ impl PyKolibrieDB {
             }
         };
         let mut db = locked(&self.db, "database")?;
-        db.set_entailment(entailment)
+        let scope = scope(&db, graphs, into)?;
+        db.set_entailment_in(entailment, scope)
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 

@@ -261,3 +261,49 @@ fn a_failed_run_leaves_every_graph_as_it_was() {
     assert!(matches!(result, Err(N3Error::Fuse(_))), "{result:?}");
     assert_eq!(database.generate_nquads(), before);
 }
+
+#[test]
+fn rules_read_several_graphs_into_another() {
+    let mut database = KolibrieDB::new();
+    database
+        .try_parse_trig(
+            "@prefix ex: <http://example.org/> .\n\
+             ex:people { ex:alice ex:parent ex:bob . }\n\
+             ex:more { ex:bob ex:parent ex:carol . }\n\
+             ex:other { ex:dave ex:parent ex:erin . }\n",
+        )
+        .expect("the data should parse");
+    let document = n3::parse_document(
+        "@prefix ex: <http://example.org/> .\n\
+         { ?x ex:parent ?y } => { ?x ex:ancestor ?y } .\n\
+         { ?x ex:ancestor ?y . ?y ex:ancestor ?z } => { ?x ex:ancestor ?z } .",
+        None,
+    )
+    .expect("the rules should parse");
+    let scope = database
+        .reasoning_scope(
+            &[
+                Some("http://example.org/people"),
+                Some("http://example.org/more"),
+            ],
+            Some(Some("http://example.org/inferred")),
+        )
+        .expect("a scope");
+    let added = database
+        .materialize_n3_in(&document, &scope)
+        .expect("the rules should run");
+    assert_eq!(added, 3, "alice-bob, bob-carol and alice-carol");
+    assert_eq!(
+        select(
+            &mut database,
+            "SELECT ?x ?y WHERE { GRAPH ex:inferred { ?x ex:ancestor ?y } }"
+        )
+        .len(),
+        3
+    );
+    assert_eq!(
+        select(&mut database, "SELECT ?x WHERE { ?x ex:ancestor ?y }"),
+        Vec::<Vec<String>>::new(),
+        "the default graph is untouched"
+    );
+}
