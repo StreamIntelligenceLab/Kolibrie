@@ -471,6 +471,13 @@ pub(crate) fn parse_train_neural_relation_decl(
         }
     }
 
+    // Without LABEL, the observed value is the TARGET's object, which must then be a variable
+    let label_var = match (label_var, &target_triple) {
+        (Some(label), _) => Some(label),
+        (None, Some((_, _, object))) if object.starts_with('?') => Some(object.clone()),
+        (None, _) => None,
+    };
+
     Ok((
         input,
         TrainNeuralRelationDecl {

@@ -217,6 +217,13 @@ pub struct CompiledRule {
 }
 
 impl CompiledRule {
+    /// Whether the rule derives statements with this predicate
+    fn concludes(&self, predicate: &str) -> bool {
+        self.conclusion
+            .iter()
+            .any(|(_, p, _)| matches!(p, LexTerm::Constant(c) if c == predicate))
+    }
+
     fn encode(&self, dictionary: &mut Dictionary) -> Rule {
         Rule {
             premise: self
@@ -2262,13 +2269,46 @@ fn plan_neural(
             ProgramError::Unsupported(format!("MODEL \"{}\" is not declared", relation.model_name))
         })?;
         let (subject, predicate, object) = &decl.target_triple;
-        if subject != &relation.anchor_var || predicate != &relation.predicate {
+        let rule_target = predicate != &relation.predicate;
+        if rule_target {
+            // The target is a statement the rules derive from the relation's predictions, such
+            // as the sum of two digits: the model learns from it with no label of its own
+            if !program
+                .rules
+                .iter()
+                .any(|rule| rule.concludes(predicate))
+            {
+                return Err(ProgramError::Unsupported(format!(
+                    "TRAIN {}: no rule concludes the TARGET predicate <{predicate}>; a TARGET is either {{ {} <{}> ... }} or a statement the rules derive",
+                    decl.predicate, relation.anchor_var, relation.predicate
+                )));
+            }
+            if program.mode == Some(RuleMode::Deterministic) {
+                return Err(ProgramError::Unsupported(format!(
+                    "TRAIN {}: a rule-derived TARGET needs PROB(combination=sdd) rules",
+                    decl.predicate
+                )));
+            }
+            if !matches!(decl.loss, LossFn::CrossEntropy | LossFn::Nll) {
+                return Err(ProgramError::Unsupported(format!(
+                    "TRAIN {}: a rule-derived TARGET is trained with LOSS cross_entropy",
+                    decl.predicate
+                )));
+            }
+            if ![subject, predicate, object].contains(&&decl.label_var) {
+                return Err(ProgramError::Unsupported(format!(
+                    "TRAIN {}: LABEL {} must appear in the TARGET",
+                    decl.predicate, decl.label_var
+                )));
+            }
+        } else if subject != &relation.anchor_var {
             return Err(ProgramError::Unsupported(format!(
                 "TRAIN {}: TARGET must be {{ {} <{}> ... }} for digit-supervised training",
                 decl.predicate, relation.anchor_var, relation.predicate
             )));
         }
         match &model.output_kind {
+            _ if rule_target => {}
             NeuralOutputKind::Exclusive { .. } => {
                 if object != &decl.label_var
                     || !matches!(decl.loss, LossFn::CrossEntropy | LossFn::Nll)
@@ -2430,16 +2470,35 @@ fn run_neural(
         let mut view = KolibrieDB::new();
         view.model_decls = plan.models.clone();
         view.neural_relation_decls = plan.relations.clone();
-        let mut clause = crate::ml::neural_relations::lower_train_decl_to_owned(&view, &train.decl)
-            .map_err(ProgramError::Execution)?;
-        clause.save_path = None;
-        let (model, neural_timings) = crate::ml::execute_train::execute_supervised_training(
-            &clause,
-            model_hidden_layers(&train.model),
-            input,
-            options.training_seed,
-        )
-        .map_err(ml_error)?;
+        let (model, neural_timings) = if train.decl.target_triple.1 == train.relation.predicate {
+            let mut clause =
+                crate::ml::neural_relations::lower_train_decl_to_owned(&view, &train.decl)
+                    .map_err(ProgramError::Execution)?;
+            clause.save_path = None;
+            crate::ml::execute_train::execute_supervised_training(
+                &clause,
+                model_hidden_layers(&train.model),
+                input,
+                options.training_seed,
+            )
+            .map_err(ml_error)?
+        } else {
+            let spec = crate::ml::neural_relations::lower_rule_target_train(&view, &train.decl)
+                .map_err(ProgramError::Execution)?;
+            let rules = {
+                let terms = input.terms();
+                let mut dictionary = terms.write();
+                program.datalog_rules(&mut dictionary)
+            };
+            crate::ml::execute_train::execute_rule_target_training(
+                &spec,
+                &rules,
+                model_hidden_layers(&train.model),
+                input,
+                options.training_seed,
+            )
+            .map_err(ml_error)?
+        };
         let bytes = model.to_bytes().map_err(ml_error)?;
         let model = MlpNeuralPredicate::from_bytes(
             train.relation.feature_vars.len(),

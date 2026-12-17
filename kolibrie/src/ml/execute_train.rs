@@ -10,7 +10,7 @@
 
 //! Training a model declared by a `TRAIN` clause
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 
 use datalog::reasoning::materialisation::hybrid_materialisation::materialize_lineage;
@@ -23,6 +23,7 @@ use shared::hybrid::{HybridConfig, SeedSnapshot};
 use shared::query::LossFn;
 use shared::rule::Rule;
 use shared::seed_spec::{ExclusiveChoice, SeedSpec};
+use shared::terms::Term;
 use shared::triple::Triple;
 use std::time::{Duration, Instant};
 
@@ -149,6 +150,376 @@ pub fn execute_supervised_training(
         );
     }
     execute_ml_training_impl(clause, &Reasoner::new(), db, seed, Some(hidden))
+}
+
+#[derive(Debug, Clone)]
+/// A `TRAIN` whose target the program's rules derive from the relation's predictions, such as the
+/// sum of two digits, so the model learns from the target alone. One resource is one choice
+/// however often an example mentions it, so an image paired with itself has one digit
+pub struct RuleTargetTraining {
+    /// The neural relation's predicate
+    pub relation: String,
+    /// The relation's outputs in model order; for a binary model, its one positive term
+    pub outputs: Vec<String>,
+    /// How the model's outputs are read
+    pub output_type: OutputType,
+    /// Variable of [`Self::anchor_query`] naming the resource a prediction is about
+    pub anchor_var: String,
+    /// Variables of [`Self::anchor_query`] forming the feature vector, in model input order
+    pub feature_vars: Vec<String>,
+    /// Query returning every resource with the relation's features, and those features
+    pub anchor_query: String,
+    /// Query selecting the training examples
+    pub training_query: String,
+    /// The statement whose probability is raised, with variables bound by the training query
+    pub target_triple: (String, String, String),
+    /// Objective; only the negative log-probability of the target applies
+    pub loss: LossFn,
+    /// Optimiser to use
+    pub optimizer: shared::query::OptimizerKind,
+    /// Step size
+    pub learning_rate: f64,
+    /// Passes over the training data
+    pub epochs: usize,
+    /// Examples per gradient step
+    pub batch_size: usize,
+}
+
+/// Trains a model from targets that `rules` derive from its predictions.
+///
+/// Each training row is one example. Its context is the input facts connected to the row: those
+/// whose predicate some rule body reads and which share a resource with the row, with a model
+/// output, or with a constant a rule body names as subject, followed through further shared
+/// resources but never through a constant of a rule body, so a class such as `mnist:Pair` does
+/// not pull in every pair. Every resource of that context with the relation's features gets one
+/// choice; the rules derive the target's lineage from those choices and facts, and the gradient of
+/// `-log P(target)` reaches the model through the compiled SDD
+pub fn execute_rule_target_training(
+    spec: &RuleTargetTraining,
+    rules: &[Rule],
+    hidden: &[usize],
+    db: &mut KolibrieDB,
+    seed: Option<u64>,
+) -> TrainResult<(MlpNeuralPredicate, NeuralTrainingTimings)> {
+    db.ml_context.require_local()?;
+    if !matches!(spec.loss, LossFn::CrossEntropy | LossFn::Nll) {
+        return Err(
+            "a rule-derived target is trained with cross_entropy: the negative log-probability of the target".into(),
+        );
+    }
+    if rules.is_empty() {
+        return Err("a rule-derived target needs rules that derive it".into());
+    }
+    let output_dim = match spec.output_type {
+        OutputType::Binary => 1,
+        OutputType::Categorical(size) => size,
+    };
+    if spec.outputs.len() != output_dim {
+        return Err(format!(
+            "{} outputs declared for a model with {output_dim}",
+            spec.outputs.len()
+        )
+        .into());
+    }
+    if spec.feature_vars.is_empty() {
+        return Err("neural relation calls must declare at least one feature variable".into());
+    }
+
+    let mut timings = NeuralTrainingTimings::default();
+    let data_fetch_start = Instant::now();
+    let mut rows = query_training_rows(db, &spec.training_query)?;
+    if rows.is_empty() {
+        return Err("training data query returned no rows".into());
+    }
+    if seed.is_some() {
+        rows.sort_by_cached_key(|row| {
+            let mut entries: Vec<_> = row.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            entries.sort();
+            entries
+        });
+    }
+
+    // Features of every resource the relation can predict about
+    let anchor_rows = query_training_rows(db, &spec.anchor_query)?;
+    let feature_refs: Vec<&str> = spec.feature_vars.iter().map(String::as_str).collect();
+    let anchor_key = spec.anchor_var.trim_start_matches('?');
+    let mut features: HashMap<u32, Vec<f64>> = HashMap::new();
+    for row in &anchor_rows {
+        let anchor = row
+            .get(anchor_key)
+            .ok_or_else(|| format!("Missing row binding for variable {}", spec.anchor_var))?;
+        let values = build_feature_vec(row, &feature_refs)?;
+        let id = db.encode_term_star(anchor);
+        match features.get(&id) {
+            Some(existing) if existing != &values => {
+                return Err(format!("{anchor} has conflicting feature values").into())
+            }
+            Some(_) => {}
+            None => {
+                features.insert(id, values);
+            }
+        }
+    }
+
+    let relation = db.encode_term_star(&spec.relation);
+    let outputs: Vec<u32> = spec
+        .outputs
+        .iter()
+        .map(|term| db.encode_term_star(term))
+        .collect();
+
+    // What the rule bodies read: their predicates, and the constants they name
+    let mut read_predicates: HashSet<u32> = HashSet::new();
+    let mut reads_any_predicate = false;
+    let mut rule_constants: HashSet<u32> = HashSet::new();
+    let mut subject_constants: Vec<u32> = Vec::new();
+    for rule in rules {
+        for (subject, predicate, object) in rule.premise.iter().chain(&rule.negative_premise) {
+            match predicate {
+                Term::Constant(id) => {
+                    read_predicates.insert(*id);
+                }
+                _ => reads_any_predicate = true,
+            }
+            if let Term::Constant(id) = subject {
+                rule_constants.insert(*id);
+                if !subject_constants.contains(id) {
+                    subject_constants.push(*id);
+                }
+            }
+            if let Term::Constant(id) = object {
+                rule_constants.insert(*id);
+            }
+        }
+    }
+    let facts: Vec<Triple> = if reads_any_predicate {
+        db.query_default_triples(None, None, None)
+    } else {
+        let mut predicates: Vec<u32> = read_predicates.into_iter().collect();
+        predicates.sort_unstable();
+        predicates
+            .into_iter()
+            .flat_map(|predicate| db.query_default_triples(None, Some(predicate), None))
+            .collect()
+    };
+    let mut touching: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (index, fact) in facts.iter().enumerate() {
+        touching.entry(fact.subject).or_default().push(index);
+        if fact.object != fact.subject {
+            touching.entry(fact.object).or_default().push(index);
+        }
+    }
+
+    // Per example: the facts of its context, the anchors in it, and its target
+    let mut examples: Vec<(Vec<Triple>, Vec<u32>, Triple)> = Vec::with_capacity(rows.len());
+    let mut checked_anchors: HashSet<u32> = HashSet::new();
+    for row in &rows {
+        let mut names: Vec<&String> = row.keys().collect();
+        names.sort();
+        let mut reached: Vec<u32> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let starts = names
+            .into_iter()
+            .map(|name| db.encode_term_star(&row[name]))
+            .collect::<Vec<_>>();
+        for id in starts
+            .into_iter()
+            .chain(outputs.iter().copied())
+            .chain(subject_constants.iter().copied())
+        {
+            if seen.insert(id) {
+                reached.push(id);
+            }
+        }
+        let mut included: HashSet<usize> = HashSet::new();
+        let mut context: Vec<Triple> = Vec::new();
+        let mut cursor = 0;
+        while cursor < reached.len() {
+            let term = reached[cursor];
+            cursor += 1;
+            for &index in touching.get(&term).map(Vec::as_slice).unwrap_or_default() {
+                if !included.insert(index) {
+                    continue;
+                }
+                let fact = &facts[index];
+                context.push(fact.clone());
+                // A rule constant is matched by name: facts about it count, but are not followed
+                for next in [fact.subject, fact.object] {
+                    if !rule_constants.contains(&next) && seen.insert(next) {
+                        reached.push(next);
+                    }
+                }
+            }
+        }
+        let anchors: Vec<u32> = reached
+            .iter()
+            .copied()
+            .filter(|id| features.contains_key(id))
+            .collect();
+        if anchors.is_empty() {
+            return Err(format!(
+                "a training row reaches no resource with the features of {}",
+                spec.relation
+            )
+            .into());
+        }
+        for &anchor in &anchors {
+            if checked_anchors.insert(anchor)
+                && !db
+                    .query_default_triples(Some(anchor), Some(relation), None)
+                    .is_empty()
+            {
+                return Err(format!(
+                    "{} {} is asserted in the input, so it cannot also be predicted",
+                    db.decode_any(anchor).unwrap_or_default(),
+                    spec.relation
+                )
+                .into());
+            }
+        }
+        let target = instantiate_triple(
+            (
+                spec.target_triple.0.as_str(),
+                spec.target_triple.1.as_str(),
+                spec.target_triple.2.as_str(),
+            ),
+            row,
+            db,
+        )?;
+        if !db
+            .query_default_triples(
+                Some(target.subject),
+                Some(target.predicate),
+                Some(target.object),
+            )
+            .is_empty()
+        {
+            return Err(
+                "a training TARGET is asserted in the input; read the observed value from another predicate so the target is scored, never assumed".into(),
+            );
+        }
+        examples.push((context, anchors, target));
+    }
+    timings.data_fetch = data_fetch_start.elapsed();
+
+    let model = match seed {
+        Some(seed) => {
+            MlpNeuralPredicate::new_seeded(spec.feature_vars.len(), hidden, spec.output_type, seed)?
+        }
+        None => MlpNeuralPredicate::new(spec.feature_vars.len(), hidden, spec.output_type)?,
+    };
+    let columns: HashMap<u32, usize> = (0..output_dim).map(|col| (col as u32, col)).collect();
+    let mut template = Reasoner::new();
+    template.adopt_terms(db.terms());
+    for rule in rules {
+        template.add_rule(rule.clone());
+    }
+    let mut shuffle_rng = seed.map(rand::rngs::StdRng::seed_from_u64);
+    let mut order: Vec<usize> = (0..examples.len()).collect();
+    let mut exact_config = HybridConfig::default();
+    exact_config.sdd_budget = Duration::from_secs(30);
+    exact_config.sdd_node_budget = 1_000_000;
+
+    let learning_start = Instant::now();
+    for _epoch in 0..spec.epochs {
+        if let Some(rng) = shuffle_rng.as_mut() {
+            order.shuffle(rng);
+        } else {
+            order.shuffle(&mut rand::rng());
+        }
+        for batch in order.chunks(spec.batch_size.max(1)) {
+            model.zero_grads();
+            // One forward row per distinct anchor of the batch, shared by every example naming it
+            let mut position: HashMap<u32, usize> = HashMap::new();
+            let mut inputs: Vec<Vec<f64>> = Vec::new();
+            for &index in batch {
+                for &anchor in &examples[index].1 {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = position.entry(anchor)
+                    {
+                        slot.insert(inputs.len());
+                        inputs.push(features[&anchor].clone());
+                    }
+                }
+            }
+            let (tracked, probs) = model.forward_with_grads(&inputs)?;
+            let mut grads: Vec<HashMap<u32, f64>> = vec![HashMap::new(); inputs.len()];
+
+            for &index in batch {
+                let (context, anchors, target) = &examples[index];
+                let seeds = anchors
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &anchor)| {
+                        let row = &probs[position[&anchor]];
+                        let triple = |object: u32| Triple {
+                            subject: anchor,
+                            predicate: relation,
+                            object,
+                        };
+                        match spec.output_type {
+                            OutputType::Categorical(_) => SeedSpec::ExclusiveGroup {
+                                group_id: slot as u32,
+                                choices: outputs
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(col, &object)| ExclusiveChoice {
+                                        triple: triple(object),
+                                        prob: row[col],
+                                        choice_id: (slot * output_dim + col) as u32,
+                                    })
+                                    .collect(),
+                            },
+                            OutputType::Binary => SeedSpec::Independent {
+                                triple: triple(outputs[0]),
+                                prob: row[0],
+                                seed_id: slot as u32,
+                            },
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let mut local_reasoner = template.clone();
+                for fact in context {
+                    local_reasoner.dataset_index.insert(fact);
+                }
+                let snapshot = SeedSnapshot::from_seed_specs(&seeds)?;
+                let lineage = materialize_lineage(&mut local_reasoner, None, snapshot)?;
+                let derived = !local_reasoner
+                    .dataset_index
+                    .query(
+                        Some(target.subject),
+                        Some(target.predicate),
+                        Some(target.object),
+                    )
+                    .is_empty();
+                if !derived {
+                    // The rules cannot reach the target from these anchors: its probability is
+                    // zero whatever the model says, so there is nothing to learn from it
+                    continue;
+                }
+                let mut compiled = lineage
+                    .compile_exact(target, &exact_config)
+                    .map_err(|reason| {
+                        format!(
+                            "exact training lineage compilation failed: {}",
+                            reason.as_str()
+                        )
+                    })?;
+                let p_q = compiled.manager.wmc(compiled.root).clamp(0.0, 1.0);
+                let d_loss_d_pq = loss_gradient(spec.loss, p_q, &HashMap::new(), "")?;
+                for (var, grad) in wmc_gradient(&mut compiled.manager, compiled.root) {
+                    let slot = var as usize / output_dim;
+                    let col = var as usize % output_dim;
+                    let row = position[&anchors[slot]];
+                    *grads[row].entry(col as u32).or_insert(0.0) += grad * d_loss_d_pq;
+                }
+            }
+
+            model.surrogate_backward(&tracked, &grads, &columns)?;
+            model.optimizer_step(spec.optimizer, spec.learning_rate, batch.len());
+        }
+    }
+    timings.learning = learning_start.elapsed();
+    Ok((model, timings))
 }
 
 fn execute_ml_training_impl(

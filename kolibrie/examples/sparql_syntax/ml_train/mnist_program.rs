@@ -12,6 +12,7 @@ mod mnist_program {
     pub const RIGHT: &str = "http://mnist/right";
     pub const LABEL: &str = "http://mnist/label";
     pub const SPLIT: &str = "http://mnist/split";
+    pub const OBSERVED_SUM: &str = "http://mnist/observedSum";
     pub const ANSWER_KINDS: [&str; 6] = [
         "even",
         "prime",
@@ -243,6 +244,62 @@ WHERE {
         save_to: &str,
         predict_split: &str,
     ) -> String {
+        statements(
+            DIGIT_TRAINING,
+            learning_rate,
+            epochs,
+            batch_size,
+            save_to,
+            predict_split,
+        )
+    }
+
+    /// The images with a digit label, each supervised by its own digit
+    const DIGIT_TRAINING: &str = r#"DATA {
+        ?sample mnist:split mnist:train .
+        ?sample mnist:label ?label .
+    }
+    LABEL ?label
+    TARGET { ?sample mnist:digit ?label }"#;
+
+    /// Pairs with an observed sum and no digit label: the model learns from the sum the
+    /// addition rule derives, as DeepProbLog's addition(X,Y,Z) example does. The observed value
+    /// sits on mnist:observedSum, so the target mnist:sum is derived and scored, never asserted
+    const SUM_TRAINING: &str = r#"DATA {
+        ?q mnist:observedSum ?s .
+    }
+    LABEL ?s
+    TARGET { ?q mnist:sum ?s }"#;
+
+    /// As [`neural_program`], trained from pair sums alone; run it with [`ADDITION_RULE`]
+    pub fn sum_program(
+        learning_rate: f64,
+        epochs: usize,
+        batch_size: usize,
+        save_to: &str,
+        predict_split: &str,
+    ) -> String {
+        format!(
+            "{PREFIXES}\n{}",
+            statements(
+                SUM_TRAINING,
+                learning_rate,
+                epochs,
+                batch_size,
+                save_to,
+                predict_split,
+            )
+        )
+    }
+
+    fn statements(
+        training: &str,
+        learning_rate: f64,
+        epochs: usize,
+        batch_size: usize,
+        save_to: &str,
+        predict_split: &str,
+    ) -> String {
         let patterns = (0..784)
             .map(|j| format!("?sample mnist:p{j} ?p{j} ."))
             .collect::<Vec<_>>()
@@ -266,12 +323,7 @@ NEURAL RELATION mnist:digit USING MODEL "digit_net" {{
 }}
 
 TRAIN NEURAL RELATION mnist:digit {{
-    DATA {{
-        ?sample mnist:split mnist:train .
-        ?sample mnist:label ?label .
-    }}
-    LABEL ?label
-    TARGET {{ ?sample mnist:digit ?label }}
+    {training}
     LOSS cross_entropy
     OPTIMIZER adam
     LEARNING_RATE {learning_rate}

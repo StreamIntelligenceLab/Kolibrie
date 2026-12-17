@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 
-use ml::MlpNeuralPredicate;
+use ml::{MlpNeuralPredicate, OutputType};
 use shared::query::{
     MLPredictClause, ModelDecl, NeuralOutputKind, NeuralRelationDecl, TrainNeuralRelationDecl,
     TrainingDataSource,
@@ -24,6 +24,7 @@ use crate::execute_query::query_training_rows;
 use crate::ml::execute_train::{
     build_ground_reasoner_from_db, execute_ml_training_owned, execute_ml_training_owned_seeded,
     OwnedNeuralCallSpec, OwnedNeuralChoice, OwnedNeuralGroupType, OwnedNeuralTrainingClause,
+    RuleTargetTraining,
 };
 use crate::ml_feature_loader::build_feature_vec;
 pub use crate::neural_registry::register_neural_declarations;
@@ -175,6 +176,68 @@ pub fn lower_train_decl_to_owned(
         epochs: train_decl.epochs,
         batch_size: train_decl.batch_size,
         save_path,
+    })
+}
+
+/// Resolves a `TRAIN` whose target rules derive from the relation, such as
+/// `TARGET { ?q mnist:sum ?s }`, into owned, prefix-expanded form. The examples are the rows of
+/// the `DATA` pattern alone; the relation's `INPUT` gives the features of every resource it can
+/// predict about
+pub fn lower_rule_target_train(
+    database: &KolibrieDB,
+    train_decl: &TrainNeuralRelationDecl,
+) -> Result<RuleTargetTraining, String> {
+    let (relation, model) = resolve_model_components(database, &train_decl.predicate)?;
+    let TrainingDataSource::GraphPattern(patterns) = &train_decl.data_source else {
+        return Err("a rule-derived TARGET reads its examples from a DATA graph pattern".into());
+    };
+    let mut vars = Vec::new();
+    for (subject, predicate, object) in patterns {
+        for term in [subject, predicate, object] {
+            if term.starts_with('?') {
+                push_unique(&mut vars, term.clone());
+            }
+        }
+    }
+    for term in [
+        &train_decl.target_triple.0,
+        &train_decl.target_triple.1,
+        &train_decl.target_triple.2,
+        &train_decl.label_var,
+    ] {
+        if term.starts_with('?') && !vars.contains(term) {
+            return Err(format!(
+                "TRAIN {}: {term} is not bound by the DATA pattern",
+                train_decl.predicate
+            ));
+        }
+    }
+    let mut anchor_vars = vec![relation.anchor_var.clone()];
+    for feature in &relation.feature_vars {
+        push_unique(&mut anchor_vars, feature.clone());
+    }
+    let (outputs, output_type) = match &model.output_kind {
+        NeuralOutputKind::Exclusive { labels } => {
+            (labels.clone(), OutputType::Categorical(labels.len()))
+        }
+        NeuralOutputKind::Binary { positive_literal } => {
+            (vec![positive_literal.clone()], OutputType::Binary)
+        }
+    };
+    Ok(RuleTargetTraining {
+        relation: relation.predicate.clone(),
+        outputs,
+        output_type,
+        anchor_var: relation.anchor_var.clone(),
+        feature_vars: relation.feature_vars.clone(),
+        anchor_query: build_select_query(&relation.input_patterns, &anchor_vars),
+        training_query: build_select_query(patterns, &vars),
+        target_triple: train_decl.target_triple.clone(),
+        loss: train_decl.loss,
+        optimizer: train_decl.optimizer,
+        learning_rate: train_decl.learning_rate,
+        epochs: train_decl.epochs,
+        batch_size: train_decl.batch_size,
     })
 }
 

@@ -573,6 +573,31 @@ WHERE {
     }
 
     #[test]
+    fn train_without_label_reads_the_observed_value_from_the_target_object() {
+        let clause = |label: &str| {
+            format!(
+                r#"TRAIN NEURAL RELATION ex:digit {{
+                    DATA {{ ?q ex:observedSum ?s . }}
+                    {label}
+                    TARGET {{ ?q ex:sum ?s }}
+                    LOSS cross_entropy
+                    OPTIMIZER adam
+                    LEARNING_RATE 0.001
+                    EPOCHS 1
+                    BATCH_SIZE 2
+                }}"#
+            )
+        };
+        let (_, implicit) = parse_train_neural_relation_decl(&clause("")).unwrap();
+        let (_, explicit) = parse_train_neural_relation_decl(&clause("LABEL ?s")).unwrap();
+        assert_eq!(implicit.label_var, "?s");
+        assert_eq!(implicit.label_var, explicit.label_var);
+        // A constant object leaves nothing to read the observed value from
+        let constant = clause("").replace("?q ex:sum ?s", "?q ex:sum 4");
+        assert!(parse_train_neural_relation_decl(&constant).is_err());
+    }
+
+    #[test]
     fn parse_train_neural_relation_query_block() {
         let input = r#"
             TRAIN NEURAL RELATION ex:predictedDigit {

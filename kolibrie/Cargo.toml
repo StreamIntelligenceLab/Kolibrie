@@ -366,6 +366,11 @@ required-features = ["ml"]
 path = "examples/sparql_syntax/ml_train/mnist_addition.rs"
 
 [[example]]
+name = "mnist_sum_train"
+required-features = ["ml"]
+path = "examples/sparql_syntax/ml_train/mnist_sum_train.rs"
+
+[[example]]
 name = "provenance_feedback_loop"
 required-features = ["ml"]
 path = "examples/sparql_syntax/ml_train/provenance_feedback_loop.rs"
